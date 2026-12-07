@@ -449,7 +449,7 @@ enum TitleArtwork {
         let styleNames: [String] = [caption.typeface?.rawValue ?? "", caption.weight?.rawValue ?? "",
                                     caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
                                     caption.alignment?.rawValue ?? ""]
-        let layout: [String] = [String(caption.backdrop == true), String(canvas.width), String(canvas.height)]
+        let layout: [String] = [String(caption.backdrop == true), String(Double(canvas.width)), String(Double(canvas.height))]
         let key = String(reflecting: content + styleNames + layout) as NSString
         if let bitmap = cache.object(forKey: key) { return bitmap }
         let style = NSMutableParagraphStyle()
