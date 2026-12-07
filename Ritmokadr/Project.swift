@@ -174,6 +174,10 @@ struct Clip: Identifiable, Codable, Equatable {
     var stabilizationStrength: Double?
     var trackingStrength: Double?
     var cleanAudioFile: String?
+    var hasSourceAudio: Bool?
+    var sourceAudioDetached: Bool?
+    var separatedFadeIn: Double?
+    var separatedFadeOut: Double?
     var isReversed: Bool?
     var aiStrength: Double?
     var aiModelOverride: UpscaleModel?
@@ -508,6 +512,48 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     var timelineDuration: Double {
         primary.isEmpty ? (audio.map { $0.position + $0.length }.max() ?? 0) : duration
+    }
+
+    mutating func addImportedVisual(_ clip: Clip, overlay: Bool) {
+        if overlay { overlays.append(clip) }
+        else { primary.append(clip) }
+        if clip.kind == .video && clip.hasSourceAudio == true { detachSourceAudio(of: clip.id) }
+    }
+
+    mutating func removeClip(_ id: UUID) {
+        primary.removeAll { $0.id == id }
+        overlays.removeAll { $0.id == id }
+        audio.removeAll { $0.id == id }
+        captions.removeAll { $0.clipID == id && $0.placement == nil }
+    }
+
+    @discardableResult
+    mutating func detachSourceAudio(of id: UUID) -> UUID? {
+        let index = primary.firstIndex { $0.id == id }
+        let source = index.map { primary[$0] } ?? overlays.first { $0.id == id }
+        guard let source, source.kind == .video, source.hasSourceAudio != false,
+              source.sourceAudioDetached != true else { return nil }
+        var audioClip = Clip(file: source.file, name: "Звук · " + source.name, kind: .audio,
+                             sourceLength: source.sourceLength, sourceStart: source.sourceStart,
+                             sourceEnd: source.sourceEnd)
+        audioClip.position = offset(of: id) ?? source.position
+        audioClip.speed = source.speed
+        audioClip.speedCurve = source.speedCurve
+        audioClip.gain = source.gain > 0 ? source.gain : 1
+        audioClip.fade = source.fade
+        audioClip.cleanAudioFile = source.cleanAudioFile
+        audioClip.hasSourceAudio = true
+        audioClip.isDialogue = true
+        if let index {
+            audioClip.separatedFadeIn = crossfade(after: index - 1)
+            audioClip.separatedFadeOut = crossfade(after: index)
+        }
+        updateVisualClip(id) { clip in
+            clip.hasSourceAudio = true
+            clip.sourceAudioDetached = true
+        }
+        audio.append(audioClip)
+        return audioClip.id
     }
 
     var frameStep: Double { 1 / Double(max(1, fps)) }

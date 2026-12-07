@@ -657,7 +657,7 @@ struct Editor: View {
             FilesPicker(request: request) { urls in finishFileImport(urls, request: request) }
         }
         .photosPicker(isPresented: $selectingPhotos, selection: $photos, maxSelectionCount: 20,
-                      matching: .any(of: [.videos, .images]))
+                      matching: .any(of: [.videos, .images]), preferredItemEncoding: .current)
         .onChange(of: photos) { _, items in
             guard !items.isEmpty else { return }
             Task {
@@ -796,6 +796,9 @@ struct Editor: View {
                 textAction("Фильтры", icon: "camera.filters") { openFilter(active) }
                 textAction("Эффекты", icon: "sparkles") { openClipEffect(active) }
             }
+            if let active, active.kind != .audio {
+                textAction(active.kind == .video ? "Удалить видео" : "Удалить фото", icon: "trash") { delete(active.id) }
+            }
             inspectorAction("Обрезка", icon: "arrow.left.and.right", tool: tool, mode: .trim)
             inspectorAction("Скорость", icon: "speedometer", tool: tool, mode: .speed)
             textAction("Метка монтажа", icon: "flag") { addTimelineMarker() }.disabled(project.primary.isEmpty)
@@ -805,8 +808,13 @@ struct Editor: View {
                 openFiles(.audio)
             }.disabled(busy != nil)
             if let active, active.kind == .audio { subtitleMenu(active) }
+            if let active, active.kind == .video {
+                textAction("Отделить звук", icon: "waveform.path") { detachAudio(active) }
+                    .disabled(busy != nil || active.hasSourceAudio == false || active.sourceAudioDetached == true)
+            }
             inspectorAction("Звук клипа", icon: "waveform", tool: tool)
             if let active, active.kind == .audio {
+                textAction("Удалить звук", icon: "trash") { delete(active.id) }
                 textAction("Найти биты", icon: "metronome") { detectBeats(active) }.disabled(busy != nil)
             }
         case .effects:
@@ -2058,7 +2066,11 @@ struct Editor: View {
         ZStack {
             Button {
                 if player.rate != 0 { player.pause() }
-                else { if time >= project.timelineDuration - 0.02 { seek(0) }; player.play() }
+                else {
+                    if time >= project.timelineDuration - 0.02 { seek(0) }
+                    do { try EditorAudioPlayback.play(player) }
+                    catch { self.error = "Не удалось включить воспроизведение: \(error.localizedDescription)" }
+                }
             } label: { Image(systemName: player.rate == 0 ? "play.fill" : "pause.fill") }
             .accessibilityLabel("Воспроизведение")
             HStack(spacing: 13) {
@@ -2527,21 +2539,15 @@ struct Editor: View {
                         addTitle(to: clip)
                     }
                 }
-                if clip.kind == .video && isMain && tool == .audio {
-                    Button("Извлечь звук") {
-                        var extracted = clip
-                        extracted.id = UUID()
-                        extracted.kind = .audio
-                        extracted.position = project.offset(of: clip.id) ?? 0
-                        extracted.isDialogue = true
-                        edit { draft in
-                            draft.audio.append(extracted)
-                            if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) { draft.primary[index].gain = 0 }
-                        }
-                    }
+                if clip.kind == .video && tool == .audio {
+                    Button("Отделить звук") { detachAudio(clip) }
+                        .disabled(busy != nil || clip.hasSourceAudio == false || clip.sourceAudioDetached == true)
+                    if clip.hasSourceAudio == false { Text("В исходнике нет звуковой дорожки.").foregroundStyle(.secondary) }
+                    else if clip.sourceAudioDetached == true { Text("Звук отделён на таймлайн.").foregroundStyle(.secondary) }
                 }
                 if clip.kind == .audio && tool == .audio {
                     Button("Найти биты") { detectBeats(clip) }.disabled(busy != nil)
+                    Button("Удалить звук", role: .destructive) { delete(clip.id); inspector = nil }
                 }
                 if tool == .edit {
                     Button("Дублировать") { duplicate(clip) }
@@ -3199,13 +3205,9 @@ struct Editor: View {
     }
 
     private func delete(_ id: UUID) {
-        edit {
-            $0.primary.removeAll { $0.id == id }
-            $0.overlays.removeAll { $0.id == id }
-            $0.audio.removeAll { $0.id == id }
-            $0.captions.removeAll { $0.clipID == id && $0.placement == nil }
-        }
+        edit { $0.removeClip(id) }
         selected = nil
+        if time > project.timelineDuration { seek(project.timelineDuration) }
     }
 
     private func openFiles(_ lane: Lane, replacing original: Clip? = nil) {
@@ -3249,11 +3251,14 @@ struct Editor: View {
                                 slot.name = clip.name
                                 slot.kind = clip.kind
                                 slot.sourceFPS = clip.sourceFPS
+                                slot.hasSourceAudio = clip.hasSourceAudio
+                                slot.sourceAudioDetached = nil
                                 slot.sourceStart = 0
                                 slot.sourceLength = clip.kind == .image ? max(clip.sourceLength, old.length) : clip.sourceLength
                                 slot.sourceEnd = min(slot.sourceLength, old.length)
                                 slot.isTemplatePlaceholder = nil
                             }
+                            if clip.kind == .video && clip.hasSourceAudio == true { draft.detachSourceAudio(of: target) }
                         }
                         continue
                     }
@@ -3261,7 +3266,18 @@ struct Editor: View {
                         try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
                         throw EditError.message("Выберите исходник того же типа и достаточной длительности.")
                     }
-                    set(target, \.file, clip.file)
+                    edit { draft in
+                        draft.updateVisualClip(target) { visual in
+                            visual.file = clip.file
+                            visual.hasSourceAudio = clip.hasSourceAudio
+                            visual.sourceAudioDetached = nil
+                            visual.cleanAudioFile = nil
+                        }
+                        if let index = draft.audio.firstIndex(where: { $0.id == target }) {
+                            draft.audio[index].file = clip.file
+                            draft.audio[index].cleanAudioFile = nil
+                        }
+                    }
                 } else {
                     var placed = clip
                     if clip.kind == .audio {
@@ -3276,8 +3292,7 @@ struct Editor: View {
                     }
                     edit {
                         if clip.kind == .audio { $0.audio.append(placed) }
-                        else if lane == .overlay { $0.overlays.append(placed) }
-                        else { $0.primary.append(placed) }
+                        else { $0.addImportedVisual(placed, overlay: lane == .overlay) }
                     }
                     guard clips.contains(where: { $0.id == placed.id }) else {
                         try? FileManager.default.removeItem(at: library.media.appendingPathComponent(placed.file))
@@ -3297,6 +3312,27 @@ struct Editor: View {
             }
         }
         if let firstError { throw firstError }
+    }
+
+    private func detachAudio(_ clip: Clip) {
+        Task {
+            await run("Отделение звука") {
+                let url = library.media.appendingPathComponent(clip.cleanAudioFile ?? clip.file)
+                guard try await Media.hasAudio(at: url) else {
+                    edit { $0.updateVisualClip(clip.id) { $0.hasSourceAudio = false } }
+                    throw EditError.message("В исходном ролике нет звуковой дорожки.")
+                }
+                guard let current = clips.first(where: { $0.id == clip.id }), current.file == clip.file,
+                      current.cleanAudioFile == clip.cleanAudioFile else { return }
+                var audioID: UUID?
+                edit { draft in audioID = draft.detachSourceAudio(of: clip.id) }
+                if let audio = project.audio.first(where: { $0.id == audioID }) {
+                    player.pause()
+                    selectCanvasClip(audio)
+                }
+                inspector = nil
+            }
+        }
     }
 
     private func subtitleMenu(_ clip: Clip?) -> some View {
@@ -3793,7 +3829,8 @@ private struct ComparisonPlayback: View {
 
     private func play() {
         player.seek(to: timelineTime(start), toleranceBefore: .zero, toleranceAfter: .zero)
-        player.play()
+        do { try EditorAudioPlayback.play(player) }
+        catch { issue = error.localizedDescription; ready = false }
     }
 }
 

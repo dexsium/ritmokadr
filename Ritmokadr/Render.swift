@@ -842,12 +842,15 @@ struct RenderPlan {
                 }
             }
             let audioSource = clip.cleanAudioFile.map { AVURLAsset(url: media.appendingPathComponent($0)) } ?? source
-            if (primary || clip.kind == .audio), let input = try await audioSource.loadTracks(withMediaType: .audio).first,
+            if clip.sourceAudioDetached != true, clip.gain > 0,
+               let input = try await audioSource.loadTracks(withMediaType: .audio).first,
                let track = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
                 if try await place(input, in: track) {
                     let mix = AVMutableAudioMixInputParameters(track: track)
                     mix.audioTimePitchAlgorithm = .spectral
                     let volume = Float(clip.gain)
+                    let fadeIn = min(length, clip.separatedFadeIn ?? fadeIn)
+                    let fadeOut = min(length, clip.separatedFadeOut ?? fadeOut)
                     let fade = min(length / 2, clip.fade)
                     let windows = clip.kind == .audio && clip.isDialogue != true ? speech.filter {
                         $0.1 + 0.18 > position && $0.0 - 0.18 < position + length

@@ -11,6 +11,17 @@ import VideoToolbox
 import UIKit
 import Vision
 
+enum EditorAudioPlayback {
+    @MainActor static func play(_ player: AVPlayer) throws {
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback || session.mode != .moviePlayback {
+            try session.setCategory(.playback, mode: .moviePlayback)
+        }
+        try session.setActive(true)
+        player.play()
+    }
+}
+
 final class ExportComputeMode: @unchecked Sendable {
     static let shared = ExportComputeMode()
     private let lock = NSLock()
@@ -788,6 +799,7 @@ enum Media {
             var clip = Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
                             kind: video != nil ? .video : .audio, sourceLength: length, sourceEnd: length)
             if let video { clip.sourceFPS = try await video.load(.nominalFrameRate) }
+            clip.hasSourceAudio = audio != nil
             return clip
         } catch {
             try? FileManager.default.removeItem(at: local)
@@ -868,6 +880,11 @@ enum Media {
             values.append(min(1, peak))
         }
         return values
+    }
+
+    static func hasAudio(at url: URL) async throws -> Bool {
+        let asset = AVURLAsset(url: url)
+        return !(try await asset.loadTracks(withMediaType: .audio)).isEmpty
     }
 
     static func withAudio<T>(from url: URL, action: (URL) async throws -> T) async throws -> T {
@@ -1185,6 +1202,7 @@ enum ExportSmoke {
             let output = folder.appendingPathComponent("example.mp4")
             try await Exporter.write(plan, to: output) { _ in }
             let exported = AVURLAsset(url: output)
+            try await verifyImportedVideoSound(output, media: folder)
             let actualDuration = try await exported.load(.duration).seconds
             try require(abs(actualDuration - project.duration) < 0.08, "Speed curve was not reflected in export duration")
             let outputVideo = try await exported.loadTracks(withMediaType: .video)
@@ -1268,7 +1286,7 @@ enum ExportSmoke {
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
@@ -1288,6 +1306,33 @@ enum ExportSmoke {
         try require(mirroredPoint == CGPoint(x: 150, y: 70), "Mirrored track metadata was lost")
         try require(RenderPlan.coreImageOrientation(.identity, size: size) == .identity,
                     "An ordinary video frame changed orientation")
+    }
+
+    private static func verifyImportedVideoSound(_ source: URL, media: URL) async throws {
+        var video = try await Media.ingest(source, into: media)
+        try require(video.kind == .video && video.hasSourceAudio == true, "Video import lost metadata for embedded sound")
+        video.sourceStart = 0.1
+        video.sourceEnd = min(0.55, video.sourceEnd)
+        video.speed = 0.8
+        var project = EditProject()
+        project.addImportedVisual(video, overlay: false)
+        guard let sound = project.audio.first else { throw EditError.message("Import did not create an audio clip") }
+        try require(project.audio.count == 1 && project.primary[0].sourceAudioDetached == true &&
+                    sound.position == 0 && abs(sound.length - video.length) < 0.001 && sound.sourceStart == video.sourceStart,
+                    "Imported sound did not preserve the trim, speed, or timing")
+        let plan = try await RenderPlan.make(project, media: media, profile: .compact)
+        let tracks = try await plan.asset.loadTracks(withMediaType: .audio)
+        try require(tracks.count == 1, "Detached sound was duplicated or missing from the mix")
+        var onlyVideo = project
+        onlyVideo.removeClip(sound.id)
+        let silent = try await RenderPlan.make(onlyVideo, media: media, profile: .compact)
+        let afterRemovingSound = try await silent.asset.loadTracks(withMediaType: .audio)
+        try require(onlyVideo.primary.count == 1 && afterRemovingSound.isEmpty, "Deleting the sound removed or unmuted the video")
+        project.removeClip(video.id)
+        let soundOnly = try await RenderPlan.make(project, media: media, preview: true, interactiveTitles: true)
+        let remaining = try await soundOnly.asset.loadTracks(withMediaType: .audio)
+        try require(project.primary.isEmpty && project.audio.map(\.id) == [sound.id] && remaining.count == 1,
+                    "Deleting the video also removed its independent sound")
     }
 
     private static func verifyExportResolutionWithSavedAI(in folder: URL, source: Clip) async throws {
