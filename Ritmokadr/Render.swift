@@ -141,11 +141,12 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let color: VideoColor
     let projectSize: CGSize
     let backgroundSafe: Bool
+    let forceSoftware: Bool
     let cancellation: ExportCancellation?
 
     init(range: CMTimeRange, layers: [FrameLayer], captions: [EditProject.TitleCue], effects: [TimelineVideoEffect], comparison: Bool,
          profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool,
-         cancellation: ExportCancellation?) {
+         forceSoftware: Bool, cancellation: ExportCancellation?) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
@@ -155,6 +156,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.color = color
         self.projectSize = projectSize
         self.backgroundSafe = backgroundSafe
+        self.forceSoftware = forceSoftware
         self.cancellation = cancellation
         requiredSourceTrackIDs = layers.flatMap { layer in
             [layer.track, layer.flow?.track].compactMap { $0.map { NSNumber(value: $0) } }
@@ -224,7 +226,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 }
                 if instruction.cancellation?.isCancelled == true { request.finishCancelledRequest(); return }
                 let outputBounds = CGRect(origin: .zero, size: request.renderContext.size)
-                let needsCPU = instruction.backgroundSafe && ExportComputeMode.shared.isBackground
+                let needsCPU = instruction.forceSoftware || (instruction.backgroundSafe && ExportComputeMode.shared.isBackground)
                 let fit = min(outputBounds.width / instruction.projectSize.width, outputBounds.height / instruction.projectSize.height)
                 let width = instruction.projectSize.width * fit
                 let height = instruction.projectSize.height * fit
@@ -247,7 +249,9 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                                 clip: clip.id, index: phase.index, fraction: phase.position, software: needsCPU)
                         }
                     }
-                    image = image.transformed(by: layer.transform)
+                    if layer.still == nil {
+                        image = image.transformed(by: RenderPlan.coreImageOrientation(layer.transform, size: image.extent.size))
+                    }
                     image = image.transformed(by: CGAffineTransform(rotationAngle: clip.rotation * .pi / 180))
                     let bounds = image.extent
                     guard bounds.width > 0, bounds.height > 0 else { continue }
@@ -592,6 +596,12 @@ final class HDRCompositor: Main10Compositor, @unchecked Sendable {
     override var supportsHDRSourceFrames: Bool { true }
 }
 
+struct UpscaleDecision {
+    var model: UpscaleModel?
+    var error: String?
+    var note: String?
+}
+
 struct RenderPlan {
     let asset: AVMutableComposition
     let video: AVMutableVideoComposition
@@ -601,36 +611,78 @@ struct RenderPlan {
     let bitrate: Int
     let cancellation: ExportCancellation?
 
+    var usesAppleUpscale: Bool {
+        video.instructions.contains { instruction in
+            (instruction as? FrameInstruction)?.layers.contains { $0.aiModel == .apple } == true
+        }
+    }
+
+    private static func needsUpscale(_ size: CGSize, canvas: Canvas, profile: OutputProfile) -> Bool {
+        let output = profile.dimensions(canvas: canvas)
+        let fit = min(output.width / canvas.size.width, output.height / canvas.size.height)
+        let projectWidth = canvas.size.width * fit
+        let projectHeight = canvas.size.height * fit
+        return min(projectWidth / size.width, projectHeight / size.height) > 1.001
+    }
+
     static func upscaleDecision(_ project: EditProject, clip: Clip, profile: OutputProfile,
-                                size: CGSize) -> (UpscaleModel?, String?) {
-        guard project.appliesAI(to: clip) else { return (nil, nil) }
-        guard profile.allowsAI else { return (nil, "Для этой модели выберите экспорт в 4K SDR.") }
+                                size: CGSize, quality: UpscaleSourceQuality? = nil) -> UpscaleDecision {
+        guard project.appliesAI(to: clip) else { return UpscaleDecision() }
+        guard profile.allowsAI else {
+            return UpscaleDecision(note: "Экспорт \(profile.shortLabel) с исходным видео")
+        }
         let shortEdge = min(size.width, size.height)
-        guard shortEdge.isFinite else { return (nil, "Не удалось определить размеры кадра.") }
-        guard shortEdge >= 600 && shortEdge <= 1200 else {
-            return (nil, "Короткая сторона \(Int(shortEdge)) px за пределами проверяемых входов 720p и 1080p.")
+        guard shortEdge.isFinite, shortEdge > 0 else {
+            return UpscaleDecision(error: "Не удалось определить размеры кадра.")
+        }
+        guard needsUpscale(size, canvas: project.canvas, profile: profile) else {
+            return UpscaleDecision(note: "Разрешения исходника достаточно")
         }
         let configuredModel = project.requestedModel(for: clip)
+        guard (600...1200).contains(shortEdge) else {
+            let note = "Для исходника с короткой стороной \(Int(shortEdge)) px применяется обычное масштабирование"
+            if configuredModel == .automatic { return UpscaleDecision(note: note) }
+            return UpscaleDecision(error: "Выбранная модель рассчитана на входы 720p и 1080p. Выберите «Авто» или разрешите обычное масштабирование.")
+        }
         if configuredModel == .apple {
             #if targetEnvironment(simulator)
-            return (nil, "Системная модель недоступна в iOS Simulator.")
+            return UpscaleDecision(error: "Системная модель недоступна в iOS Simulator.")
             #else
             guard #available(iOS 26.0, *),
                   let setup = AppleVideoUpscale.configuration(width: Int(size.width), height: Int(size.height)) else {
-                return (nil, "Недоступна · устройство или размеры кадра не поддерживаются.")
+                return UpscaleDecision(error: "Недоступна · устройство или размеры кадра не поддерживаются.")
             }
             switch setup.configurationModelStatus {
-            case .downloadRequired: return (nil, "Нужно загрузить системную модель.")
-            case .downloading: return (nil, "Подготавливается системная модель.")
-            case .ready: return (.apple, nil)
-            @unknown default: return (nil, "Неизвестный статус системной модели.")
+            case .downloadRequired: return UpscaleDecision(error: "Нужно загрузить системную модель.")
+            case .downloading: return UpscaleDecision(error: "Подготавливается системная модель.")
+            case .ready: return UpscaleDecision(model: .apple)
+            @unknown default: return UpscaleDecision(error: "Неизвестный статус системной модели.")
             }
             #endif
         }
-        guard let model = configuredModel.resolve(shortEdge: shortEdge) else {
-            return (nil, configuredModel.status.isEmpty ? "Подходящая локальная модель недоступна." : configuredModel.status)
+        guard let model = configuredModel.resolve(shortEdge: shortEdge, quality: quality) else {
+            if configuredModel == .automatic {
+                return UpscaleDecision(note: "Локальная модель недоступна · обычное масштабирование")
+            }
+            return UpscaleDecision(error: configuredModel.status)
         }
-        return (model, nil)
+        return UpscaleDecision(model: model)
+    }
+
+    static func sourceQuality(_ project: EditProject, clip: Clip, profile: OutputProfile, url: URL,
+                              size: CGSize) async -> UpscaleSourceQuality? {
+        let edge = min(size.width, size.height)
+        guard profile.allowsAI, project.requestedModel(for: clip) == .automatic, (600...1200).contains(edge),
+              needsUpscale(size, canvas: project.canvas, profile: profile) else { return nil }
+        return await UpscaleSourceAnalysis.shared.quality(for: url, clip: clip)
+    }
+
+    static func coreImageOrientation(_ videoTransform: CGAffineTransform, size: CGSize) -> CGAffineTransform {
+        // Video track metadata uses top-left coordinates; Core Image uses bottom-left coordinates.
+        let bounds = CGRect(origin: .zero, size: size).applying(videoTransform)
+        let sourceFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: size.height)
+        let outputFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -bounds.minX, ty: bounds.maxY)
+        return sourceFlip.concatenating(videoTransform).concatenating(outputFlip)
     }
 
     static func sourceSize(_ track: AVAssetTrack, rotation: Double) async throws -> CGSize {
@@ -650,7 +702,7 @@ struct RenderPlan {
     static func make(_ project: EditProject, media: URL, comparison: Bool = false,
                      profile: OutputProfile = .compatible, preview: Bool = false,
                      interactiveTitles: Bool = false, previewProxies: [String: URL] = [:],
-                     backgroundSafe: Bool = false, cancellation: ExportCancellation? = nil) async throws -> RenderPlan {
+                     backgroundSafe: Bool = false, forceSoftware: Bool = false, cancellation: ExportCancellation? = nil) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
@@ -777,12 +829,14 @@ struct RenderPlan {
                     }
                 }
                 if project.appliesAI(to: clip), !preview || comparison {
-                    let decision = upscaleDecision(project, clip: clip, profile: profile,
-                                                   size: try await sourceSize(input, rotation: clip.rotation))
-                    if let reason = decision.1, !preview, project.aiSkipIncompatible != true {
+                    let size = try await sourceSize(input, rotation: clip.rotation)
+                    let quality = await sourceQuality(project, clip: clip, profile: profile, url: url, size: size)
+                    try Task.checkCancellation()
+                    let decision = upscaleDecision(project, clip: clip, profile: profile, size: size, quality: quality)
+                    if let reason = decision.error, !preview, project.aiSkipIncompatible != true {
                         throw EditError.message("«\(clip.name)»: \(reason)")
                     }
-                    model = decision.0
+                    model = decision.model
                 }
             }
             let audioSource = clip.cleanAudioFile.map { AVURLAsset(url: media.appendingPathComponent($0)) } ?? source
@@ -876,13 +930,13 @@ struct RenderPlan {
                 },
                 effects: project.timelineEffects ?? [], comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
-                cancellation: cancellation))
+                forceSoftware: forceSoftware, cancellation: cancellation))
         }
         let wanted = timelineTime(duration)
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
         }
-        if !preview && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
+        if !preview && !forceSoftware && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
            let native = nativeInstructions(mainClips, project: project, composition: asset, size: video.renderSize) {
             video.customVideoCompositorClass = nil
             video.instructions = native

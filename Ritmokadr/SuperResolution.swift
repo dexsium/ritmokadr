@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage
 import CoreML
 import Foundation
@@ -23,7 +24,7 @@ enum UpscaleModel: String, Codable, CaseIterable {
     var note: String {
         switch self {
         case .off: "Обычное масштабирование."
-        case .automatic: "Сначала выбирает быстрый PiperSR для видео. Если он недоступен, подбирает Real-ESRGAN по размеру кадра."
+        case .automatic: "Выбирает модель для каждого клипа по разрешению, деталям, сжатию и движению."
         case .apple: "Системный видеоскейлер ×2. Требует совместимого устройства и подготовленных системных весов."
         case .piper: "Быстрая ×2 для видео. Из 720p получается 1440p с последующим масштабированием до 4K."
         case .esr2: "×2 для 1080p. Для 720p после модели применяется обычное масштабирование."
@@ -42,15 +43,20 @@ enum UpscaleModel: String, Codable, CaseIterable {
         Bundle.main.url(forResource: videoPiperName, withExtension: "mlmodelc") != nil
     }
 
-    func resolve(shortEdge: Double) -> UpscaleModel? {
+    func resolve(shortEdge: Double, quality: UpscaleSourceQuality? = nil) -> UpscaleModel? {
         switch self {
         case .off, .apple: return nil
         case .automatic:
-            if Self.videoPiperAvailable { return .piper }
-            let candidates: [Self] = shortEdge <= 800 ? [.esr4, .esr2] : [.esr2, .piper, .esr4]
-            return candidates.first(where: \.isBundled)
+            return Self.autoCandidates(shortEdge: shortEdge, quality: quality).first(where: \.isBundled)
         default: return isBundled ? self : nil
         }
+    }
+
+    static func autoCandidates(shortEdge: Double, quality: UpscaleSourceQuality?) -> [Self] {
+        if shortEdge <= 800 { return [.esr4, .esr2] }
+        if quality?.needsRestoration == true { return [.esr2, .piper] }
+        if quality == nil { return [.esr2, .piper] }
+        return [.piper, .esr2]
     }
 
     var status: String {
@@ -66,6 +72,146 @@ enum UpscaleModel: String, Codable, CaseIterable {
             return "Недоступна · iOS или устройство не поддерживает ×2"
         default: return isBundled ? "Готова · локальные веса" : "Недоступна · веса не входят в сборку"
         }
+    }
+}
+
+struct UpscaleSourceQuality {
+    let artifacts: Double
+    let softness: Double
+    let noise: Double
+    let motion: Double
+
+    var needsRestoration: Bool { artifacts >= 0.30 || (softness >= 0.64 && motion < 0.48 && noise < 0.54) }
+
+    var description: String {
+        if artifacts >= 0.30 { return "заметное сжатие" }
+        if motion >= 0.48 { return "много движения" }
+        if noise >= 0.54 { return "заметный шум" }
+        if softness >= 0.64 { return "мягкие детали" }
+        return "умеренные искажения"
+    }
+}
+
+actor UpscaleSourceAnalysis {
+    static let shared = UpscaleSourceAnalysis()
+
+    private struct Key: Hashable {
+        let url: URL
+        let start: Int64
+        let end: Int64
+    }
+
+    private var entries: [Key: Task<UpscaleSourceQuality?, Never>] = [:]
+
+    func quality(for url: URL, clip: Clip) async -> UpscaleSourceQuality? {
+        let key = Key(url: url, start: timelineTime(clip.sourceStart).value, end: timelineTime(clip.sourceEnd).value)
+        if let result = entries[key] { return await result.value }
+        if entries.count >= 48 { entries.removeAll(keepingCapacity: true) }
+        let task = Task.detached(priority: .utility) { try? await Self.measure(url: url, clip: clip) }
+        entries[key] = task
+        let result = await task.value
+        if result == nil { entries[key] = nil }
+        return result
+    }
+
+    private struct Metrics {
+        let blocking: Double
+        let sharpness: Double
+        let noise: Double
+    }
+
+    private static func measure(url: URL, clip: Clip) async throws -> UpscaleSourceQuality? {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
+        let size = try await track.load(.naturalSize)
+        let fps = max(1, try await track.load(.nominalFrameRate))
+        let bitrate = try await track.load(.estimatedDataRate)
+        let span = clip.sourceEnd - clip.sourceStart
+        guard span > 0 else { return nil }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceBefore = timelineTime(1 / Double(fps))
+        generator.requestedTimeToleranceAfter = timelineTime(1 / Double(fps))
+        let context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: true])
+        var qualities: [Metrics] = []
+        var movements: [Double] = []
+        for fraction in [0.18, 0.50, 0.82] {
+            let time = clip.sourceStart + span * fraction
+            guard let pair = try? await generator.image(at: timelineTime(time)) else { continue }
+            let sample = CIImage(cgImage: pair.image)
+            let width = min(Int(sample.extent.width), 192)
+            let height = min(Int(sample.extent.height), 192)
+            guard width >= 16, height >= 16 else { continue }
+            let x = Int(sample.extent.width - Double(width)) / 16 * 8
+            let y = Int(sample.extent.height - Double(height)) / 16 * 8
+            let crop = CGRect(x: x, y: y, width: width, height: height)
+            qualities.append(metrics(luma(sample, croppedTo: crop, width: width, height: height, context: context),
+                                     width: width, height: height))
+            let nextTime = min(clip.sourceEnd - 0.001, pair.actualTime.seconds + max(0.06, 2 / Double(fps)))
+            if nextTime > pair.actualTime.seconds,
+               let next = try? await generator.image(at: timelineTime(nextTime)),
+               next.actualTime > pair.actualTime {
+                let nextFrame = CIImage(cgImage: next.image)
+                let first = luma(sample, croppedTo: sample.extent, width: 48, height: 28, context: context)
+                let second = luma(nextFrame, croppedTo: nextFrame.extent, width: 48, height: 28, context: context)
+                let difference = zip(first, second).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) }
+                let normalized = difference / Double(first.count) * (0.08 / max(0.035, next.actualTime.seconds - pair.actualTime.seconds))
+                movements.append(min(1, normalized / 24))
+            }
+        }
+        guard !qualities.isEmpty else { return nil }
+        let bits = Double(bitrate) / max(1, Double(size.width) * Double(size.height) * Double(fps))
+        let lowBitrate = bitrate > 0 ? min(1, max(0, (0.105 - bits) / 0.085)) : 0
+        let count = Double(qualities.count)
+        let block = qualities.map(\.blocking).reduce(0, +) / count
+        let noise = qualities.map(\.noise).reduce(0, +) / count
+        let sharpness = qualities.map(\.sharpness).reduce(0, +) / count
+        return UpscaleSourceQuality(artifacts: min(1, block * 0.80 + lowBitrate * 0.26),
+                                    softness: 1 - sharpness, noise: noise,
+                                    motion: movements.sorted().dropFirst(movements.count / 2).first ?? 0)
+    }
+
+    private static func luma(_ image: CIImage, croppedTo crop: CGRect, width: Int, height: Int, context: CIContext) -> [UInt8] {
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        let tile = image.cropped(to: crop)
+            .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+            .transformed(by: CGAffineTransform(scaleX: Double(width) / crop.width, y: Double(height) / crop.height))
+        pixels.withUnsafeMutableBytes { bytes in
+            if let address = bytes.baseAddress {
+                context.render(tile, toBitmap: address, rowBytes: width, bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                               format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
+            }
+        }
+        return pixels
+    }
+
+    private static func metrics(_ pixels: [UInt8], width: Int, height: Int) -> Metrics {
+        guard width >= 16, height >= 16 else { return Metrics(blocking: 0, sharpness: 0, noise: 0) }
+        var seams = 0.0, inner = 0.0, fine = 0.0
+        var seamCount = 0.0, innerCount = 0.0, fineCount = 0.0, sharp = 0.0, textured = 0.0
+        for y in 1..<(height - 1) {
+            for x in 1..<(width - 1) {
+                let index = y * width + x
+                let p = Double(pixels[index])
+                let left = Double(pixels[index - 1]), right = Double(pixels[index + 1])
+                let up = Double(pixels[index - width]), down = Double(pixels[index + width])
+                let horizontal = abs(p - left), vertical = abs(p - up)
+                if x.isMultiple(of: 8) { seams += min(32, horizontal); seamCount += 1 }
+                else { inner += min(32, horizontal); innerCount += 1 }
+                if y.isMultiple(of: 8) { seams += min(32, vertical); seamCount += 1 }
+                else { inner += min(32, vertical); innerCount += 1 }
+                let detail = max(abs(right - left), abs(down - up))
+                if detail >= 4 { textured += 1; if detail > 16 { sharp += 1 } }
+                if detail <= 7 && (12...245).contains(p) {
+                    fine += min(18, abs(p - (left + right + up + down) / 4))
+                    fineCount += 1
+                }
+            }
+        }
+        let average = inner / max(1, innerCount)
+        let excess = (seams / max(1, seamCount) - average) / max(2, average)
+        return Metrics(blocking: min(1, max(0, excess * 0.65)),
+                       sharpness: textured < Double(width * height) * 0.012 ? 1 : min(1, sharp / textured * 1.65),
+                       noise: min(1, fine / max(1, fineCount) / 5))
     }
 }
 
@@ -449,9 +595,11 @@ final class SuperResolution {
         let count = Double(height * (width - 2))
         let roughness = min(1, curvature / (count * 16))
         let softness = 1 - min(1, edges / (count * 36))
-        let temporal = min(1, movement / (count * 30))
+        let difference = movement / count
+        let sceneChanged = difference > 42
+        let temporal = sceneChanged ? 0 : min(1, difference / 30)
         let target = min(0.8, (0.32 + roughness * 0.25 + softness * 0.22) * (1 - 0.4 * temporal))
-        let smoothed = previous.map { $0.strength * 0.87 + target * 0.13 } ?? target
+        let smoothed = sceneChanged ? target : (previous.map { $0.strength * 0.87 + target * 0.13 } ?? target)
         if statistics.count > 16 { statistics.removeAll(keepingCapacity: true) }
         statistics[clip] = Statistics(time: time, luma: luma, strength: smoothed)
         return (smoothed, min(1, flatNoise / (count * 7)))

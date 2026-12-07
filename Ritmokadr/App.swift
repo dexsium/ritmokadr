@@ -2,6 +2,7 @@ import AVKit
 import CoreTransferable
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 private let accent = Color(red: 0.79, green: 0.99, blue: 0.39)
@@ -30,7 +31,6 @@ struct PhotoAsset: Transferable {
 @main
 struct RitmokadrApp: App {
     @StateObject private var library = Library()
-    @UIApplicationDelegateAdaptor(RitmokadrDelegate.self) private var delegate
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -38,7 +38,7 @@ struct RitmokadrApp: App {
             ProjectsView(library: library)
                 .environmentObject(ExportSession.shared)
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    ExportComputeMode.shared.setBackground(phase == .background)
+                    ExportSession.shared.updateScene(isActive: phase == .active, isBackground: phase == .background)
                 }
                 .task {
                     #if DEBUG
@@ -53,13 +53,6 @@ struct RitmokadrApp: App {
                     get: { library.error != nil }, set: { if !$0 { library.error = nil } }
                 )) { Button("OK") {} } message: { Text(library.error ?? "") }
         }
-    }
-}
-
-final class RitmokadrDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        ExportSession.shared.register()
-        return true
     }
 }
 
@@ -426,6 +419,13 @@ private struct PreviewRequest: Equatable {
     let proxies: [String: URL]
 }
 
+private struct CanvasAlignment: OptionSet {
+    let rawValue: Int
+    static let horizontal = Self(rawValue: 1 << 0)
+    static let vertical = Self(rawValue: 1 << 1)
+    static let frame = Self(rawValue: 1 << 2)
+}
+
 private struct ClipPreviewProjection {
     let base: MotionKey
     let point: CGPoint
@@ -495,6 +495,7 @@ struct Editor: View {
     @GestureState private var titleGesture: CanvasGestureChange?
     @GestureState private var clipCanvasGesture: CanvasGestureChange?
     @State private var clipGestureValues: CanvasGestureChange?
+    @State private var clipAlignment: CanvasAlignment?
     @GestureState private var timelineTrim: TimelineTrim?
     @State private var timelineTrimTravel = 0.0
     @State private var timelineBounds = CGRect.zero
@@ -675,7 +676,10 @@ struct Editor: View {
         .task(id: previewRequest) { await refresh(previewRequest) }
         .task(id: previewProxySources) { await preparePreviewProxies() }
         .onChange(of: clipCanvasGesture == nil) { _, ended in
-            if ended { clipGestureValues = nil }
+            if ended {
+                clipGestureValues = nil
+                clipAlignment = nil
+            }
         }
         .onChange(of: profile) { _, value in edit { $0.exportProfile = value } }
         .onChange(of: scenePhase) { _, phase in
@@ -1578,8 +1582,9 @@ struct Editor: View {
                 .font(.footnote).foregroundStyle(.secondary)
             if model != .off || clips.contains(where: project.appliesAI) {
                 if !profile.allowsAI {
-                    Button("Преобразовать в SDR и улучшить") { profile = .main10SDR }
-                    if profile.hdr { Button("Сохранить HDR без ИИ") { edit { $0.aiSkipIncompatible = true } } }
+                    Text("Экспорт \(profile.shortLabel) пройдёт без ИИ-увеличения. Выбор модели сохранится для 4K SDR.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button(profile.hdr ? "Перейти на 4K SDR с ИИ" : "Перейти на 4K с ИИ") { profile = .main10SDR }
                 }
                 Toggle("Только выбранные клипы", isOn: Binding(get: { project.aiSelectedOnly == true },
                                                               set: { value in edit { $0.aiSelectedOnly = value } }))
@@ -1593,7 +1598,8 @@ struct Editor: View {
                             }
                         }))
                     }
-                    if project.appliesAI(to: clip), let summary = modelSummary[clip.id] {
+                    if project.appliesAI(to: clip) {
+                        let summary = modelSummary[clip.id] ?? "Проверка исходника…"
                         Text("\(clip.name) · \(summary)").font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -1625,8 +1631,13 @@ struct Editor: View {
                     continue
                 }
                 let size = try await RenderPlan.sourceSize(track, rotation: clip.rotation)
-                let decision = RenderPlan.upscaleDecision(snapshot, clip: clip, profile: mode, size: size)
-                result[clip.id] = decision.0.map { "\($0.rawValue) · \(Int(size.width))×\(Int(size.height))" } ?? decision.1
+                let url = library.media.appendingPathComponent(clip.file)
+                let quality = await RenderPlan.sourceQuality(snapshot, clip: clip, profile: mode, url: url, size: size)
+                guard !Task.isCancelled else { return }
+                let decision = RenderPlan.upscaleDecision(snapshot, clip: clip, profile: mode, size: size, quality: quality)
+                let reason = quality.map { " · \($0.description)" } ?? ""
+                result[clip.id] = decision.model.map { "\($0.rawValue) · \(Int(size.width))×\(Int(size.height))" + reason }
+                    ?? decision.error ?? decision.note
             } catch { result[clip.id] = "Не удалось проверить исходник" }
         }
         if !Task.isCancelled && snapshot == project && mode == profile { modelSummary = result }
@@ -1721,6 +1732,7 @@ struct Editor: View {
     private var exportStatus: String {
         if exported != nil { return "Видео готово" }
         if exporter.cancelling { return "Отменяем экспорт" }
+        if exporter.waitingForForeground { return "Экспорт продолжится после возврата в приложение" }
         if !exporter.rendering { return "Подготовка видео" }
         if !exporter.wroteFrame { return "Обработка первого кадра" }
         return "Экспортируем видео"
@@ -1775,10 +1787,11 @@ struct Editor: View {
             let projection = clipCanvasGesture.flatMap { change in
                 target.map { point in
                     ClipPreviewProjection(base: position, point: point,
-                                          zoomRatio: clipZoom(position.zoom * change.magnification) / position.zoom,
+                                          zoomRatio: clipZoom(position.zoom * change.magnification, snapping: change.magnification != 1) / position.zoom,
                                           degrees: change.degrees)
                 }
             } ?? heldClipProjection
+            let fitsFrame = (clipCanvasGesture?.magnification ?? 1) != 1 && clipAlignment?.contains(.frame) == true
             ZStack {
                 ZStack {
                     Color.black
@@ -1809,7 +1822,8 @@ struct Editor: View {
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
                 .overlay {
-                    Rectangle().strokeBorder(pickedClip ? accent : .white.opacity(0.18), lineWidth: pickedClip ? 2 : 1)
+                    Rectangle().strokeBorder(pickedClip || fitsFrame ? accent : .white.opacity(0.18),
+                                             lineWidth: fitsFrame ? 3 : pickedClip ? 2 : 1)
                         .frame(width: min(width, proxy.size.width), height: min(height, proxy.size.height))
                         .allowsHitTesting(false)
                 }
@@ -1946,7 +1960,27 @@ struct Editor: View {
         } ?? project.primary.last
     }
 
-    private func clipZoom(_ value: Double) -> Double { min(3, max(0.4, value)) }
+    private func clipZoom(_ value: Double, snapping: Bool) -> Double {
+        if snapping && abs(value - 1) < 0.035 { return 1 }
+        return min(3, max(0.4, value))
+    }
+
+    private func alignmentFeedback(_ change: CanvasGestureChange, base: MotionKey, width: CGFloat, height: CGFloat) {
+        let point = clipPosition(for: change, base: base, width: width, height: height)
+        let zoom = clipZoom(base.zoom * change.magnification, snapping: change.magnification != 1)
+        var targets: CanvasAlignment = []
+        if point.x == 0 { targets.insert(.horizontal) }
+        if point.y == 0 { targets.insert(.vertical) }
+        if zoom == 1 { targets.insert(.frame) }
+        var initial: CanvasAlignment = []
+        if base.x == 0 { initial.insert(.horizontal) }
+        if base.y == 0 { initial.insert(.vertical) }
+        if base.zoom == 1 { initial.insert(.frame) }
+        if !targets.subtracting(clipAlignment ?? initial).isEmpty {
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
+        clipAlignment = targets
+    }
 
     private func clipTransformGesture(_ clip: Clip?, base: MotionKey, width: CGFloat, height: CGFloat) -> some Gesture {
         CanvasGestureChange.recognize(distance: 5)
@@ -1955,7 +1989,9 @@ struct Editor: View {
         }
         .onChanged { value in
             guard let clip, heldClipProjection == nil else { return }
-            clipGestureValues = CanvasGestureChange(value, previous: clipGestureValues)
+            let change = CanvasGestureChange(value, previous: clipGestureValues)
+            clipGestureValues = change
+            alignmentFeedback(change, base: base, width: width, height: height)
             if player.rate != 0 { player.pause() }
             if selected != clip.id { selectCanvasClip(clip) }
         }
@@ -1963,8 +1999,9 @@ struct Editor: View {
             guard let clip, heldClipProjection == nil else { return }
             let change = CanvasGestureChange(value, previous: clipGestureValues)
             clipGestureValues = nil
+            clipAlignment = nil
             let point = clipPosition(for: change, base: base, width: width, height: height)
-            let zoom = clipZoom(base.zoom * change.magnification)
+            let zoom = clipZoom(base.zoom * change.magnification, snapping: change.magnification != 1)
             let before = project
             updateCanvasTransform(clip, point: point, zoom: zoom, rotation: change.degrees)
             if before != project {

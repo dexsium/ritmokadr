@@ -61,11 +61,12 @@ final class ExportCancellation: @unchecked Sendable {
 @MainActor
 final class ExportSession: ObservableObject {
     static let shared = ExportSession()
-    private static let identifier = (Bundle.main.bundleIdentifier ?? "com.dexsium.ritmokadr") + ".export"
+    private static let identifierPrefix = (Bundle.main.bundleIdentifier ?? "com.dexsium.ritmokadr") + ".export."
 
     @Published private(set) var progress = 0.0
     @Published private(set) var rendering = false
     @Published private(set) var wroteFrame = false
+    @Published private(set) var waitingForForeground = false
     @Published private(set) var cancelling = false
     @Published private(set) var startedAt = Date()
     @Published private(set) var running = false
@@ -79,13 +80,32 @@ final class ExportSession: ObservableObject {
     private var cancellation: ExportCancellation?
     private var backgroundTask: BGTask?
     private var lease = UIBackgroundTaskIdentifier.invalid
-    private var registered = false
-    private var requested = false
+    private var pendingRequest: String?
+    private var taskIdentifier: String?
+    private var backgroundEpoch = 0
+    private var foreground = true
+    private var pauseAttempt = false
+    private var needsForegroundRenderer = false
+    private var previousIdleTimerState: Bool?
 
-    func register() {
-        guard #available(iOS 26.0, *), !registered else { return }
-        registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.identifier, using: .main) { task in
-            MainActor.assumeIsolated { self.attach(task) }
+    func updateScene(isActive: Bool, isBackground: Bool) {
+        ExportComputeMode.shared.setBackground(!isActive)
+        if foreground && !isActive { backgroundEpoch += 1 }
+        foreground = isActive
+        updateIdleTimer()
+        if isBackground && running && needsForegroundRenderer { interruptAttempt() }
+    }
+
+    private func interruptAttempt() {
+        pauseAttempt = true
+        waitingForForeground = true
+        cancellation?.cancel()
+    }
+
+    private func beginLease() {
+        guard lease == .invalid && backgroundTask == nil else { return }
+        lease = UIApplication.shared.beginBackgroundTask(withName: "Ritmokadr video export") { [weak self] in
+            MainActor.assumeIsolated { self?.expireLease() }
         }
     }
 
@@ -103,24 +123,34 @@ final class ExportSession: ObservableObject {
         cancelling = false
         startedAt = Date()
         running = true
+        updateIdleTimer()
         projectID = project.id
         self.profile = profile
-        lease = UIApplication.shared.beginBackgroundTask(withName: "Ritmokadr video export") { [weak self] in
-            MainActor.assumeIsolated { self?.expireLease() }
-        }
-        if #available(iOS 26.0, *), registered {
-            let request = BGContinuedProcessingTaskRequest(identifier: Self.identifier, title: "Ритмокадр",
-                                                           subtitle: "Экспорт видео")
-            request.strategy = .fail
-            do {
-                try BGTaskScheduler.shared.submit(request)
-                requested = true
-            } catch {
-                // Keep the standard UIKit background allowance when the scheduler is busy.
+        waitingForForeground = false
+        pauseAttempt = false
+        needsForegroundRenderer = false
+        beginLease()
+        if #available(iOS 26.0, *) {
+            let id = Self.identifierPrefix + UUID().uuidString
+            let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { [weak self] task in
+                MainActor.assumeIsolated {
+                    if let self { self.attach(task) }
+                    else { task.setTaskCompleted(success: false) }
+                }
+            }
+            if registered {
+                taskIdentifier = id
+                pendingRequest = id
+                let request = BGContinuedProcessingTaskRequest(identifier: id, title: "Ритмокадр", subtitle: "Экспорт видео")
+                request.strategy = .queue
+                do {
+                    try BGTaskScheduler.shared.submit(request)
+                } catch {
+                    pendingRequest = nil
+                    taskIdentifier = nil
+                }
             }
         }
-        let cancellation = ExportCancellation()
-        self.cancellation = cancellation
         work = Task {
             let url = URL.temporaryDirectory.appendingPathComponent("Ritmokadr-\(UUID().uuidString).mp4")
             var completed = false
@@ -129,16 +159,7 @@ final class ExportSession: ObservableObject {
                 finish(success: completed)
             }
             do {
-                let plan = try await RenderPlan.make(project, media: media, profile: profile, backgroundSafe: true,
-                                                     cancellation: cancellation)
-                rendering = true
-                try await Exporter.write(plan, to: url) { fraction in
-                    Task { @MainActor in
-                        guard self.running && !self.cancelling else { return }
-                        self.wroteFrame = true
-                        self.updateProgress(fraction)
-                    }
-                }
+                try await export(project: project, media: media, profile: profile, to: url)
                 try Task.checkCancellation()
                 updateProgress(1)
                 result = url
@@ -147,6 +168,66 @@ final class ExportSession: ObservableObject {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
         }
+    }
+
+    private func export(project: EditProject, media: URL, profile: OutputProfile, to url: URL) async throws {
+        var triedSoftware = false
+        while true {
+            try Task.checkCancellation()
+            if !foreground && (pauseAttempt || needsForegroundRenderer) {
+                try await waitForForeground()
+                triedSoftware = false
+            }
+            pauseAttempt = false
+            let epoch = backgroundEpoch
+            let attempt = ExportCancellation()
+            cancellation = attempt
+            let forceSoftware = !foreground && !needsForegroundRenderer
+            do {
+                let plan = try await RenderPlan.make(project, media: media, profile: profile, backgroundSafe: true,
+                                                     forceSoftware: forceSoftware, cancellation: attempt)
+                needsForegroundRenderer = plan.usesAppleUpscale
+                if !foreground && needsForegroundRenderer { interruptAttempt() }
+                if attempt.isCancelled { throw CancellationError() }
+                rendering = true
+                try await Exporter.write(plan, to: url) { fraction in
+                    Task { @MainActor in
+                        guard self.running && !self.cancelling && self.cancellation === attempt && !attempt.isCancelled else { return }
+                        self.wroteFrame = true
+                        self.updateProgress(fraction)
+                    }
+                }
+                return
+            } catch {
+                try Task.checkCancellation()
+                let interrupted = pauseAttempt || epoch != backgroundEpoch
+                guard interrupted || forceSoftware else { throw error }
+                try? FileManager.default.removeItem(at: url)
+                rendering = false
+                wroteFrame = false
+                progress = 0
+                updateProgress(0)
+                if !foreground && !pauseAttempt && !needsForegroundRenderer && !triedSoftware && !forceSoftware {
+                    triedSoftware = true
+                } else if !foreground {
+                    try await waitForForeground()
+                    triedSoftware = false
+                } else if !triedSoftware {
+                    triedSoftware = true
+                    beginLease()
+                } else {
+                    throw error
+                }
+            }
+        }
+    }
+
+    private func waitForForeground() async throws {
+        waitingForForeground = true
+        defer { waitingForForeground = false }
+        while !foreground { try await Task.sleep(for: .milliseconds(250)) }
+        try Task.checkCancellation()
+        beginLease()
     }
 
     func cancel() {
@@ -163,17 +244,16 @@ final class ExportSession: ObservableObject {
 
     @available(iOS 26.0, *)
     private func attach(_ task: BGTask) {
-        guard let continued = task as? BGContinuedProcessingTask, running, requested else {
+        guard let continued = task as? BGContinuedProcessingTask, running, task.identifier == taskIdentifier else {
             task.setTaskCompleted(success: false)
             return
         }
         backgroundTask = continued
-        requested = false
+        pendingRequest = nil
         continued.progress.totalUnitCount = 1000
         continued.expirationHandler = { [weak self] in
             Task { @MainActor in
                 guard let self, self.backgroundTask === continued else { return }
-                self.error = "iOS остановила фоновый экспорт. Запустите экспорт снова."
                 self.cancel()
             }
         }
@@ -189,25 +269,35 @@ final class ExportSession: ObservableObject {
     }
 
     private func expireLease() {
-        if backgroundTask == nil {
-            error = "Время фонового экспорта истекло. Запустите экспорт снова."
-            cancel()
-        }
+        if backgroundTask == nil && !foreground && running { interruptAttempt() }
         endLease()
     }
 
     private func finish(success: Bool) {
-        if requested {
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.identifier)
-            requested = false
-        }
+        if let pendingRequest { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: pendingRequest) }
+        pendingRequest = nil
+        taskIdentifier = nil
         backgroundTask?.setTaskCompleted(success: success)
         backgroundTask = nil
         endLease()
         work = nil
         cancellation = nil
         cancelling = false
+        waitingForForeground = false
+        needsForegroundRenderer = false
         running = false
+        updateIdleTimer()
+    }
+
+    private func updateIdleTimer() {
+        let app = UIApplication.shared
+        if running && foreground {
+            if previousIdleTimerState == nil { previousIdleTimerState = app.isIdleTimerDisabled }
+            app.isIdleTimerDisabled = true
+        } else if let previous = previousIdleTimerState {
+            app.isIdleTimerDisabled = previous
+            previousIdleTimerState = nil
+        }
     }
 
     private func endLease() {
@@ -1009,7 +1099,7 @@ enum Exporter {
             }
             if !advanced { try await Task.sleep(nanoseconds: 4_000_000) }
         }
-        guard wroteVideo, reader.status != .failed else { throw reader.error ?? EditError.message("Нет кадров для экспорта.") }
+        guard wroteVideo, reader.status == .completed else { throw reader.error ?? EditError.message("Чтение исходников было прервано.") }
         writer.endSession(atSourceTime: duration)
         await writer.finishWriting()
         try Task.checkCancellation()
@@ -1170,16 +1260,83 @@ enum ExportSmoke {
                 throw EditError.message("Could not read the exported clip region")
             }
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
+            try await verifyExportResolutionWithSavedAI(in: folder, source: raw)
+            try verifyAutomaticUpscalePolicy()
+            try verifyVideoOrientation()
             try await verifyMotionAndFlow(in: folder, source: raw)
             try await verifyAnimatedExport(in: folder, source: raw)
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K with saved AI and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
         }
+    }
+
+    private static func verifyVideoOrientation() throws {
+        let size = CGSize(width: 160, height: 90)
+        let portrait = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 90, ty: 0)
+        let converted = RenderPlan.coreImageOrientation(portrait, size: size)
+        let topLeft = CGPoint(x: 0, y: 90).applying(converted)
+        let bottomRight = CGPoint(x: 160, y: 0).applying(converted)
+        try require(topLeft == CGPoint(x: 90, y: 160) && bottomRight == .zero,
+                    "Portrait track metadata rotated the canvas the wrong way")
+        let mirrored = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: 160, ty: 0)
+        let mirroredPoint = CGPoint(x: 10, y: 70).applying(RenderPlan.coreImageOrientation(mirrored, size: size))
+        try require(mirroredPoint == CGPoint(x: 150, y: 70), "Mirrored track metadata was lost")
+        try require(RenderPlan.coreImageOrientation(.identity, size: size) == .identity,
+                    "An ordinary video frame changed orientation")
+    }
+
+    private static func verifyExportResolutionWithSavedAI(in folder: URL, source: Clip) async throws {
+        var project = EditProject()
+        project.canvas = .landscape
+        var clip = source
+        clip.sourceEnd = 0.16
+        clip.aiModelOverride = .esr2
+        project.primary = [clip]
+        let native = RenderPlan.upscaleDecision(project, clip: clip, profile: .ultraH264,
+                                                size: CGSize(width: 3840, height: 2160))
+        let qhd = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
+                                             size: CGSize(width: 1920, height: 1080))
+        try require(native.model == nil && native.error == nil && native.note != nil &&
+                    qhd.model == nil && qhd.error == nil && qhd.note != nil,
+                    "Saved AI model blocked 2K or tried to upscale a native 4K source")
+        project.canvas = .portrait
+        let portrait = RenderPlan.upscaleDecision(project, clip: clip, profile: .main10SDR,
+                                                  size: CGSize(width: 2160, height: 3840))
+        let unsupported = RenderPlan.upscaleDecision(project, clip: clip, profile: .main10SDR,
+                                                     size: CGSize(width: 1440, height: 2560))
+        try require(portrait.error == nil && portrait.model == nil && unsupported.error != nil,
+                    "4K bypass masked a genuinely incompatible manual request")
+        project.canvas = .landscape
+        let plan = try await RenderPlan.make(project, media: folder, profile: .qhd)
+        let output = folder.appendingPathComponent("qhd-with-saved-ai.mp4")
+        try await Exporter.write(plan, to: output) { _ in }
+        let asset = AVURLAsset(url: output)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw EditError.message("2K output did not contain video")
+        }
+        let size = try await track.load(.naturalSize)
+        try require(size == CGSize(width: 2560, height: 1440) && project.requestedModel(for: clip) == .esr2,
+                    "2K export changed the output dimensions or the saved AI choice")
+    }
+
+    private static func verifyAutomaticUpscalePolicy() throws {
+        let clean = UpscaleSourceQuality(artifacts: 0.08, softness: 0.20, noise: 0.10, motion: 0.20)
+        let compressed = UpscaleSourceQuality(artifacts: 0.6, softness: 0.55, noise: 0.26, motion: 0.19)
+        let soft = UpscaleSourceQuality(artifacts: 0.1, softness: 0.8, noise: 0.16, motion: 0.2)
+        let moving = UpscaleSourceQuality(artifacts: 0.1, softness: 0.8, noise: 0.16, motion: 0.8)
+        try require(UpscaleModel.autoCandidates(shortEdge: 720, quality: clean).first == .esr4 &&
+                    UpscaleModel.autoCandidates(shortEdge: 720, quality: compressed).first == .esr4 &&
+                    UpscaleModel.autoCandidates(shortEdge: 1080, quality: clean).first == .piper &&
+                    UpscaleModel.autoCandidates(shortEdge: 1080, quality: compressed).first == .esr2 &&
+                    UpscaleModel.autoCandidates(shortEdge: 1080, quality: soft).first == .esr2 &&
+                    UpscaleModel.autoCandidates(shortEdge: 1080, quality: moving).first == .piper &&
+                    UpscaleModel.autoCandidates(shortEdge: 1080, quality: nil).first == .esr2,
+                    "Unexpected 4K automatic model order")
     }
 
     private static func verifyAnimatedExport(in folder: URL, source: Clip) async throws {
