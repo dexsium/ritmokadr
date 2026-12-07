@@ -658,18 +658,23 @@ struct RenderPlan {
         guard profile.allowsAI else {
             return UpscaleDecision(note: "Экспорт \(profile.shortLabel) с исходным видео")
         }
-        let shortEdge = min(size.width, size.height)
-        guard shortEdge.isFinite, shortEdge > 0 else {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
             return UpscaleDecision(error: "Не удалось определить размеры кадра.")
         }
-        guard needsUpscale(size, canvas: project.canvasSize, profile: profile) else {
-            return UpscaleDecision(note: "Разрешения исходника достаточно")
-        }
+        let shortEdge = min(size.width, size.height)
+        let longEdge = max(size.width, size.height)
         let configuredModel = project.requestedModel(for: clip)
-        guard (600...1200).contains(shortEdge) else {
-            let note = "Для исходника с короткой стороной \(Int(shortEdge)) px применяется обычное масштабирование"
-            if configuredModel == .automatic { return UpscaleDecision(note: note) }
-            return UpscaleDecision(error: "Выбранная модель рассчитана на входы 720p и 1080p. Выберите «Авто» или разрешите обычное масштабирование.")
+        if configuredModel == .automatic {
+            guard needsUpscale(size, canvas: project.canvasSize, profile: profile) else {
+                return UpscaleDecision(note: "Авто · разрешения исходника достаточно. Для улучшения деталей выберите модель вручную.")
+            }
+            guard (600...1200).contains(shortEdge) else {
+                return UpscaleDecision(note: "Авто · для исходника \(Int(size.width))×\(Int(size.height)) применяется обычное масштабирование.")
+            }
+        } else if configuredModel != .apple {
+            guard shortEdge >= 600, longEdge <= 4096, size.width * size.height <= 4096 * 2160 else {
+                return UpscaleDecision(error: "Локальная модель поддерживает исходники с короткой стороной от 600 пикселей и кадром до 4K.")
+            }
         }
         if configuredModel == .apple {
             #if targetEnvironment(simulator)

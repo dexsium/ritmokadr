@@ -1370,23 +1370,26 @@ enum ExportSmoke {
         clip.sourceEnd = 0.16
         clip.aiModelOverride = .esr2
         project.primary = [clip]
+        let hasModel: (UpscaleModel) -> Bool = { $0 == .esr2 }
         let native = RenderPlan.upscaleDecision(project, clip: clip, profile: .ultraH264,
-                                                size: CGSize(width: 3840, height: 2160))
+                                                size: CGSize(width: 3840, height: 2160), modelAvailable: hasModel)
         let qhd = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
                                              size: CGSize(width: 1920, height: 1080), modelAvailable: { $0 == .esr2 })
         let sourceAtTarget = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
-                                                       size: CGSize(width: 2560, height: 1440))
-        try require(native.model == nil && native.error == nil && native.note != nil &&
-                    qhd.model == .esr2 && qhd.error == nil &&
-                    sourceAtTarget.model == nil && sourceAtTarget.error == nil,
-                    "2K AI selection or bypass of already sufficient sources failed")
+                                                       size: CGSize(width: 2560, height: 1440), modelAvailable: hasModel)
+        try require(native.model == .esr2 && qhd.model == .esr2 && sourceAtTarget.model == .esr2,
+                    "Manual AI choice was dropped for a 2K or 4K source")
         project.canvas = .portrait
         let portrait = RenderPlan.upscaleDecision(project, clip: clip, profile: .main10SDR,
-                                                  size: CGSize(width: 2160, height: 3840))
+                                                  size: CGSize(width: 2160, height: 3840), modelAvailable: hasModel)
         let unsupported = RenderPlan.upscaleDecision(project, clip: clip, profile: .main10SDR,
-                                                     size: CGSize(width: 1440, height: 2560))
-        try require(portrait.error == nil && portrait.model == nil && unsupported.error != nil,
-                    "4K bypass masked a genuinely incompatible manual request")
+                                                     size: CGSize(width: 3000, height: 5000), modelAvailable: hasModel)
+        var automatic = clip
+        automatic.aiModelOverride = .automatic
+        let autoNative = RenderPlan.upscaleDecision(project, clip: automatic, profile: .main10SDR,
+                                                    size: CGSize(width: 2160, height: 3840), modelAvailable: hasModel)
+        try require(portrait.model == .esr2 && unsupported.error != nil && autoNative.model == nil && autoNative.note != nil,
+                    "Manual portrait AI, input limits, or automatic native-resolution bypass failed")
         project.canvas = .landscape
         // The small synthetic fixture and simulator build have no usable Core ML model.
         project.aiSkipIncompatible = true
