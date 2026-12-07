@@ -299,6 +299,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var exportProfile: OutputProfile?
     var exportBitrate: Double?
     var resumeTime: Double?
+    var coverFile: String?
     var projectAI: Double?
     var duckMusic: Bool?
     var primary: [Clip] = []

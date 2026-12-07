@@ -83,7 +83,7 @@ struct ProjectsView: View {
                         HStack(spacing: 12) {
                             NavigationLink(value: project.id) {
                                 HStack {
-                                    Thumbnail(clip: project.primary.first, directory: library.media)
+                                    ProjectCover(project: project, directory: library.media)
                                         .frame(width: 70, height: 58).clipShape(RoundedRectangle(cornerRadius: 10))
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(project.name).font(.headline)
@@ -159,6 +159,22 @@ private struct Thumbnail: View {
                 if let result = try? await generator.image(at: timelineTime(clip.sourceStart)) {
                     image = UIImage(cgImage: result.image)
                 }
+            }
+        }
+    }
+}
+
+private struct ProjectCover: View {
+    let project: EditProject
+    let directory: URL
+
+    var body: some View {
+        GeometryReader { proxy in
+            if let file = project.coverFile, let image = UIImage(contentsOfFile: directory.appendingPathComponent(file).path) {
+                Image(uiImage: image).resizable().scaledToFill()
+                    .frame(width: proxy.size.width, height: proxy.size.height).clipped()
+            } else {
+                Thumbnail(clip: project.primary.first, directory: directory)
             }
         }
     }
@@ -270,6 +286,12 @@ struct Editor: View {
     @State private var showingMaterials = false
     @State private var speechStrength = 0.65
     @State private var mediaTask: Task<Void, Never>?
+    @State private var coverOpen = false
+    @State private var coverPhoto: PhotosPickerItem?
+    @State private var trimProposal: TrimProposal?
+    @State private var timelineHeight = 178.0
+    @GestureState private var timelineResize = 0.0
+    @GestureState private var canvasDrag: CGSize?
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -292,8 +314,10 @@ struct Editor: View {
             preview
             transport.padding(.horizontal, 14).padding(.vertical, 5)
             if !project.primary.isEmpty {
-                ScrollView(.vertical) { timeline }.fixedSize(horizontal: false, vertical: true)
-                    .frame(maxHeight: 205).padding(.vertical, 6)
+                previewDivider
+                timelineShortcuts
+                ScrollView(.vertical) { timeline }
+                    .frame(height: min(250, max(106, timelineHeight - timelineResize)))
             }
             if let tool { settingsPanel(tool) }
             statusPanel
@@ -328,9 +352,18 @@ struct Editor: View {
             }
         }
         .sheet(isPresented: $showingMaterials) { materialLibrary }
+        .sheet(isPresented: $coverOpen) { coverPanel }
+        .confirmationDialog("Применить ИИ-обрезку?", isPresented: Binding(
+            get: { trimProposal != nil }, set: { if !$0 { trimProposal = nil } }
+        ), presenting: trimProposal) { proposal in
+            Button("Применить") { acceptTrim(proposal) }
+            Button("Отмена", role: .cancel) {}
+        } message: { proposal in
+            Text("Оставить от \(stamp(proposal.range.lowerBound)) до \(stamp(proposal.range.upperBound)) в исходном видео.")
+        }
         .fullScreenCover(isPresented: $fullscreenPreview) {
             ZStack(alignment: .topTrailing) {
-                PlayerSurface(player: player).ignoresSafeArea().background(.black)
+                previewCanvas.ignoresSafeArea().background(.black)
                 Button { fullscreenPreview = false } label: {
                     Image(systemName: "xmark.circle.fill").font(.title).padding(16)
                 }.accessibilityLabel("Закрыть полноэкранный просмотр")
@@ -407,6 +440,121 @@ struct Editor: View {
             }
         }.padding(.horizontal, 8).padding(.vertical, 7)
         }.scrollIndicators(.hidden).background(surface)
+    }
+
+    private var timelineShortcuts: some View {
+        HStack(spacing: 12) {
+            Button { proposeTrim() } label: { Label("ИИ-обрезка", systemImage: "scissors.badge.ellipsis") }
+                .disabled(busy != nil || !project.primary.contains(where: { $0.kind == .video }))
+            Button { coverOpen = true } label: { Label("Обложка", systemImage: "photo.badge.plus") }
+            Spacer()
+        }.buttonStyle(.bordered).font(.caption).padding(.horizontal, 12).padding(.vertical, 4)
+    }
+
+    private var coverPanel: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                ProjectCover(project: project, directory: library.media)
+                    .frame(width: 200, height: 134).clipShape(RoundedRectangle(cornerRadius: 16))
+                Button { captureCover() } label: { Label("Кадр на \(stamp(time))", systemImage: "viewfinder") }
+                    .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(busy != nil)
+                PhotosPicker(selection: $coverPhoto, matching: .images) {
+                    Label("Выбрать фото", systemImage: "photo")
+                }.disabled(busy != nil)
+                if project.coverFile != nil {
+                    Button("Сбросить обложку", role: .destructive) { edit { $0.coverFile = nil } }
+                }
+                if let busy { ProgressView(busy) }
+            }.padding(20).navigationTitle("Обложка проекта").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { coverOpen = false } } }
+        }.presentationDetents([.medium])
+            .onChange(of: coverPhoto) { _, item in
+                guard let item else { return }
+                Task {
+                    await run("Сохранение обложки") {
+                        guard let imported = try await item.loadTransferable(type: PhotoAsset.self) else {
+                            throw EditError.message("Не удалось открыть выбранное фото.")
+                        }
+                        defer { try? FileManager.default.removeItem(at: imported.url) }
+                        guard let image = UIImage(contentsOfFile: imported.url.path) else {
+                            throw EditError.message("Не удалось прочитать изображение.")
+                        }
+                        try saveCover(image)
+                    }
+                    coverPhoto = nil
+                }
+            }
+    }
+
+    private func captureCover() {
+        player.pause()
+        let snapshot = project
+        let position = min(time, max(0, project.duration - 1 / Double(project.fps)))
+        Task {
+            await run("Подготовка обложки") {
+                let plan = try await RenderPlan.make(snapshot, media: library.media, profile: profile, preview: true)
+                let generator = AVAssetImageGenerator(asset: plan.asset)
+                generator.videoComposition = plan.video
+                generator.maximumSize = CGSize(width: 1024, height: 1024)
+                generator.requestedTimeToleranceBefore = timelineTime(0.08)
+                generator.requestedTimeToleranceAfter = timelineTime(0.08)
+                let result = try await generator.image(at: timelineTime(position))
+                try saveCover(UIImage(cgImage: result.image))
+            }
+        }
+    }
+
+    private func saveCover(_ image: UIImage) throws {
+        let ratio = min(1, 1200 / max(image.size.width, image.size.height))
+        let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let data = resized.jpegData(compressionQuality: 0.88) else { throw EditError.message("Не удалось записать обложку.") }
+        let file = UUID().uuidString + ".jpg"
+        let output = library.media.appendingPathComponent(file)
+        try data.write(to: output, options: .atomic)
+        edit { $0.coverFile = file }
+        if project.coverFile != file { try? FileManager.default.removeItem(at: output) }
+    }
+
+    private struct TrimProposal {
+        let clip: Clip
+        let range: ClosedRange<Double>
+    }
+
+    private func proposeTrim() {
+        let visible = project.primary.last { clip in
+            let start = project.offset(of: clip.id) ?? 0
+            return clip.kind == .video && time >= start && time < start + clip.length
+        }
+        guard let clip = active.flatMap({ $0.kind == .video ? $0 : nil })
+            ?? visible ?? project.primary.first(where: { $0.kind == .video }) else { return }
+        let url = library.media.appendingPathComponent(clip.file)
+        Task {
+            await run("ИИ-анализ клипа") {
+                guard let range = try await MotionAnalysis.suggestTrim(clip, url: url) else {
+                    error = "Не нашёл края, которые можно уверенно убрать. Клип сохранён целиком."
+                    return
+                }
+                trimProposal = TrimProposal(clip: clip, range: range)
+            }
+        }
+    }
+
+    private func acceptTrim(_ proposal: TrimProposal) {
+        guard clips.contains(proposal.clip) else { return }
+        edit { draft in
+            if let index = draft.primary.firstIndex(where: { $0.id == proposal.clip.id }) {
+                draft.primary[index].sourceStart = proposal.range.lowerBound
+                draft.primary[index].sourceEnd = proposal.range.upperBound
+            } else if let index = draft.overlays.firstIndex(where: { $0.id == proposal.clip.id }) {
+                draft.overlays[index].sourceStart = proposal.range.lowerBound
+                draft.overlays[index].sourceEnd = proposal.range.upperBound
+            }
+        }
     }
 
     private func toolLabel(_ title: String, icon: String, selected: Bool) -> some View {
@@ -802,13 +950,104 @@ struct Editor: View {
                 ContentUnavailableView("Добавьте видео или фото", systemImage: "film",
                                        description: Text("Выберите материалы в нижней панели."))
             } else {
-                PlayerSurface(player: player)
+                previewCanvas
                 if compare {
                     HStack { Text("До"); Spacer(); Text("После") }
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
                 }
             }
-        }.frame(minHeight: 115, maxHeight: .infinity).frame(maxWidth: .infinity).background(.black)
+        }.frame(minHeight: 148, maxHeight: .infinity).frame(maxWidth: .infinity).background(.black)
+    }
+
+    private var previewDivider: some View {
+        Capsule().fill(.white.opacity(0.35)).frame(width: 42, height: 4)
+            .frame(maxWidth: .infinity, minHeight: 22)
+            .background(surface)
+            .contentShape(Rectangle())
+            .gesture(DragGesture().updating($timelineResize) { value, state, _ in
+                state = value.translation.height
+            }.onEnded { value in
+                timelineHeight = min(250, max(106, timelineHeight - value.translation.height))
+            })
+            .accessibilityLabel("Высота предпросмотра")
+            .accessibilityAdjustableAction { direction in
+                if direction == .increment { timelineHeight = max(106, timelineHeight - 22) }
+                if direction == .decrement { timelineHeight = min(250, timelineHeight + 22) }
+            }
+    }
+
+    private var previewCanvas: some View {
+        GeometryReader { proxy in
+            let output: CGSize = profile.main10 && project.canvas == .square
+                ? CGSize(width: 1920, height: 1080) : project.canvas.size
+            let zoom = min(proxy.size.width / output.width, proxy.size.height / output.height)
+            let width = output.width * zoom
+            let height = output.height * zoom
+            let actualWidth = profile.main10 && project.canvas == .square ? height : width
+            let clip = positionedClip
+            let base = clip.map { $0.motion(at: cursorSourceTime($0)) }
+            let target = canvasDrag.map { dragPosition($0, base: base, width: actualWidth, height: height) }
+            let position = base ?? MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
+            ZStack {
+                Color.black
+                PlayerSurface(player: player)
+                    .offset(x: (target.map { $0.x - position.x } ?? 0) * actualWidth,
+                            y: -(target.map { $0.y - position.y } ?? 0) * height)
+                if let target {
+                    Rectangle().fill(abs(target.x) < 0.001 ? accent : .white.opacity(0.65))
+                        .frame(width: 1, height: height)
+                    Rectangle().fill(abs(target.y) < 0.001 ? accent : .white.opacity(0.65))
+                        .frame(width: width, height: 1)
+                }
+            }.frame(width: width, height: height)
+                .clipped()
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 5)
+                    .updating($canvasDrag) { value, state, _ in
+                        if clip != nil { state = value.translation }
+                    }
+                    .onChanged { _ in player.pause() }
+                    .onEnded { value in
+                        guard let clip else { return }
+                        updateCanvasPosition(clip, point: dragPosition(value.translation, base: base, width: actualWidth, height: height))
+                    })
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var positionedClip: Clip? {
+        if let active, active.kind != .audio { return active }
+        return project.primary.last { clip in
+            let start = project.offset(of: clip.id) ?? 0
+            return time >= start && time < start + clip.length
+        } ?? project.primary.last
+    }
+
+    private func dragPosition(_ drag: CGSize, base: MotionKey?, width: CGFloat, height: CGFloat) -> CGPoint {
+        func snap(_ value: Double) -> Double { abs(value) < 0.025 ? 0 : min(1, max(-1, value)) }
+        return CGPoint(x: snap((base?.x ?? 0) + drag.width / max(1, width)),
+                       y: snap((base?.y ?? 0) - drag.height / max(1, height)))
+    }
+
+    private func updateCanvasPosition(_ clip: Clip, point: CGPoint) {
+        let sourceTime = cursorSourceTime(clip)
+        func update(_ clip: inout Clip) {
+            if let motion = clip.motion, !motion.isEmpty {
+                var key = clip.motion(at: sourceTime)
+                key.sourceTime = sourceTime
+                key.x = point.x
+                key.y = point.y
+                clip.motion = (motion.filter { abs($0.sourceTime - sourceTime) >= 0.004 } + [key])
+                    .sorted { $0.sourceTime < $1.sourceTime }
+            } else {
+                clip.x = point.x
+                clip.y = point.y
+            }
+        }
+        edit { draft in
+            if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) { update(&draft.primary[index]) }
+            if let index = draft.overlays.firstIndex(where: { $0.id == clip.id }) { update(&draft.overlays[index]) }
+        }
     }
 
     private var transport: some View {

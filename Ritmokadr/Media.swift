@@ -148,6 +148,58 @@ final class ExportSession: ObservableObject {
 }
 
 enum MotionAnalysis {
+    static func suggestTrim(_ clip: Clip, url: URL) async throws -> ClosedRange<Double>? {
+        let reader = generator(url: url)
+        let times = sampleTimes(clip, rate: 7, limit: 165)
+        guard times.count >= 8 else { return nil }
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let gray = CGColorSpace(name: CGColorSpace.linearGray)
+        var previous: [UInt8]?
+        var scores: [Double] = [0]
+        for time in times {
+            try Task.checkCancellation()
+            let frame = try await reader.image(at: timelineTime(time)).image
+            let result = try autoreleasepool {
+                let request = VNGenerateAttentionBasedSaliencyImageRequest()
+                try VNImageRequestHandler(cgImage: frame, options: [:]).perform([request])
+                let area = request.results?.first?.salientObjects?.first?.boundingBox
+                let sample = CIImage(cgImage: frame).transformed(by: CGAffineTransform(
+                    scaleX: 32 / Double(frame.width), y: 24 / Double(frame.height)
+                ))
+                var pixels = [UInt8](repeating: 0, count: 32 * 24)
+                pixels.withUnsafeMutableBytes { bytes in
+                    if let base = bytes.baseAddress {
+                        context.render(sample, toBitmap: base, rowBytes: 32,
+                                       bounds: CGRect(x: 0, y: 0, width: 32, height: 24), format: .L8, colorSpace: gray)
+                    }
+                }
+                return (pixels, area)
+            }
+            if let previous {
+                var change = 0.0
+                var weight = 0.0
+                for index in result.0.indices {
+                    let point = CGPoint(x: (Double(index % 32) + 0.5) / 32, y: (Double(index / 32) + 0.5) / 24)
+                    let importance = result.1?.contains(point) == true ? 3.0 : 1.0
+                    change += Double(abs(Int(result.0[index]) - Int(previous[index]))) * importance
+                    weight += importance
+                }
+                scores.append(change / weight)
+            }
+            previous = result.0
+        }
+        let ranked = scores.sorted()
+        let threshold = max(2.5, ranked[Int(Double(ranked.count - 1) * 0.8)] * 0.35)
+        let active = scores.indices.dropFirst().filter { index in
+            scores[index] >= threshold && (scores[index - 1] >= threshold || (index + 1 < scores.count && scores[index + 1] >= threshold))
+        }
+        guard let first = active.first, let last = active.last else { return nil }
+        let start = max(clip.sourceStart, times[first - 1] - 0.22)
+        let end = min(clip.sourceEnd, times[last] + 0.28)
+        guard end - start >= 0.55, start - clip.sourceStart >= 0.22 || clip.sourceEnd - end >= 0.22 else { return nil }
+        return start...end
+    }
+
     static func image(_ clip: Clip, url: URL, at time: Double, fullResolution: Bool = false) async throws -> CGImage {
         let reader = generator(url: url)
         if fullResolution { reader.maximumSize = .zero }
@@ -800,6 +852,12 @@ enum ExportSmoke {
             SavedTemplate(id: UUID(), name: "Mono", canvas: .landscape, look: .mono,
                           intensity: 1, transition: 0).apply(to: &project)
             let plan = try await RenderPlan.make(project, media: folder, profile: .compact, backgroundSafe: true)
+            let coverGenerator = AVAssetImageGenerator(asset: plan.asset)
+            coverGenerator.videoComposition = plan.video
+            let cover = try await coverGenerator.image(at: timelineTime(0.15)).image
+            let coverPixel = pixel(cover)
+            try require(coverPixel.max()! - coverPixel.min()! < 18 && coverPixel.max()! > 5,
+                        "Could not generate an edited cover frame")
             let output = folder.appendingPathComponent("example.mp4")
             try await Exporter.write(plan, to: output) { _ in }
             let exported = AVURLAsset(url: output)
@@ -811,7 +869,7 @@ enum ExportSmoke {
             let frame = try await MotionAnalysis.image(clip, url: output, at: 0.15)
             let gray = pixel(frame)
             try require(gray.max()! - gray.min()! < 18 && gray.max()! > 5, "Effect preset was not rendered into the MP4")
-            let result = "PASS: reverse frame order, speech filtering, speed mapping and duration, catalog effect, MP4 video and audio."
+            let result = "PASS: reverse frame order, speech filtering, speed mapping and duration, catalog effect, edited cover frame, MP4 video and audio."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
