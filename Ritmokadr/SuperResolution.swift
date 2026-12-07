@@ -410,6 +410,8 @@ final class SuperResolution {
         let tile = model.modelDescription.inputDescriptionsByName[inputName]?.imageConstraint?.pixelsWide ?? 128
         let halo = tile > 128 ? 32 : 24
         let step = tile - 2 * halo
+        let width = Int(extent.width)
+        let height = Int(extent.height)
         let scene = adaptiveStrength(image, clip: clip, time: time)
         let adjusted = scene.strength * strength
         let baseline = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
@@ -417,21 +419,33 @@ final class SuperResolution {
         let denoised = image.clampedToExtent().applyingFilter("CINoiseReduction", parameters: [
             "inputNoiseLevel": scene.noise * strength * 0.015, "inputSharpness": 0.0
         ]).transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
-        let frameBuffer = try pixelBuffer(width: Int(extent.width), height: Int(extent.height))
+        let frameBuffer = try pixelBuffer(width: width, height: height)
         let frameBounds = CGRect(origin: .zero, size: extent.size)
         context.render(denoised, to: frameBuffer, bounds: frameBounds, colorSpace: rgb)
         let source = CIImage(cvPixelBuffer: frameBuffer, options: [.colorSpace: rgb]).clampedToExtent()
+        // Render the padded source once with the same clamp and color conversion used by each tile.
+        let paddedWidth = (width - 1) / step * step + tile
+        let paddedHeight = (height - 1) / step * step + tile
+        let paddedBounds = CGRect(x: 0, y: 0, width: paddedWidth, height: paddedHeight)
+        let padded = try pixelBuffer(width: paddedWidth, height: paddedHeight)
+        let shifted = source.transformed(by: CGAffineTransform(translationX: halo, y: halo))
+        context.render(shifted, to: padded, bounds: paddedBounds, colorSpace: rgb)
         let tileBuffer = try pixelBuffer(width: tile, height: tile)
         let features = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: tileBuffer)])
+        guard CVPixelBufferLockBaseAddress(padded, .readOnly) == kCVReturnSuccess else {
+            throw EditError.message("Не удалось прочитать подготовленный кадр модели.")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(padded, .readOnly) }
         var rows: [CIImage] = []
-        for y in stride(from: 0, to: Int(extent.height), by: step) {
+        for y in stride(from: 0, to: height, by: step) {
             var row: CIImage?
-            for x in stride(from: 0, to: Int(extent.width), by: step) {
+            for x in stride(from: 0, to: width, by: step) {
                 if cancelled() { throw CancellationError() }
-                let area = CGRect(x: x, y: y, width: min(step, Int(extent.width) - x), height: min(step, Int(extent.height) - y))
+                let area = CGRect(x: x, y: y, width: min(step, width - x), height: min(step, height - y))
+                try Self.copyInferenceTile(from: padded, x: x, y: y, to: tileBuffer)
                 let tileImage = try autoreleasepool {
-                    try predict(model, source: source, x: x - halo, y: y - halo, size: tile, factor: factor,
-                                input: tileBuffer, features: features, outputName: outputName)
+                    try predict(model, x: x - halo, y: y - halo, size: tile, factor: factor,
+                                features: features, outputName: outputName)
                 }
                 let keep = area.applying(CGAffineTransform(scaleX: magnification, y: magnification))
                 let cropped = tileImage.cropped(to: keep)
@@ -590,11 +604,29 @@ final class SuperResolution {
         return input
     }
 
-    private func predict(_ model: MLModel, source: CIImage, x: Int, y: Int, size: Int, factor: Int,
-                         input: CVPixelBuffer, features: MLDictionaryFeatureProvider, outputName: String) throws -> CIImage {
-        let region = CGRect(x: 0, y: 0, width: size, height: size)
-        let tile = source.transformed(by: CGAffineTransform(translationX: -Double(x), y: -Double(y))).cropped(to: region)
-        context.render(tile, to: input, bounds: region, colorSpace: rgb)
+    // The source is already locked for reading. Core Image coordinates begin at the bottom,
+    // while Core Video stores the top row first.
+    static func copyInferenceTile(from source: CVPixelBuffer, x: Int, y: Int, to tile: CVPixelBuffer) throws {
+        guard CVPixelBufferLockBaseAddress(tile, []) == kCVReturnSuccess else {
+            throw EditError.message("Не удалось записать плитку модели.")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(tile, []) }
+        guard let sourceBytes = CVPixelBufferGetBaseAddress(source), let tileBytes = CVPixelBufferGetBaseAddress(tile) else {
+            throw EditError.message("Не удалось получить доступ к пикселям модели.")
+        }
+        let sourceStride = CVPixelBufferGetBytesPerRow(source)
+        let tileStride = CVPixelBufferGetBytesPerRow(tile)
+        let width = CVPixelBufferGetWidth(tile)
+        let height = CVPixelBufferGetHeight(tile)
+        let top = CVPixelBufferGetHeight(source) - y - height
+        for row in 0..<height {
+            let input = sourceBytes.advanced(by: (top + row) * sourceStride + x * 4)
+            tileBytes.advanced(by: row * tileStride).copyMemory(from: input, byteCount: width * 4)
+        }
+    }
+
+    private func predict(_ model: MLModel, x: Int, y: Int, size: Int, factor: Int,
+                         features: MLDictionaryFeatureProvider, outputName: String) throws -> CIImage {
         let response = try model.prediction(from: features)
         guard let output = response.featureValue(for: outputName)?.imageBufferValue,
               CVPixelBufferGetWidth(output) == size * factor, CVPixelBufferGetHeight(output) == size * factor else {
@@ -603,6 +635,49 @@ final class SuperResolution {
         return CIImage(cvPixelBuffer: output, options: [.colorSpace: rgb])
             .transformed(by: CGAffineTransform(translationX: Double(x * factor), y: Double(y * factor)))
     }
+
+    #if DEBUG
+    func verifyInferenceTiles() throws {
+        let frame = CGRect(x: 0, y: 0, width: 21, height: 15)
+        let pattern = CIImage(color: CIColor(red: 0.1, green: 0.9, blue: 0.2))
+            .cropped(to: CGRect(x: 0, y: 9, width: 12, height: 6))
+            .composited(over: CIImage(color: CIColor(red: 0.9, green: 0.1, blue: 0.2)).cropped(to: frame))
+        let buffer = try pixelBuffer(width: 21, height: 15)
+        context.render(pattern, to: buffer, bounds: frame, colorSpace: rgb)
+        let source = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: rgb]).clampedToExtent()
+        let padded = try pixelBuffer(width: 32, height: 28)
+        let bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+        context.render(source.transformed(by: CGAffineTransform(translationX: 2, y: 2)),
+                       to: padded, bounds: CGRect(x: 0, y: 0, width: 32, height: 28), colorSpace: rgb)
+        let reference = try pixelBuffer(width: 8, height: 8)
+        let result = try pixelBuffer(width: 8, height: 8)
+        func pixels(_ buffer: CVPixelBuffer) throws -> Data {
+            guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+                throw EditError.message("Cannot read the model tile fixture")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let bytes = CVPixelBufferGetBaseAddress(buffer) else {
+                throw EditError.message("No model tile fixture pixels")
+            }
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            var data = Data()
+            for row in 0..<8 { data.append(bytes.assumingMemoryBound(to: UInt8.self).advanced(by: row * stride), count: 32) }
+            return data
+        }
+        guard CVPixelBufferLockBaseAddress(padded, .readOnly) == kCVReturnSuccess else {
+            throw EditError.message("Cannot read the padded frame fixture")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(padded, .readOnly) }
+        for (x, y) in [(0, 0), (8, 8), (20, 12)] {
+            let previous = source.transformed(by: CGAffineTransform(translationX: 2 - x, y: 2 - y)).cropped(to: bounds)
+            context.render(previous, to: reference, bounds: bounds, colorSpace: rgb)
+            try Self.copyInferenceTile(from: padded, x: x, y: y, to: result)
+            guard try pixels(reference) == pixels(result) else {
+                throw EditError.message("Optimized RealESRGAN tile differs at \(x), \(y)")
+            }
+        }
+    }
+    #endif
 
     private func adaptiveStrength(_ image: CIImage, clip: UUID, time: Double) -> (strength: Double, noise: Double) {
         let width = 32

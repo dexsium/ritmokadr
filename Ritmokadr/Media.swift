@@ -1308,6 +1308,7 @@ enum ExportSmoke {
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
             try await verifyExportResolutionWithSavedAI(in: folder, source: raw)
             try verifyAutomaticUpscalePolicy()
+            try SuperResolution(backgroundSafe: true).verifyInferenceTiles()
             try verifyVideoOrientation()
             try await verifyMotionAndFlow(in: folder, source: raw)
             try await verifyAnimatedExport(in: folder, source: raw)
