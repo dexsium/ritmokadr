@@ -26,6 +26,35 @@ struct MotionKey: Codable, Equatable, Identifiable {
     var zoom: Double
     var opacity: Double
     var rotation: Double?
+    var outgoingCurve: MotionCurve?
+}
+
+enum MotionCurve: String, Codable, CaseIterable, Identifiable {
+    case linear = "Линейная"
+    case easeIn = "Плавный старт"
+    case easeOut = "Плавный финиш"
+    case smooth = "Плавная S-кривая"
+    case strong = "Крутая S-кривая"
+
+    var id: Self { self }
+
+    func progress(_ t: Double) -> Double {
+        switch self {
+        case .linear: t
+        case .easeIn: t * t * t
+        case .easeOut: 1 - pow(1 - t, 3)
+        case .smooth: t * t * (3 - 2 * t)
+        case .strong: t * t * t * (10 + t * (-15 + 6 * t))
+        }
+    }
+
+    var reversed: Self {
+        switch self {
+        case .easeIn: .easeOut
+        case .easeOut: .easeIn
+        default: self
+        }
+    }
 }
 
 enum MaskShape: String, Codable, CaseIterable {
@@ -65,18 +94,23 @@ struct SpeedCurve: Codable, Equatable {
     var start: Double
     var middle: Double
     var end: Double
+    var middlePosition: Double?
 
+    static let uniform = SpeedCurve(start: 1, middle: 1, end: 1)
     static let ramp = SpeedCurve(start: 0.6, middle: 1, end: 2)
     static let pulse = SpeedCurve(start: 0.8, middle: 2.4, end: 0.8)
     static let hold = SpeedCurve(start: 1.65, middle: 0.45, end: 1.65)
+    static let slowdown = SpeedCurve(start: 2, middle: 1, end: 0.6)
+
+    var midpoint: Double { min(0.95, max(0.05, middlePosition ?? 0.5)) }
 
     func multiplier(at fraction: Double) -> Double {
-        fraction <= 0.5
-            ? start + (middle - start) * fraction * 2
-            : middle + (end - middle) * (fraction - 0.5) * 2
+        fraction <= midpoint
+            ? start + (middle - start) * fraction / midpoint
+            : middle + (end - middle) * (fraction - midpoint) / (1 - midpoint)
     }
 
-    func reversed() -> Self { Self(start: end, middle: middle, end: start) }
+    func reversed() -> Self { Self(start: end, middle: middle, end: start, middlePosition: middlePosition.map { 1 - $0 }) }
 }
 
 struct SpeedSegment {
@@ -264,6 +298,7 @@ struct Clip: Identifiable, Codable, Equatable {
         var key = value
         key.id = existing?.id ?? UUID()
         key.sourceTime = existing?.sourceTime ?? sourceTime
+        key.outgoingCurve = existing?.outgoingCurve
         let remaining = (motion ?? []).filter { abs($0.sourceTime - sourceTime) >= Self.motionKeyTolerance }
         motion = (remaining + [key]).sorted { $0.sourceTime < $1.sourceTime }
     }
@@ -285,7 +320,7 @@ struct Clip: Identifiable, Codable, Equatable {
             fraction = (time - left.sourceTime) / (right.sourceTime - left.sourceTime)
         }
         let t = min(1, max(0, fraction))
-        let weight = t * t * (3 - 2 * t)
+        let weight = (left.outgoingCurve ?? .smooth).progress(t)
         func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * weight }
         let angle = left.rotation ?? freeRotation ?? 0
         let destination = right.rotation ?? freeRotation ?? 0

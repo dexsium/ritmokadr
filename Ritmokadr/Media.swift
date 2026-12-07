@@ -1182,6 +1182,16 @@ enum ExportSmoke {
             let reverse = folder.appendingPathComponent("reverse.mov")
             let duration = try await Media.reverseVideo(from: source, to: reverse)
             let clip = Clip(file: "reverse.mov", name: "Synthetic reverse", kind: .video, sourceLength: duration, sourceEnd: duration)
+            var keyed = clip
+            keyed.motion = [MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1, outgoingCurve: .easeIn),
+                            MotionKey(sourceTime: duration, x: 1, y: 0, zoom: 2, opacity: 1)]
+            try require(abs(keyed.motion(at: duration / 2).x - 0.125) < 0.001 && keyed.motion(at: duration).zoom == 2,
+                        "A keyframe curve did not affect interpolation or moved its endpoint")
+            var customSpeed = SpeedCurve.ramp
+            customSpeed.middlePosition = 0.3
+            try require(abs(customSpeed.multiplier(at: 0.3) - customSpeed.middle) < 0.001 &&
+                        abs(customSpeed.reversed().multiplier(at: 0.7) - customSpeed.middle) < 0.001,
+                        "Dragging or reversing the middle speed point changed its value")
             let first = try await MotionAnalysis.image(clip, url: reverse, at: 0.1)
             let last = try await MotionAnalysis.image(clip, url: reverse, at: 0.9)
             let firstPixel = pixel(first)

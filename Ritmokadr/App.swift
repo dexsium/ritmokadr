@@ -325,11 +325,20 @@ private struct CanvasGestureChange {
     let translation: CGSize
     let magnification: CGFloat
     let degrees: Double
+    private let rawDegrees: Double
 
-    init(_ value: Recognizer.Value, previous: Self? = nil) {
+    init(_ value: Recognizer.Value, previous: Self? = nil, resistedRotation: Bool = false) {
         translation = value.first?.translation ?? previous?.translation ?? .zero
         magnification = value.second?.first?.magnification ?? previous?.magnification ?? 1
-        degrees = value.second?.second?.rotation.degrees ?? previous?.degrees ?? 0
+        let raw = value.second?.second?.rotation.degrees ?? previous?.rawDegrees ?? 0
+        rawDegrees = raw
+        if resistedRotation {
+            let magnitude = max(0, abs(raw) - 2)
+            let angle = magnitude * (0.50 + 0.38 * min(1, magnitude / 60))
+            degrees = raw < 0 ? -angle : angle
+        } else {
+            degrees = raw
+        }
     }
 
     static func recognize(distance: CGFloat) -> Recognizer {
@@ -2007,11 +2016,11 @@ struct Editor: View {
     private func clipTransformGesture(_ clip: Clip?, base: MotionKey, width: CGFloat, height: CGFloat) -> some Gesture {
         CanvasGestureChange.recognize(distance: 5)
         .updating($clipCanvasGesture) { value, state, _ in
-            if clip != nil && heldClipProjection == nil { state = CanvasGestureChange(value, previous: clipGestureValues) }
+            if clip != nil && heldClipProjection == nil { state = CanvasGestureChange(value, previous: clipGestureValues, resistedRotation: true) }
         }
         .onChanged { value in
             guard let clip, heldClipProjection == nil else { return }
-            let change = CanvasGestureChange(value, previous: clipGestureValues)
+            let change = CanvasGestureChange(value, previous: clipGestureValues, resistedRotation: true)
             clipGestureValues = change
             alignmentFeedback(change, base: base, width: width, height: height)
             if player.rate != 0 { player.pause() }
@@ -2019,7 +2028,7 @@ struct Editor: View {
         }
         .onEnded { value in
             guard let clip, heldClipProjection == nil else { return }
-            let change = CanvasGestureChange(value, previous: clipGestureValues)
+            let change = CanvasGestureChange(value, previous: clipGestureValues, resistedRotation: true)
             clipGestureValues = nil
             clipAlignment = nil
             let point = clipPosition(for: change, base: base, width: width, height: height)
@@ -2093,6 +2102,26 @@ struct Editor: View {
             Text("\(stamp(time)) / \(stamp(project.timelineDuration))").font(.caption.monospacedDigit())
             Spacer()
             keyframeButton
+            if let clip = selectedVisualClip, let key = motionCurveKey(clip) {
+                Menu {
+                    ForEach(MotionCurve.allCases) { curve in
+                        Button {
+                            edit { draft in
+                                draft.updateVisualClip(clip.id) { target in
+                                    guard let index = target.motion?.firstIndex(where: { $0.id == key.id }) else { return }
+                                    target.motion?[index].outgoingCurve = curve
+                                }
+                            }
+                        } label: {
+                            if (key.outgoingCurve ?? .smooth) == curve { Label(curve.rawValue, systemImage: "checkmark") }
+                            else { Text(curve.rawValue) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "waveform.path")
+                        .foregroundStyle(accent)
+                }.accessibilityLabel("Кривая между ключевыми кадрами")
+            }
             Button { seek(time - 1 / Double(project.fps)) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
             Button { seek(time + 1 / Double(project.fps)) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
             Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty).accessibilityLabel("Отменить")
@@ -2109,6 +2138,15 @@ struct Editor: View {
     private func canSetMotionKey(_ clip: Clip) -> Bool {
         let start = project.offset(of: clip.id) ?? clip.position
         return time >= start - 0.001 && time <= min(project.duration, start + clip.length) + 0.001
+    }
+
+    private func motionCurveKey(_ clip: Clip) -> MotionKey? {
+        guard canSetMotionKey(clip), let keys = clip.motion else { return nil }
+        let cursor = cursorSourceTime(clip)
+        guard clip.keyframe(at: cursor) == nil,
+              let right = keys.firstIndex(where: { $0.sourceTime > cursor }), right > 0 else { return nil }
+        let left = keys[right - 1]
+        return left.sourceTime >= clip.sourceStart && keys[right].sourceTime <= clip.sourceEnd ? left : nil
     }
 
     private var keyframeButton: some View {
@@ -2420,6 +2458,12 @@ struct Editor: View {
                     Button(action: select) {
                         mediaSegment(clip, width: width, color: color)
                     }.buttonStyle(.plain)
+                        .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                            guard clip.kind != .audio, (clip.motion?.count ?? 0) >= 2 else { return }
+                            player.pause()
+                            selectCanvasClip(clip)
+                            seek(min(visibleRange.upperBound, max(visibleRange.lowerBound, range.lowerBound + tap.location.x / scale)))
+                        })
                         .onDrag { dragging = clip.id; return NSItemProvider(object: clip.id.uuidString as NSString) }
                         .onDrop(of: [.text], isTargeted: nil) { _ in
                             guard let dragging, dragging != clip.id, sequential else { return false }
@@ -2722,10 +2766,13 @@ struct Editor: View {
         Menu("Кривые скорости") {
             Button("Равномерная скорость") { set(clip.id, \.speedCurve, nil) }
             Button("Ускорение") { set(clip.id, \.speedCurve, Optional(SpeedCurve.ramp)) }
+            Button("Замедление") { set(clip.id, \.speedCurve, Optional(SpeedCurve.slowdown)) }
             Button("Импульс") { set(clip.id, \.speedCurve, Optional(SpeedCurve.pulse)) }
             Button("Замедление в центре") { set(clip.id, \.speedCurve, Optional(SpeedCurve.hold)) }
+            Button("Своя кривая") { set(clip.id, \.speedCurve, Optional(clip.speedCurve ?? .uniform)) }
         }
         if let curve = clip.speedCurve {
+            SpeedCurveGraph(curve: curve) { set(clip.id, \.speedCurve, Optional($0)) }
             control("Начало кривой", curve.start, 0.25...3) { value in
                 changeCurve(clip) { $0.start = value }
             }
@@ -2788,9 +2835,10 @@ struct Editor: View {
                 }
                 reversed.videoEffect = effect
             }
-            reversed.motion = clip.motion?.reversed().map {
-                var key = $0
+            reversed.motion = clip.motion?.enumerated().reversed().map { index, value in
+                var key = value
                 key.sourceTime = mapped(key.sourceTime)
+                key.outgoingCurve = index > 0 ? clip.motion?[index - 1].outgoingCurve?.reversed : nil
                 return key
             }
             reversed.stabilization = clip.stabilization?.reversed().map {
@@ -3460,6 +3508,65 @@ struct Editor: View {
         busy = title
         defer { busy = nil }
         do { try await action() } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct SpeedCurveGraph: View {
+    let curve: SpeedCurve
+    let commit: (SpeedCurve) -> Void
+    @State private var draft: SpeedCurve?
+    @State private var handle: Int?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = CGSize(width: max(1, proxy.size.width - 30), height: max(1, proxy.size.height - 30))
+            let current = draft ?? curve
+            let points = graphPoints(current, size)
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06))
+                Path { path in
+                    let y = graphPoints(.uniform, size)[0].y
+                    path.move(to: CGPoint(x: 15, y: y))
+                    path.addLine(to: CGPoint(x: size.width + 15, y: y))
+                }.stroke(.white.opacity(0.3), style: StrokeStyle(dash: [4, 4]))
+                Path { $0.addLines(points) }.stroke(accent, lineWidth: 2)
+                ForEach(points.indices, id: \.self) { index in
+                    Circle().fill(accent).frame(width: 14, height: 14).position(points[index])
+                }
+            }.contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { gesture in
+                    if handle == nil {
+                        handle = points.indices.min { lhs, rhs in
+                            distance(points[lhs], gesture.startLocation) < distance(points[rhs], gesture.startLocation)
+                        }
+                    }
+                    guard let handle else { return }
+                    var value = draft ?? curve
+                    let rate = 3 - 2.75 * min(1, max(0, (gesture.location.y - 15) / size.height))
+                    switch handle {
+                    case 0: value.start = rate
+                    case 1:
+                        value.middle = rate
+                        value.middlePosition = min(0.95, max(0.05, (gesture.location.x - 15) / size.width))
+                    default: value.end = rate
+                    }
+                    draft = value
+                }.onEnded { _ in
+                    if let draft { commit(draft) }
+                    draft = nil
+                    handle = nil
+                })
+        }.frame(height: 140).accessibilityLabel("График скорости")
+    }
+
+    private func graphPoints(_ curve: SpeedCurve, _ size: CGSize) -> [CGPoint] {
+        zip([0, curve.midpoint, 1], [curve.start, curve.middle, curve.end]).map { fraction, rate in
+            CGPoint(x: 15 + size.width * fraction, y: 15 + size.height * (3 - rate) / 2.75)
+        }
+    }
+
+    private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        hypot(a.x - b.x, a.y - b.y)
     }
 }
 
