@@ -249,6 +249,55 @@ private struct Filmstrip: View {
 
 private enum Lane: String { case video = "Видео", overlay = "Наложение", audio = "Звук" }
 
+private struct FileImportRequest: Identifiable {
+    let id = UUID()
+    let lane: Lane
+    let original: Clip?
+
+    var types: [UTType] {
+        if original?.isTemplatePlaceholder == true { return [.image, .movie, .mpeg4Movie] }
+        switch original?.kind {
+        case .audio: return [.audio, .movie, .mpeg4Movie, .data]
+        case .image: return [.image]
+        case .video: return [.movie, .mpeg4Movie]
+        case nil:
+            if lane == .audio { return [.audio, .movie, .mpeg4Movie, .data] }
+            if lane == .overlay { return [.movie, .image] }
+            return [.movie, .image, .audio]
+        }
+    }
+}
+
+private struct FilesPicker: UIViewControllerRepresentable {
+    let request: FileImportRequest
+    let finish: ([URL]?) -> Void
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let finish: ([URL]?) -> Void
+
+        init(finish: @escaping ([URL]?) -> Void) { self.finish = finish }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            finish(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            finish(nil)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: request.types, asCopy: true)
+        picker.allowsMultipleSelection = request.original == nil
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+}
+
 private enum EditingTool: String {
     case edit = "Монтаж", audio = "Звук", text = "Текст", frame = "Кадр", color = "Цвет", quality = "Качество"
     case effects = "Эффекты", mask = "Маска", motion = "Движение", templates = "Шаблоны"
@@ -284,10 +333,10 @@ private struct CanvasGestureChange {
     let magnification: CGFloat
     let degrees: Double
 
-    init(_ value: Recognizer.Value) {
-        translation = value.first?.translation ?? .zero
-        magnification = value.second?.first?.magnification ?? 1
-        degrees = value.second?.second?.rotation.degrees ?? 0
+    init(_ value: Recognizer.Value, previous: Self? = nil) {
+        translation = value.first?.translation ?? previous?.translation ?? .zero
+        magnification = value.second?.first?.magnification ?? previous?.magnification ?? 1
+        degrees = value.second?.second?.rotation.degrees ?? previous?.degrees ?? 0
     }
 
     static func recognize(distance: CGFloat) -> Recognizer {
@@ -328,6 +377,7 @@ private struct MaterialDraft {
     var intensity = 0.65
     var start = 0.0
     var duration = 1.0
+    var keys: [EffectIntensityKey]?
 
     var title: String {
         switch target {
@@ -345,7 +395,7 @@ private struct MaterialDraft {
             effects.removeAll { $0.id == id }
             if let effect {
                 let end = min(project.duration, start + duration)
-                if end > start { effects.append(TimelineVideoEffect(id: id, material: effect, intensity: intensity, start: start, end: end)) }
+                if end > start { effects.append(TimelineVideoEffect(id: id, material: effect, intensity: intensity, start: start, end: end, keys: keys)) }
             }
             project.timelineEffects = effects.isEmpty ? nil : effects
         case .cut(let id):
@@ -362,7 +412,7 @@ private struct MaterialDraft {
             project.updateVisualClip(id) { clip in
                 clip.videoEffect = effect.map {
                     ClipVideoEffect(material: $0, intensity: intensity, sourceStart: start,
-                                    sourceEnd: clip.sourceTime(at: clip.elapsed(at: start) + duration))
+                                    sourceEnd: clip.sourceTime(at: clip.elapsed(at: start) + duration), keys: keys)
                 }
             }
         }
@@ -373,6 +423,7 @@ private struct PreviewRequest: Equatable {
     let project: EditProject
     let comparison: Bool
     let profile: OutputProfile
+    let proxies: [String: URL]
 }
 
 private struct ClipPreviewProjection {
@@ -395,6 +446,7 @@ struct Editor: View {
     @State private var time = 0.0
     @State private var observer: Any?
     @State private var preparedPreview: PreparedPreview?
+    @State private var previewProxies: [String: URL] = [:]
     @State private var heldClipProjection: ClipPreviewProjection?
     @State private var selected: UUID?
     @State private var selectedCaption: UUID?
@@ -403,9 +455,8 @@ struct Editor: View {
     @State private var redo: [EditProject] = []
     @State private var photos: [PhotosPickerItem] = []
     @State private var selectingPhotos = false
-    @State private var importing = false
-    @State private var replacing: UUID?
-    @State private var lane: Lane = .video
+    @State private var fileImport: FileImportRequest?
+    @State private var pendingFileImport: FileImportRequest?
     @State private var compare = false
     @State private var pointsPerSecond = 62.0
     @GestureState private var magnification = 1.0
@@ -443,6 +494,7 @@ struct Editor: View {
     @GestureState private var draggedTitle: UUID?
     @GestureState private var titleGesture: CanvasGestureChange?
     @GestureState private var clipCanvasGesture: CanvasGestureChange?
+    @State private var clipGestureValues: CanvasGestureChange?
     @GestureState private var timelineTrim: TimelineTrim?
     @State private var timelineTrimTravel = 0.0
     @State private var timelineBounds = CGRect.zero
@@ -501,7 +553,14 @@ struct Editor: View {
 
     private var timelineViewport: some View {
         let height: CGFloat = min(250, max(106, timelineHeight - timelineResize))
-        return ScrollView(.vertical) { timeline }
+        return ScrollViewReader { reader in
+            ScrollView(.vertical) { timeline }
+                .onChange(of: selected) { _, selected in
+                    if project.audio.contains(where: { $0.id == selected }) {
+                        reader.scrollTo(Lane.audio.rawValue, anchor: .center)
+                    }
+                }
+        }
             .frame(height: height)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
             .task(id: timelineTrim != nil) { await autoscrollTimelineTrim() }
@@ -539,7 +598,12 @@ struct Editor: View {
                 titleStudio = nil
             }
         }
-        .sheet(item: $inspector) { route in
+        .sheet(item: $inspector, onDismiss: {
+            if let pendingFileImport {
+                fileImport = pendingFileImport
+                self.pendingFileImport = nil
+            }
+        }) { route in
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -588,11 +652,8 @@ struct Editor: View {
                 }.accessibilityLabel("Закрыть полноэкранный просмотр")
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: importContentTypes, allowsMultipleSelection: replacing == nil) { result in
-            let target = replacing
-            let destination = lane
-            replacing = nil
-            Task { await run("Импорт") { try await importFiles(result.get(), lane: destination, replacing: target) } }
+        .sheet(item: $fileImport) { request in
+            FilesPicker(request: request) { urls in finishFileImport(urls, request: request) }
         }
         .photosPicker(isPresented: $selectingPhotos, selection: $photos, maxSelectionCount: 20,
                       matching: .any(of: [.videos, .images]))
@@ -612,6 +673,10 @@ struct Editor: View {
             }
         }
         .task(id: previewRequest) { await refresh(previewRequest) }
+        .task(id: previewProxySources) { await preparePreviewProxies() }
+        .onChange(of: clipCanvasGesture == nil) { _, ended in
+            if ended { clipGestureValues = nil }
+        }
         .onChange(of: profile) { _, value in edit { $0.exportProfile = value } }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { player.pause() }
@@ -668,9 +733,7 @@ struct Editor: View {
                 HStack(spacing: 7) {
                     textAction("Добавить текст", icon: "text.badge.plus") { startTitle(tab: .style) }
                         .disabled(project.primary.isEmpty)
-                    textAction("Автосубтитры", icon: "captions.bubble") {
-                        if let clip = titleTarget(videoOnly: true) { transcribe(clip) }
-                    }.disabled(busy != nil || titleTarget(videoOnly: true) == nil)
+                    subtitleMenu(active?.kind == .audio ? active : titleTarget(videoOnly: true))
                     textAction("Шаблоны текста", icon: "rectangle.grid.2x2") { startTitle(tab: .templates) }
                         .disabled(project.primary.isEmpty)
                     if let caption {
@@ -722,8 +785,7 @@ struct Editor: View {
             }
             if let active, active.isTemplatePlaceholder == true {
                 textAction("Заменить материал", icon: "arrow.trianglehead.clockwise") {
-                    replacing = active.id
-                    importing = true
+                    openFiles(.video, replacing: active)
                 }
             }
             if let active, active.kind != .audio {
@@ -735,10 +797,9 @@ struct Editor: View {
             inspectorAction("Другие действия", icon: "ellipsis", tool: tool)
         case .audio:
             textAction("Добавить аудио", icon: "music.note") {
-                lane = .audio
-                replacing = nil
-                importing = true
+                openFiles(.audio)
             }.disabled(busy != nil)
+            if let active, active.kind == .audio { subtitleMenu(active) }
             inspectorAction("Звук клипа", icon: "waveform", tool: tool)
             if let active, active.kind == .audio {
                 textAction("Найти биты", icon: "metronome") { detectBeats(active) }.disabled(busy != nil)
@@ -764,8 +825,17 @@ struct Editor: View {
         case .color:
             if let active, active.kind != .audio { textAction("Фильтры", icon: "camera.filters") { openFilter(active) } }
             inspectorAction("Цветокоррекция", icon: "slider.horizontal.3", tool: tool)
+            if let clip = positionedClip {
+                let key = clip.keyframe(at: cursorSourceTime(clip)) != nil
+                textAction(key ? "Удалить ключ" : "Добавить ключ", icon: key ? "diamond.fill" : "diamond") {
+                    toggleMotionKey(clip)
+                }
+            }
         case .quality:
             inspectorAction("Улучшение", icon: "wand.and.stars", tool: tool)
+            textAction(project.opticalFlow == true ? "Поток включён" : "Оптический поток", icon: "film.stack") {
+                inspector = InspectorRoute(tool: .quality, title: "Качество")
+            }
             inspectorAction("Модель клипа", icon: "cpu", tool: tool, mode: .clipModel)
             textAction("Экспорт", icon: "square.and.arrow.up") { showingExportSettings = true }
         case .templates:
@@ -955,6 +1025,12 @@ struct Editor: View {
             if mode != .format, let active { clipInspector(active, tool: tool) }
             else if mode == .transform { Text("Выберите клип на таймлайне.").foregroundStyle(.secondary) }
         case .quality:
+            if mode != .clipModel {
+                Toggle("Оптический поток", isOn: Binding(get: { project.opticalFlow == true },
+                                                         set: { value in edit { $0.opticalFlow = value } }))
+                Text("Интерполирует кадры SDR при повышении FPS или замедлении на постоянной скорости.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if mode == .clipModel {
                 if let clip = positionedClip, clip.kind == .video { clipModelSettings(clip) }
                 else { Text("Выберите видеоклип на таймлайне.").foregroundStyle(.secondary) }
@@ -1051,14 +1127,15 @@ struct Editor: View {
         let existing = clip.videoEffect
         materialDraft = MaterialDraft(target: .clipEffect(clip.id), effect: existing?.material,
                                       intensity: existing?.intensity ?? 0.65, start: existing?.sourceStart ?? clip.sourceStart,
-                                      duration: existing.map { clip.elapsed(at: $0.sourceEnd) - clip.elapsed(at: $0.sourceStart) } ?? clip.length)
+                                      duration: existing.map { clip.elapsed(at: $0.sourceEnd) - clip.elapsed(at: $0.sourceStart) } ?? clip.length,
+                                      keys: existing?.keys)
     }
 
     private func openTimelineEffect(_ effect: TimelineVideoEffect? = nil) {
         let start = effect?.start ?? min(time, max(0, project.duration - 0.1))
         materialDraft = MaterialDraft(target: .timelineEffect(effect?.id ?? UUID()), effect: effect?.material,
                                       intensity: effect?.intensity ?? 0.65, start: start,
-                                      duration: effect.map { $0.end - $0.start } ?? min(2, project.duration - start))
+                                      duration: effect.map { $0.end - $0.start } ?? min(2, project.duration - start), keys: effect?.keys)
         if let effect { seekInside(effect.start...effect.end) }
     }
 
@@ -1138,13 +1215,16 @@ struct Editor: View {
             if draft.filter != nil { materialIntensity(draft) }
         case .clipEffect(let id):
             if draft.effect != nil, let clip = clips.first(where: { $0.id == id }) {
-                materialIntensity(draft)
+                let clipOffset = project.offset(of: clip.id) ?? clip.position
+                let sourceTime = clip.sourceTime(at: time - clipOffset)
+                let end = clip.sourceTime(at: clip.elapsed(at: draft.start) + draft.duration)
+                effectKeyControls(draft, keyTime: sourceTime, enabled: time >= clipOffset && sourceTime >= draft.start && sourceTime < end)
                 let limit = max(0.04, clip.length - clip.elapsed(at: draft.start))
                 control("Длительность эффекта, с", draft.duration, min(0.04, limit)...limit) { materialDraft?.duration = $0 }
             }
         case .timelineEffect:
             if draft.effect != nil {
-                materialIntensity(draft)
+                effectKeyControls(draft, keyTime: time, enabled: time >= draft.start && time < draft.start + draft.duration)
                 let limit = max(0.04, project.duration - draft.start)
                 control("Длительность на дорожке, с", draft.duration, min(0.04, limit)...limit) { materialDraft?.duration = $0 }
             }
@@ -1163,6 +1243,43 @@ struct Editor: View {
                     Picker("Направление", selection: Binding(get: { draft.direction }, set: { materialDraft?.direction = $0 })) {
                         ForEach(CutDirection.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.pickerStyle(.segmented)
+                }
+            }
+        }
+    }
+
+    private func effectKeyControls(_ draft: MaterialDraft, keyTime: Double, enabled: Bool) -> some View {
+        let keys = draft.keys ?? []
+        let current = keys.first { abs($0.time - keyTime) < 0.0005 }
+        let value = EffectIntensityKey.value(at: keyTime, keys: keys, fallback: draft.intensity)
+        return VStack(alignment: .leading, spacing: 4) {
+            control("Интенсивность", value, 0...1) { intensity in
+                if keys.isEmpty {
+                    materialDraft?.intensity = intensity
+                } else if enabled {
+                    materialDraft?.keys = EffectIntensityKey.setting(intensity, at: keyTime, in: keys)
+                }
+            }.disabled(!keys.isEmpty && !enabled)
+            HStack {
+                Button {
+                    if let current {
+                        let remaining = keys.filter { $0.id != current.id }
+                        if remaining.isEmpty { materialDraft?.intensity = current.intensity }
+                        materialDraft?.keys = remaining.isEmpty ? nil : remaining
+                    } else {
+                        materialDraft?.keys = EffectIntensityKey.setting(value, at: keyTime, in: keys)
+                    }
+                } label: {
+                    Label(current == nil ? "Добавить ключ" : "Удалить ключ",
+                          systemImage: current == nil ? "diamond" : "diamond.fill")
+                }.buttonStyle(.bordered).disabled(!enabled)
+                Text("Ключей: \(keys.count)").font(.caption).foregroundStyle(.secondary)
+                if !keys.isEmpty {
+                    Spacer()
+                    Button("Сбросить ключи") {
+                        materialDraft?.keys = nil
+                        materialDraft?.intensity = value
+                    }.font(.caption)
                 }
             }
         }
@@ -1667,13 +1784,10 @@ struct Editor: View {
                     return titleTime >= start && titleTime < start + item.length
                 }
                 ForEach(project.captions) { line in
-                    if (line.placement != nil || line.clipID == front?.id),
-                       let range = project.titleRange(line), titleTime >= range.lowerBound, titleTime < range.upperBound {
-                        let elapsed = titleTime - range.lowerBound
-                        let start = front.flatMap { project.offset(of: $0.id) } ?? 0
-                        let wordTime = line.placement != nil ? line.start + elapsed : front?.sourceTime(at: titleTime - start) ?? line.start
-                        previewTitle(line, canvas: canvas, elapsed: elapsed, duration: range.upperBound - range.lowerBound,
-                                     word: line.activeWord(at: wordTime))
+                    if (line.placement != nil || line.clipID == front?.id || project.audio.contains(where: { $0.id == line.clipID })),
+                       let cue = project.titleCue(line), titleTime >= cue.range.lowerBound, titleTime < cue.range.upperBound {
+                        previewTitle(line, canvas: canvas, elapsed: titleTime - cue.range.lowerBound,
+                                     duration: cue.range.upperBound - cue.range.lowerBound, word: cue.word(at: titleTime))
                     }
                 }
                 if let target {
@@ -1827,16 +1941,18 @@ struct Editor: View {
     private func clipTransformGesture(_ clip: Clip?, base: MotionKey, width: CGFloat, height: CGFloat) -> some Gesture {
         CanvasGestureChange.recognize(distance: 5)
         .updating($clipCanvasGesture) { value, state, _ in
-            if clip != nil && heldClipProjection == nil { state = CanvasGestureChange(value) }
+            if clip != nil && heldClipProjection == nil { state = CanvasGestureChange(value, previous: clipGestureValues) }
         }
-        .onChanged { _ in
+        .onChanged { value in
             guard let clip, heldClipProjection == nil else { return }
+            clipGestureValues = CanvasGestureChange(value, previous: clipGestureValues)
             if player.rate != 0 { player.pause() }
             if selected != clip.id { selectCanvasClip(clip) }
         }
         .onEnded { value in
             guard let clip, heldClipProjection == nil else { return }
-            let change = CanvasGestureChange(value)
+            let change = CanvasGestureChange(value, previous: clipGestureValues)
+            clipGestureValues = nil
             let point = clipPosition(for: change, base: base, width: width, height: height)
             let zoom = clipZoom(base.zoom * change.magnification)
             let before = project
@@ -1874,14 +1990,12 @@ struct Editor: View {
             if rotation != 0 {
                 clip.freeRotation = ((clip.freeRotation ?? 0) - rotation).truncatingRemainder(dividingBy: 360)
             }
-            if let motion = clip.motion, !motion.isEmpty {
+            if clip.motion?.isEmpty == false {
                 var key = clip.motion(at: sourceTime)
-                key.sourceTime = sourceTime
                 key.x = point.x
                 key.y = point.y
                 key.zoom = zoom
-                clip.motion = (motion.filter { abs($0.sourceTime - sourceTime) >= 0.004 } + [key])
-                    .sorted { $0.sourceTime < $1.sourceTime }
+                clip.setMotionKey(key, at: sourceTime)
             } else {
                 clip.x = point.x
                 clip.y = point.y
@@ -1947,12 +2061,10 @@ struct Editor: View {
                     if !(project.timelineEffects ?? []).isEmpty { effectsLane }
                 }
                 if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
-                if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal) }
+                if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal).id(Lane.audio.rawValue) }
                 else {
                     quickLane("Добавить аудио", icon: "waveform") {
-                        lane = .audio
-                        replacing = nil
-                        importing = true
+                        openFiles(.audio)
                     }
                 }
                 let lanes = project.titleLanes
@@ -2298,7 +2410,7 @@ struct Editor: View {
                         .disabled(busy != nil)
                 }
                 if isMain && tool == .text {
-                    Button("Английские субтитры") { transcribe(clip) }.disabled(clip.kind != .video || busy != nil)
+                    subtitleMenu(clip.kind == .image ? nil : clip)
                     Button("Добавить титр") {
                         addTitle(to: clip)
                     }
@@ -2321,7 +2433,7 @@ struct Editor: View {
                 }
                 if tool == .edit {
                     Button("Дублировать") { duplicate(clip) }
-                    Button("Заменить исходник") { replacing = clip.id; importing = true }.disabled(busy != nil)
+                    Button("Заменить исходник") { openFiles(clip.kind == .audio ? .audio : .video, replacing: clip) }.disabled(busy != nil)
                     Button("Удалить", role: .destructive) { delete(clip.id) }
                 }
             }.buttonStyle(.bordered)
@@ -2371,13 +2483,9 @@ struct Editor: View {
             }
             control("Прозрачность", motion.opacity, 0...1) { changeMotion(clip, \.opacity, \.opacity, $0) }
             HStack {
-                Button("Ключевой кадр") { storeMotion(clip, motion) }
-                if let key = clip.motion?.first(where: { abs($0.sourceTime - sourceTime) < 0.004 }) {
-                    Button("Удалить ключ", role: .destructive) {
-                        let remaining = (clip.motion ?? []).filter { $0.id != key.id }
-                        set(clip.id, \.motion, remaining.isEmpty ? nil : remaining)
-                    }
-                }
+                let atKey = clip.keyframe(at: sourceTime) != nil
+                Button(atKey ? "Удалить ключ" : "Добавить ключ") { toggleMotionKey(clip) }
+
             }.buttonStyle(.bordered)
         }
         if clip.kind != .audio && tool == .quality {
@@ -2430,7 +2538,7 @@ struct Editor: View {
         var line = line
         if let original = project.captions.first(where: { $0.id == line.id }), original.text != line.text { line.words = nil }
         edit { draft in
-            guard line.placement != nil || draft.primary.contains(where: { $0.id == line.clipID }) else { return }
+            guard line.placement != nil || draft.titleSource(line.clipID) != nil else { return }
             if let index = draft.captions.firstIndex(where: { $0.id == line.id }) { draft.captions[index] = line }
             else { draft.captions.append(line) }
         }
@@ -2536,6 +2644,17 @@ struct Editor: View {
             reversed.speedCurve = clip.speedCurve?.reversed()
             reversed.isReversed = clip.isReversed != true
             reversed.cleanAudioFile = nil
+            if var effect = reversed.videoEffect {
+                let start = mapped(effect.sourceEnd)
+                effect.sourceEnd = mapped(effect.sourceStart)
+                effect.sourceStart = start
+                effect.keys = effect.keys?.reversed().map { key in
+                    var key = key
+                    key.time = mapped(key.time)
+                    return key
+                }
+                reversed.videoEffect = effect
+            }
             reversed.motion = clip.motion?.reversed().map {
                 var key = $0
                 key.sourceTime = mapped(key.sourceTime)
@@ -2554,6 +2673,12 @@ struct Editor: View {
                     let start = project.captions[index].start
                     project.captions[index].start = mapped(project.captions[index].end)
                     project.captions[index].end = mapped(start)
+                    project.captions[index].words = project.captions[index].words?.map { word in
+                        var updated = word
+                        updated.start = mapped(word.end)
+                        updated.end = mapped(word.start)
+                        return updated
+                    }
                 }
             }
             return clips.first(where: { $0.id == clip.id })?.file == file
@@ -2645,7 +2770,7 @@ struct Editor: View {
     }
 
     private func fileAction(_ title: String, _ target: Lane) -> some View {
-        Button(title) { lane = target; replacing = nil; importing = true }
+        Button(title) { openFiles(target) }.disabled(busy != nil)
     }
 
     private func seek(_ value: Double, snap: Bool = false) {
@@ -2667,12 +2792,35 @@ struct Editor: View {
     private var previewRequest: PreviewRequest {
         var video = project
         materialDraft?.apply(to: &video)
-        video.captions = []
+        video.captions = video.duckMusic == true ? project.captions.compactMap { line in
+            guard line.placement == nil else { return nil }
+            return Caption(id: line.id, clipID: line.clipID, text: "", start: line.start, end: line.end)
+        } : []
+        video.subtitleLanguage = nil
         video.markers = []
         video.resumeTime = nil
         video.coverFile = nil
         video.exportBitrate = nil
-        return PreviewRequest(project: video, comparison: compare, profile: profile)
+        return PreviewRequest(project: video, comparison: compare, profile: profile,
+                              proxies: compare || profile.hdr ? [:] : previewProxies)
+    }
+
+    private var previewProxySources: [String] {
+        Array(Set((project.primary + project.overlays).filter { $0.kind == .video }.map(\.file))).sorted()
+    }
+
+    private func preparePreviewProxies() async {
+        let files = previewProxySources
+        previewProxies = previewProxies.filter { files.contains($0.key) }
+        // Let the first preview load before starting a background video conversion.
+        try? await Task.sleep(for: .milliseconds(500))
+        for file in files where previewProxies[file] == nil {
+            guard !Task.isCancelled else { return }
+            if let proxy = await PreviewProxyCache.shared.proxy(for: library.media.appendingPathComponent(file)),
+               !Task.isCancelled, previewProxySources.contains(file) {
+                previewProxies[file] = proxy
+            }
+        }
     }
 
     private func observePlayback(_ source: AVPlayer) {
@@ -2690,8 +2838,16 @@ struct Editor: View {
         }
         do {
             let audioOnly = request.project.primary.isEmpty
-            let plan = try await RenderPlan.make(request.project, media: library.media, comparison: !audioOnly && request.comparison,
-                                                 profile: audioOnly ? .compatible : request.profile, preview: true, interactiveTitles: true)
+            let plan: RenderPlan
+            do {
+                plan = try await RenderPlan.make(request.project, media: library.media, comparison: !audioOnly && request.comparison,
+                                                 profile: audioOnly ? .compatible : request.profile, preview: true,
+                                                 interactiveTitles: true, previewProxies: request.proxies)
+            } catch {
+                guard !request.proxies.isEmpty, !Task.isCancelled else { throw error }
+                plan = try await RenderPlan.make(request.project, media: library.media, profile: request.profile,
+                                                 preview: true, interactiveTitles: true)
+            }
             guard !Task.isCancelled, request == previewRequest else { return }
             let candidate = AVPlayer(playerItem: plan.playerItem())
             let frame = plan.video.frameDuration.seconds
@@ -2781,15 +2937,35 @@ struct Editor: View {
 
     private func cursorSourceTime(_ clip: Clip) -> Double {
         let position = project.offset(of: clip.id) ?? clip.position
-        return clip.sourceTime(at: time - position)
+        let frame = player.currentItem?.videoComposition?.frameDuration.seconds ?? project.frameStep
+        let elapsed = min(time - position, max(0, clip.length - frame))
+        return clip.sourceTime(at: elapsed)
     }
 
     private func storeMotion(_ clip: Clip, _ value: MotionKey) {
-        var key = value
-        key.sourceTime = cursorSourceTime(clip)
-        var keys = (clip.motion ?? []).filter { abs($0.sourceTime - key.sourceTime) >= 0.004 }
-        keys.append(key)
-        set(clip.id, \.motion, keys.sorted { $0.sourceTime < $1.sourceTime })
+        let sourceTime = cursorSourceTime(clip)
+        edit { $0.updateVisualClip(clip.id) { $0.setMotionKey(value, at: sourceTime) } }
+    }
+
+    private func toggleMotionKey(_ clip: Clip) {
+        let sourceTime = cursorSourceTime(clip)
+        player.pause()
+        if let key = clip.keyframe(at: sourceTime) {
+            edit { draft in
+                draft.updateVisualClip(clip.id) { target in
+                    let remaining = (target.motion ?? []).filter { $0.id != key.id }
+                    if remaining.isEmpty {
+                        target.x = key.x
+                        target.y = key.y
+                        target.zoom = key.zoom
+                        target.opacity = key.opacity
+                    }
+                    target.motion = remaining.isEmpty ? nil : remaining
+                }
+            }
+        } else {
+            storeMotion(clip, clip.motion(at: sourceTime))
+        }
     }
 
     private func changeMotion(_ clip: Clip, _ base: WritableKeyPath<Clip, Double>,
@@ -2804,21 +2980,41 @@ struct Editor: View {
     }
 
     private func splitCaption(_ line: Caption) {
-        let words = line.text.split(separator: " ")
+        let words = line.text.split(whereSeparator: \.isWhitespace)
         guard words.count >= 2 else { return }
-        let midpoint = ((line.placement?.start ?? line.start) + (line.placement?.end ?? line.end)) / 2
+        let split = words.count / 2
+        let textRange = NSRange(line.text.startIndex..<words[split].startIndex, in: line.text)
+        let rightLocation = NSMaxRange(textRange)
+        let leftWords = line.words?.filter { NSMaxRange($0.range) <= rightLocation }
+        let rightWords = line.words?.filter { $0.location >= rightLocation }
+        let start = line.placement?.start ?? line.start
+        let end = line.placement?.end ?? line.end
+        let aligned = rightWords?.first.map { word in
+            line.placement.map { $0.start + word.start - line.start } ?? word.start
+        }
+        let midpoint = aligned.flatMap { $0 > start + 0.01 && $0 < end - 0.01 ? $0 : nil } ?? ((start + end) / 2)
         var right = line
         right.id = UUID()
         if let position = line.placement { right.placement = TitlePlacement(start: midpoint, end: position.end) }
         else { right.start = midpoint }
-        right.text = words.suffix(words.count - words.count / 2).joined(separator: " ")
+        right.text = String(line.text[words[split].startIndex...])
+        right.words = rightWords?.map { word in
+            var moved = word
+            moved.location -= rightLocation
+            if line.placement != nil {
+                moved.start -= midpoint - start
+                moved.end -= midpoint - start
+            }
+            return moved
+        }
         edit { draft in
             guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
             if var position = draft.captions[index].placement {
                 position.end = midpoint
                 draft.captions[index].placement = position
             } else { draft.captions[index].end = midpoint }
-            draft.captions[index].text = words.prefix(words.count / 2).joined(separator: " ")
+            draft.captions[index].text = String(line.text[..<words[split - 1].endIndex])
+            draft.captions[index].words = leftWords
             draft.captions.append(right)
         }
     }
@@ -2835,7 +3031,17 @@ struct Editor: View {
         guard let next else { return }
         edit { draft in
             guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
+            let location = draft.captions[index].text.utf16.count + 1
             draft.captions[index].text += " " + next.text
+            if line.placement == nil, let leftWords = line.words, let rightWords = next.words {
+                draft.captions[index].words = leftWords + rightWords.map { word in
+                    var word = word
+                    word.location += location
+                    return word
+                }
+            } else {
+                draft.captions[index].words = nil
+            }
             if var position = line.placement, let following = next.placement {
                 position.end = max(position.end, following.end)
                 draft.captions[index].placement = position
@@ -2850,6 +3056,12 @@ struct Editor: View {
         edit { draft in
             if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) {
                 draft.primary.insert(copy, at: index + 1)
+            } else if clip.kind == .audio {
+                draft.audio.append(copy)
+            } else {
+                draft.overlays.append(copy)
+            }
+            if clip.kind == .video || clip.kind == .audio {
                 let originals = draft.captions.filter { $0.clipID == clip.id && $0.placement == nil }
                 draft.captions += originals.map { original in
                     var line = original
@@ -2857,10 +3069,6 @@ struct Editor: View {
                     line.clipID = copy.id
                     return line
                 }
-            } else if clip.kind == .audio {
-                draft.audio.append(copy)
-            } else {
-                draft.overlays.append(copy)
             }
         }
         selected = copy.id
@@ -2876,14 +3084,30 @@ struct Editor: View {
         selected = nil
     }
 
-    private var importContentTypes: [UTType] {
-        let original = replacing.flatMap { id in clips.first(where: { $0.id == id }) }
-        if original?.isTemplatePlaceholder == true { return [.image, .movie, .mpeg4Movie] }
-        let kind = original?.kind
-        if kind == .audio || (kind == nil && lane == .audio) { return [.audio, .movie, .mpeg4Movie] }
-        if kind == .image { return [.image] }
-        if kind == .video { return [.movie, .mpeg4Movie] }
-        return lane == .overlay ? [.movie, .image] : [.movie, .image, .audio]
+    private func openFiles(_ lane: Lane, replacing original: Clip? = nil) {
+        guard busy == nil else {
+            error = "Дождитесь завершения текущей операции перед импортом."
+            return
+        }
+        let request = FileImportRequest(lane: lane, original: original)
+        if inspector != nil {
+            pendingFileImport = request
+            inspector = nil
+        } else {
+            fileImport = request
+        }
+    }
+
+    private func finishFileImport(_ urls: [URL]?, request: FileImportRequest) {
+        fileImport = nil
+        guard let urls else { return }
+        guard !urls.isEmpty else { error = "Приложение «Файлы» не передало выбранные материалы."; return }
+        Task {
+            guard busy == nil else { error = "Импорт не начался: в редакторе выполняется другая операция."; return }
+            await run(request.lane == .audio ? "Добавление звука" : "Импорт") {
+                try await importFiles(urls, lane: request.lane, replacing: request.original?.id)
+            }
+        }
     }
 
     private func importFiles(_ urls: [URL], lane: Lane, replacing target: UUID?) async throws {
@@ -2931,6 +3155,10 @@ struct Editor: View {
                         else if lane == .overlay { $0.overlays.append(placed) }
                         else { $0.primary.append(placed) }
                     }
+                    guard clips.contains(where: { $0.id == placed.id }) else {
+                        try? FileManager.default.removeItem(at: library.media.appendingPathComponent(placed.file))
+                        throw EditError.message("Материал скопирован, но не удалось сохранить дорожку в проекте.")
+                    }
                     if clip.kind == .audio {
                         selectCanvasClip(placed)
                         if time != placed.position { seek(placed.position) }
@@ -2947,13 +3175,38 @@ struct Editor: View {
         if let firstError { throw firstError }
     }
 
-    private func transcribe(_ clip: Clip) {
+    private func subtitleMenu(_ clip: Clip?) -> some View {
+        Menu {
+            let current = project.subtitleLanguage ?? .english
+            ForEach(SubtitleLanguage.allCases) { language in
+                Button {
+                    if let clip { transcribe(clip, language: language) }
+                } label: {
+                    if current == language { Label(language.title, systemImage: "checkmark") }
+                    else { Text(language.title) }
+                }
+            }
+        } label: {
+            toolLabel("Автосубтитры", icon: "captions.bubble", selected: false)
+        }.disabled(busy != nil || clip == nil)
+    }
+
+    private func transcribe(_ clip: Clip, language: SubtitleLanguage) {
         Task {
-            await run("Распознавание английской речи") {
-                let lines = try await Media.transcribe(library.media.appendingPathComponent(clip.file), clip: clip)
-                guard !lines.isEmpty else { throw EditError.message("Английские реплики не найдены.") }
-                guard project.primary.contains(clip) else { return }
-                edit { $0.captions.removeAll { $0.clipID == clip.id && $0.placement == nil }; $0.captions += lines }
+            await run("Распознавание речи · \(language.title)") {
+                let file = clip.cleanAudioFile ?? clip.file
+                let lines = try await Media.transcribe(library.media.appendingPathComponent(file), clip: clip, language: language)
+                guard !lines.isEmpty else { throw EditError.message("Реплики для языка «\(language.title)» не найдены.") }
+                guard let current = project.titleSource(clip.id)?.clip,
+                      current.file == clip.file, current.cleanAudioFile == clip.cleanAudioFile else {
+                    throw EditError.message("Исходник изменился во время распознавания. Запустите распознавание повторно.")
+                }
+                edit { draft in
+                    draft.subtitleLanguage = language
+                    draft.captions.removeAll { $0.clipID == clip.id && $0.placement == nil }
+                    draft.captions += lines
+                    if let index = draft.audio.firstIndex(where: { $0.id == clip.id }) { draft.audio[index].isDialogue = true }
+                }
             }
         }
     }

@@ -115,11 +115,40 @@ enum VideoEffect: String, Codable, CatalogMaterial {
     }
 }
 
+struct EffectIntensityKey: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var time: Double
+    var intensity: Double
+
+    static func value(at time: Double, keys: [Self], fallback: Double) -> Double {
+        guard let first = keys.first, let last = keys.last else { return fallback }
+        if time <= first.time { return first.intensity }
+        guard let index = keys.firstIndex(where: { $0.time > time }), index > 0 else { return last.intensity }
+        let left = keys[index - 1]
+        let right = keys[index]
+        let fraction = (time - left.time) / (right.time - left.time)
+        return left.intensity + (right.intensity - left.intensity) * fraction
+    }
+
+    static func setting(_ value: Double, at time: Double, in keys: [Self]) -> [Self] {
+        let old = keys.min { abs($0.time - time) < abs($1.time - time) }
+        let tolerance = 0.0005
+        let key = Self(id: old.flatMap { abs($0.time - time) < tolerance ? $0.id : nil } ?? UUID(),
+                       time: time, intensity: min(1, max(0, value)))
+        return (keys.filter { abs($0.time - time) >= tolerance } + [key]).sorted { $0.time < $1.time }
+    }
+}
+
 struct ClipVideoEffect: Codable, Equatable {
     var material: VideoEffect
     var intensity: Double = 0.65
     var sourceStart: Double
     var sourceEnd: Double
+    var keys: [EffectIntensityKey]?
+
+    func strength(at sourceTime: Double) -> Double {
+        EffectIntensityKey.value(at: sourceTime, keys: keys ?? [], fallback: intensity)
+    }
 }
 
 struct TimelineVideoEffect: Codable, Equatable, Identifiable {
@@ -128,6 +157,11 @@ struct TimelineVideoEffect: Codable, Equatable, Identifiable {
     var intensity: Double = 0.65
     var start: Double
     var end: Double
+    var keys: [EffectIntensityKey]?
+
+    func strength(at time: Double) -> Double {
+        EffectIntensityKey.value(at: time, keys: keys ?? [], fallback: intensity)
+    }
 }
 
 enum CutTransition: String, Codable, CatalogMaterial {

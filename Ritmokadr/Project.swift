@@ -247,6 +247,21 @@ struct Clip: Identifiable, Codable, Equatable {
         return CGPoint(x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio)
     }
 
+    static let motionKeyTolerance = 0.004
+
+    func keyframe(at sourceTime: Double) -> MotionKey? {
+        motion?.first { abs($0.sourceTime - sourceTime) < Self.motionKeyTolerance }
+    }
+
+    mutating func setMotionKey(_ value: MotionKey, at sourceTime: Double) {
+        let existing = keyframe(at: sourceTime)
+        var key = value
+        key.id = existing?.id ?? UUID()
+        key.sourceTime = existing?.sourceTime ?? sourceTime
+        let remaining = (motion ?? []).filter { abs($0.sourceTime - sourceTime) >= Self.motionKeyTolerance }
+        motion = (remaining + [key]).sorted { $0.sourceTime < $1.sourceTime }
+    }
+
     func motion(at time: Double) -> MotionKey {
         let fallback = MotionKey(sourceTime: time, x: x, y: y, zoom: zoom, opacity: opacity)
         guard let motion, let first = motion.first, let last = motion.last else { return fallback }
@@ -258,6 +273,20 @@ struct Clip: Identifiable, Codable, Equatable {
         func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * weight }
         return MotionKey(sourceTime: time, x: mix(left.x, right.x), y: mix(left.y, right.y),
                          zoom: mix(left.zoom, right.zoom), opacity: mix(left.opacity, right.opacity))
+    }
+}
+
+enum SubtitleLanguage: String, Codable, CaseIterable, Identifiable {
+    case english = "en-US", russian = "ru-RU", spanish = "es-ES", french = "fr-FR", german = "de-DE"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .english: "Английский"
+        case .russian: "Русский"
+        case .spanish: "Испанский"
+        case .french: "Французский"
+        case .german: "Немецкий"
+        }
     }
 }
 
@@ -427,6 +456,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var canvas: Canvas = .portrait
     var fps = 30
     var preserveSourceFPS: Bool?
+    var opticalFlow: Bool?
     var exportProfile: OutputProfile?
     var exportBitrate: Double?
     var resumeTime: Double?
@@ -437,6 +467,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var aiSkipIncompatible: Bool?
     var aiSelectedOnly: Bool?
     var duckMusic: Bool?
+    var subtitleLanguage: SubtitleLanguage?
     var primary: [Clip] = []
     var overlays: [Clip] = []
     var audio: [Clip] = []
@@ -503,17 +534,42 @@ struct EditProject: Identifiable, Codable, Equatable {
         }.joined(separator: "\n")
     }
 
-    func titleRange(_ caption: Caption) -> ClosedRange<Double>? {
+    func titleSource(_ id: UUID) -> (clip: Clip, offset: Double)? {
+        if let clip = primary.first(where: { $0.id == id }), let offset = offset(of: id) { return (clip, offset) }
+        if let clip = audio.first(where: { $0.id == id }) { return (clip, clip.position) }
+        return nil
+    }
+
+    struct TitleCue {
+        let caption: Caption
+        let range: ClosedRange<Double>
+        var source: Clip?
+        var sourceOffset = 0.0
+
+        func word(at time: Double) -> CaptionWord? {
+            let at = source?.sourceTime(at: time - sourceOffset) ?? (caption.start + time - range.lowerBound)
+            return caption.activeWord(at: at)
+        }
+    }
+
+    func titleCue(_ caption: Caption) -> TitleCue? {
+        let limit = timelineDuration
         if let position = caption.placement {
             let start = max(0, position.start)
-            let end = min(duration, position.end)
-            return end > start ? start...end : nil
+            let end = min(limit, position.end)
+            return end > start ? TitleCue(caption: caption, range: start...end) : nil
         }
-        guard let clip = primary.first(where: { $0.id == caption.clipID }), let offset = offset(of: clip.id) else { return nil }
+        guard let (clip, offset) = titleSource(caption.clipID) else { return nil }
         let start = max(caption.start, clip.sourceStart)
         let end = min(caption.end, clip.sourceEnd)
-        return end > start ? (offset + clip.elapsed(at: start))...(offset + clip.elapsed(at: end)) : nil
+        guard end > start else { return nil }
+        let left = max(0, offset + clip.elapsed(at: start))
+        let right = min(limit, offset + clip.elapsed(at: end))
+        guard right > left else { return nil }
+        return TitleCue(caption: caption, range: left...right, source: clip, sourceOffset: offset)
     }
+
+    func titleRange(_ caption: Caption) -> ClosedRange<Double>? { titleCue(caption)?.range }
 
     struct TitleSpan {
         let caption: Caption
@@ -540,19 +596,35 @@ struct EditProject: Identifiable, Codable, Equatable {
     func constrainedTitleRange(_ range: ClosedRange<Double>, leading: Bool, to boundary: Double) -> ClosedRange<Double> {
         let minimum = min(0.04, range.upperBound - range.lowerBound)
         if leading { return max(0, min(range.upperBound - minimum, boundary))...range.upperBound }
-        return range.lowerBound...min(duration, max(range.lowerBound + minimum, boundary))
+        return range.lowerBound...min(timelineDuration, max(range.lowerBound + minimum, boundary))
     }
 
     mutating func trimTitle(_ id: UUID, leading: Bool, to boundary: Double) {
         guard let index = captions.firstIndex(where: { $0.id == id }), let range = titleRange(captions[index]) else { return }
         let updated = constrainedTitleRange(range, leading: leading, to: boundary)
         if captions[index].placement == nil,
-           let clip = primary.first(where: { $0.id == captions[index].clipID }),
-           let offset = offset(of: clip.id),
+           let (clip, offset) = titleSource(captions[index].clipID),
            updated.lowerBound >= offset, updated.upperBound <= offset + clip.length {
             if leading { captions[index].start = clip.sourceTime(at: updated.lowerBound - offset) }
             else { captions[index].end = clip.sourceTime(at: updated.upperBound - offset) }
         } else {
+            if captions[index].placement == nil, let (clip, offset) = titleSource(captions[index].clipID) {
+                let origin = captions[index].start + offset - updated.lowerBound
+                captions[index].words = captions[index].words?.map { word in
+                    var word = word
+                    word.start = origin + clip.elapsed(at: word.start)
+                    word.end = origin + clip.elapsed(at: word.end)
+                    return word
+                }
+            } else if let old = captions[index].placement, old.start != updated.lowerBound {
+                let shift = old.start - updated.lowerBound
+                captions[index].words = captions[index].words?.map { word in
+                    var word = word
+                    word.start += shift
+                    word.end += shift
+                    return word
+                }
+            }
             captions[index].placement = TitlePlacement(start: updated.lowerBound, end: updated.upperBound)
         }
     }

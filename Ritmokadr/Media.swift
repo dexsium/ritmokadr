@@ -1,3 +1,4 @@
+import CryptoKit
 import CoreText
 import AVFoundation
 import BackgroundTasks
@@ -345,6 +346,84 @@ enum MotionAnalysis {
     }
 }
 
+actor PreviewProxyCache {
+    static let shared = PreviewProxyCache()
+
+    private var jobs: [URL: Task<URL?, Never>] = [:]
+
+    nonisolated static func shouldProxy(size: CGSize, fps: Float, bitrate: Float) -> Bool {
+        let edge = max(size.width, size.height)
+        let shortEdge = min(size.width, size.height)
+        return edge >= 2560 || (edge >= 1920 && shortEdge >= 1000 && (fps > 45 || bitrate >= 24_000_000))
+    }
+
+    func proxy(for source: URL, force: Bool = false) async -> URL? {
+        if let job = jobs[source] { return await job.value }
+        let job = Task.detached(priority: .utility) { try? await Self.make(for: source, force: force) }
+        jobs[source] = job
+        let result = await job.value
+        jobs[source] = nil
+        return result
+    }
+
+    private static func make(for source: URL, force: Bool) async throws -> URL? {
+        let options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+        let original = AVURLAsset(url: source, options: options)
+        guard let input = try await original.loadTracks(withMediaType: .video).first else { return nil }
+        let size = try await input.load(.naturalSize)
+        let fps = try await input.load(.nominalFrameRate)
+        let bitrate = try await input.load(.estimatedDataRate)
+        guard shouldProxy(size: size, fps: fps, bitrate: bitrate) || force else { return nil }
+        let range = try await input.load(.timeRange)
+        let descriptions = try await input.load(.formatDescriptions)
+        let supportedColor = descriptions.allSatisfy { description in
+            let primaries = CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
+            return primaries == nil || primaries == AVVideoColorPrimaries_ITU_R_709_2
+        }
+        guard supportedColor, abs(range.start.seconds) < 0.002, range.duration.seconds.isFinite,
+              try await VideoColor.detect(input) == .sdr else { return nil }
+
+        let resources = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let version = "v1|" + source.path + "|" + String(resources.fileSize ?? 0)
+            + "|" + String(resources.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0)
+        let key = SHA256.hash(data: Data(version.utf8)).map { String(format: "%02x", $0) }.joined()
+        let folder = URL.cachesDirectory.appendingPathComponent("Ritmokadr/PreviewProxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let cached = folder.appendingPathComponent(key).appendingPathExtension("mov")
+        if FileManager.default.fileExists(atPath: cached.path) { return cached }
+
+        let transform = try await input.load(.preferredTransform)
+        let dimensions = CGRect(origin: .zero, size: size).applying(transform).size
+        let target = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: target) }
+        // Retain original video timestamps; the editor reads audio from the original separately.
+        let composition = AVMutableComposition()
+        guard let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { return nil }
+        try track.insertTimeRange(range, of: input, at: range.start)
+        track.preferredTransform = transform
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset960x540),
+              session.supportedFileTypes.contains(.mov) else { return nil }
+        session.outputURL = target
+        session.outputFileType = .mov
+        await session.export()
+        guard session.status == .completed else { return nil }
+
+        let proxy = AVURLAsset(url: target, options: options)
+        guard let output = try await proxy.loadTracks(withMediaType: .video).first else { return nil }
+        let proxySize = try await output.load(.naturalSize)
+        let proxyMatrix = try await output.load(.preferredTransform)
+        let oriented = CGRect(origin: .zero, size: proxySize).applying(proxyMatrix).size
+        let proxyRange = try await output.load(.timeRange)
+        guard oriented.height > 0, dimensions.height > 0,
+              abs(oriented.width / oriented.height - dimensions.width / dimensions.height) < 0.015,
+              abs(proxyRange.start.seconds - range.start.seconds) < 0.002,
+              abs(proxyRange.end.seconds - range.end.seconds) <= max(0.002, 1 / Double(max(24, fps))),
+              max(oriented.width, oriented.height) <= 970 else { return nil }
+        if !FileManager.default.fileExists(atPath: cached.path) { try FileManager.default.moveItem(at: target, to: cached) }
+        return cached
+    }
+}
+
 enum Media {
     static func cleanSpeech(from source: URL, to output: URL, strength: Double) async throws {
         try await withAudio(from: source) { audio in
@@ -566,8 +645,9 @@ enum Media {
     static func ingest(_ url: URL, into directory: URL, audioOnly: Bool = false) async throws -> Clip {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let file = UUID().uuidString + "." + url.pathExtension
-        let local = directory.appendingPathComponent(file)
+        let base = directory.appendingPathComponent(UUID().uuidString)
+        let local = url.pathExtension.isEmpty ? base : base.appendingPathExtension(url.pathExtension)
+        let file = local.lastPathComponent
         do {
             var coordinationError: NSError?
             var copyError: Error?
@@ -584,14 +664,33 @@ enum Media {
             }
             let asset = AVURLAsset(url: local)
             let video = audioOnly ? nil : try await asset.loadTracks(withMediaType: .video).first
-            let audio = try await asset.loadTracks(withMediaType: .audio).first
-            let length: Double
-            if video == nil, let audio {
-                let range = try await audio.load(.timeRange)
-                length = range.end.seconds
+            let audio = if audioOnly {
+                (try? await asset.loadTracks(withMediaType: .audio))?.first
             } else {
-                length = try await asset.load(.duration).seconds
+                try await asset.loadTracks(withMediaType: .audio).first
             }
+            if audioOnly {
+                if let audio, let range = try? await audio.load(.timeRange),
+                   range.end.seconds.isFinite, range.end.seconds >= 0.04 {
+                    return Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
+                                kind: .audio, sourceLength: range.end.seconds, sourceStart: max(0, range.start.seconds),
+                                sourceEnd: range.end.seconds)
+                }
+                let normalized = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
+                do {
+                    let seconds = try normalizeImportedAudio(local, to: normalized)
+                    try? FileManager.default.removeItem(at: local)
+                    return Clip(file: normalized.lastPathComponent, name: url.deletingPathExtension().lastPathComponent,
+                                kind: .audio, sourceLength: seconds, sourceEnd: seconds)
+                } catch {
+                    try? FileManager.default.removeItem(at: normalized)
+                    if error is CancellationError { throw error }
+                    throw EditError.message("Не удалось прочитать звук из «\(url.lastPathComponent)»: \(error.localizedDescription)")
+                }
+            }
+            let length: Double
+            if video == nil, let audio { length = try await audio.load(.timeRange).end.seconds }
+            else { length = try await asset.load(.duration).seconds }
             guard (video != nil || audio != nil), length.isFinite, length >= 0.04 else {
                 throw EditError.message(audioOnly ? "В выбранном файле нет читаемой аудиодорожки."
                                                   : "Файл не содержит читаемого видео или звука.")
@@ -604,6 +703,27 @@ enum Media {
             try? FileManager.default.removeItem(at: local)
             throw error
         }
+    }
+
+    private static func normalizeImportedAudio(_ input: URL, to output: URL) throws -> Double {
+        let source = try AVAudioFile(forReading: input)
+        let format = source.processingFormat
+        let destination = try AVAudioFile(forWriting: output, settings: format.settings,
+                                          commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else {
+            throw EditError.message("Не удалось выделить буфер для чтения аудио.")
+        }
+        var frames: Int64 = 0
+        while source.framePosition < source.length {
+            try Task.checkCancellation()
+            try source.read(into: buffer)
+            guard buffer.frameLength > 0 else { break }
+            try destination.write(from: buffer)
+            frames += Int64(buffer.frameLength)
+        }
+        let seconds = Double(frames) / format.sampleRate
+        guard seconds.isFinite, seconds >= 0.04 else { throw EditError.message("Аудиофайл пуст.") }
+        return seconds
     }
 
     static func beats(_ url: URL, for clip: Clip, limit: Double) throws -> [Marker] {
@@ -675,18 +795,20 @@ enum Media {
         return try await action(file)
     }
 
-    static func transcribe(_ url: URL, clip: Clip) async throws -> [Caption] {
-        try await withAudio(from: url) { try await transcribeAudio($0, clip: clip) }
+    static func transcribe(_ url: URL, clip: Clip, language: SubtitleLanguage) async throws -> [Caption] {
+        try await withAudio(from: url) { try await transcribeAudio($0, clip: clip, language: language) }
     }
 
-    private static func transcribeAudio(_ url: URL, clip: Clip) async throws -> [Caption] {
+    private static func transcribeAudio(_ url: URL, clip: Clip, language: SubtitleLanguage) async throws -> [Caption] {
         let status = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }
-        guard status == .authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+        guard status == .authorized else {
+            throw EditError.message("Разрешите распознавание речи в настройках iOS.")
+        }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.rawValue)),
               recognizer.supportsOnDeviceRecognition else {
-            throw EditError.message("Локальное распознавание английской речи недоступно. Проверьте разрешение и наличие языковых ресурсов iOS.")
+            throw EditError.message("Язык «\(language.title)» недоступен для локального распознавания на этом устройстве.")
         }
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
@@ -1048,12 +1170,110 @@ enum ExportSmoke {
                 throw EditError.message("Could not read the exported clip region")
             }
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
+            try await verifyMotionAndFlow(in: folder, source: raw)
+            try await verifyPreviewProxy(in: folder)
+            try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
         }
+    }
+
+    private static func verifyMotionAndFlow(in folder: URL, source: Clip) async throws {
+        var clip = source
+        clip.sourceEnd = 0.82
+        clip.setMotionKey(clip.motion(at: 0.08), at: 0.08)
+        var zoom = clip.motion(at: 0.48)
+        zoom.zoom = 2
+        clip.setMotionKey(zoom, at: 0.48)
+        zoom.zoom = 3
+        clip.setMotionKey(zoom, at: 0.481)
+        let keys = clip.motion ?? []
+        try require(keys.count == 2 && keys[0].id != keys[1].id
+                    && abs(clip.motion(at: 0.28).zoom - 2) < 0.001,
+                    "Gesture zoom keys did not interpolate or had duplicate identities")
+        var project = EditProject()
+        project.primary = [clip]
+        project.fps = 60
+        project.opticalFlow = true
+        let enabled = try await RenderPlan.make(project, media: folder, profile: .compact)
+        let stages = enabled.video.instructions.compactMap { $0 as? FrameInstruction }
+        guard let flow = stages.compactMap({ $0.layers.first?.flow }).first else {
+            throw EditError.message("Optical flow did not request the adjacent frame")
+        }
+        let midpoint = flow.sourceOrigin + flow.sourceFrameDuration * 2.5
+        try require(abs(flow.phase(at: midpoint).position - 0.5) < 0.001 && flow.range.upperBound < project.duration,
+                    "Optical flow did not isolate the neighboring frame inside the edited clip")
+        project.opticalFlow = false
+        let disabled = try await RenderPlan.make(project, media: folder, profile: .compact)
+        try require(disabled.video.instructions.compactMap { $0 as? FrameInstruction }.allSatisfy {
+            $0.layers.allSatisfy { $0.flow == nil }
+        }, "Optical flow stayed on when disabled")
+    }
+
+    private static func verifyPreviewProxy(in folder: URL) async throws {
+        try require(PreviewProxyCache.shouldProxy(size: CGSize(width: 3840, height: 2160), fps: 30, bitrate: 10_000_000),
+                    "A 4K source did not qualify for a proxy")
+        try require(!PreviewProxyCache.shouldProxy(size: CGSize(width: 1920, height: 1080), fps: 30, bitrate: 6_000_000),
+                    "An ordinary source unnecessarily qualified for a proxy")
+        let file = folder.appendingPathComponent("proxy-source.mov")
+        try await fixtureVideo(to: file, width: 1280, height: 720)
+        guard let proxy = await PreviewProxyCache.shared.proxy(for: file, force: true) else {
+            throw EditError.message("Could not prepare an SDR preview proxy")
+        }
+        let cached = await PreviewProxyCache.shared.proxy(for: file, force: true)
+        try require(cached == proxy, "Preview proxy was not reusable")
+        var project = EditProject()
+        project.canvas = .landscape
+        let clip = Clip(file: file.lastPathComponent, name: "Proxy sample", kind: .video, sourceLength: 1, sourceEnd: 0.7)
+        project.primary = [clip]
+        let candidates = [clip.file: proxy]
+        let preview = try await RenderPlan.make(project, media: folder, profile: .compact, preview: true,
+                                                 previewProxies: candidates)
+        let export = try await RenderPlan.make(project, media: folder, profile: .compact, previewProxies: candidates)
+        let comparison = try await RenderPlan.make(project, media: folder, comparison: true, profile: .compact,
+                                                    preview: true, previewProxies: candidates)
+        func width(_ plan: RenderPlan) -> CGFloat? {
+            (plan.video.instructions.first as? FrameInstruction)?.layers.first?.naturalSize.width
+        }
+        try require(width(preview) == 960 && width(export) == 1280 && width(comparison) == 1280,
+                    "Proxy was not isolated to the editor preview")
+        let previewDuration = try await preview.asset.load(.duration)
+        let exportDuration = try await export.asset.load(.duration)
+        try require(CMTimeCompare(previewDuration, exportDuration) == 0, "Proxy changed the edit duration")
+    }
+
+    private static func verifyEffectKeysAndSpeechTiming(in original: EditProject, audio: Clip) throws {
+        var project = original
+        var dialogue = audio
+        dialogue.position = 0.05
+        dialogue.speed = 2
+        project.audio = [dialogue]
+        let word = CaptionWord(start: 0.20, end: 0.30, location: 0, length: 6)
+        var line = Caption(clipID: dialogue.id, text: "Привет", start: 0.20, end: 0.40, words: [word])
+        line.highlightedWords = true
+        project.captions = [line]
+        let cue = project.titleCue(line)
+        try require(abs((cue?.range.lowerBound ?? 0) - 0.15) < 0.001 && cue?.word(at: 0.16) == word,
+                    "Audio caption did not follow the track position and playback speed")
+        project.trimTitle(line.id, leading: true, to: 0.02)
+        try require(project.captions[0].placement != nil && project.titleCue(project.captions[0])?.word(at: 0.10) == nil
+                    && project.titleCue(project.captions[0])?.word(at: 0.16)?.location == word.location,
+                    "Detaching an audio caption shifted its word highlights")
+        var keys = EffectIntensityKey.setting(0.9, at: 0.35, in: [])
+        keys = EffectIntensityKey.setting(0.1, at: 0.05, in: keys)
+        let existing = keys[1].id
+        keys = EffectIntensityKey.setting(0.7, at: 0.35, in: keys)
+        try require(keys.count == 2 && keys[1].id == existing, "Updating an effect key inserted a duplicate")
+        let effect = ClipVideoEffect(material: .blur, sourceStart: 0, sourceEnd: 0.4, keys: keys)
+        try require(abs(effect.strength(at: 0.20) - 0.4) < 0.001 && effect.strength(at: 0) == 0.1,
+                    "Effect keys did not interpolate in source time")
+        project.primary[0].videoEffect = effect
+        let restored = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
+        try require(restored.primary[0].videoEffect == effect && restored.captions == project.captions,
+                    "Draft reload lost effect keys or word timing")
     }
 
     private static func verifyCatalog(in folder: URL, source: Clip) async throws {
@@ -1208,14 +1428,14 @@ enum ExportSmoke {
         try writer.write(from: buffer)
     }
 
-    private static func fixtureVideo(to url: URL) async throws {
+    private static func fixtureVideo(to url: URL, width: Int = 160, height: Int = 90) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 90
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: 160, kCVPixelBufferHeightKey as String: 90
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height
         ])
         try require(writer.canAdd(input), "No test video encoder")
         writer.add(input)
@@ -1233,7 +1453,7 @@ enum ExportSmoke {
             guard let buffer else { throw EditError.message("No test pixel buffer") }
             let color = index < 12 ? CIColor(red: 0.85, green: 0.15, blue: 0.10)
                                    : CIColor(red: 0.10, green: 0.15, blue: 0.85)
-            let frame = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 160, height: 90))
+            let frame = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
             context.render(frame, to: buffer)
             try require(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 24)), "Fixture append failed")
         }
