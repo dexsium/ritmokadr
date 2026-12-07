@@ -617,7 +617,7 @@ struct Editor: View {
                 .sheet(isPresented: $comparingModels) {
                     let clip = positionedClip
                     ComparisonPlayback(project: project, directory: library.media, profile: profile,
-                                       time: clip.flatMap { project.offset(of: $0.id) } ?? time)
+                                       time: time, clip: clip)
                 }
         }
         .sheet(isPresented: $showingTitleTiming) {
@@ -3459,13 +3459,27 @@ private struct ValueSlider: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(title) · \((draft ?? value).formatted(.number.precision(.fractionLength(2))))").font(.caption)
+            let current = draft ?? value
+            let percentage = sliderPercentage(current, in: range)
+            let amount = current.formatted(.number.precision(.fractionLength(2)))
+            Text("\(title) · \(percentage)  (\(amount))").font(.caption).monospacedDigit()
             Slider(value: Binding(get: { min(range.upperBound, max(range.lowerBound, draft ?? value)) },
                                   set: { draft = $0 }), in: range) { editing in
                 if !editing, let draft { action(draft); self.draft = nil }
-            }.accessibilityLabel(title)
+            }.accessibilityLabel(title).accessibilityValue(percentage)
         }
     }
+}
+
+private func sliderPercentage(_ value: Double, in range: ClosedRange<Double>) -> String {
+    let span = range.upperBound - range.lowerBound
+    let fraction: Double
+    if range.upperBound == 1 && range.lowerBound >= 0 {
+        fraction = value
+    } else {
+        fraction = span > 0 ? (value - range.lowerBound) / span : 0
+    }
+    return fraction.formatted(.percent.precision(.fractionLength(0)))
 }
 
 private struct Waveform: View {
@@ -3744,7 +3758,7 @@ private struct TitleStudio: View {
             }.scrollIndicators(.hidden)
             studioSlider("Размер", value: $draft.size, range: 24...110)
             studioSlider("Обводка", value: $draft.outline, range: 0...10)
-            studioSlider("Прозрачность", value: Binding(get: { draft.titleOpacity ?? 1 }, set: { draft.titleOpacity = $0 }), range: 0.1...1)
+            studioSlider("Прозрачность", value: Binding(get: { draft.titleOpacity ?? 1 }, set: { draft.titleOpacity = $0 }), range: 0...1)
             Picker("Начертание", selection: Binding(get: { draft.weight ?? .semibold }, set: { draft.weight = $0 })) {
                 ForEach(CaptionWeight.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
@@ -3758,8 +3772,10 @@ private struct TitleStudio: View {
     }
 
     private func studioSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        LabeledContent(label) {
-            Slider(value: value, in: range).frame(maxWidth: 245).accessibilityLabel(label)
+        let percentage = sliderPercentage(value.wrappedValue, in: range)
+        VStack(spacing: 4) {
+            LabeledContent(label, value: percentage).monospacedDigit()
+            Slider(value: value, in: range).accessibilityLabel(label).accessibilityValue(percentage)
         }
     }
 
@@ -3833,23 +3849,37 @@ private struct ComparisonPlayback: View {
     let directory: URL
     let profile: OutputProfile
     let time: Double
+    var clip: Clip? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var player = AVPlayer()
     @State private var issue: String?
-    @State private var ready = false
+    @State private var renderSize: CGSize?
+    @State private var split = ComparisonSplit()
+    @State private var position = 0.5
+    @State private var playing = false
+    @State private var playbackObservation: NSKeyValueObservation?
 
-    private var start: Double { min(time, max(0, project.duration - 0.15)) }
+    private var clipOffset: Double? { clip.flatMap { project.offset(of: $0.id) } }
+    private var end: Double {
+        guard let clip, let clipOffset else { return project.duration }
+        return min(project.duration, clipOffset + clip.length)
+    }
+    private var start: Double {
+        let beginning = clipOffset ?? 0
+        return time >= beginning && time < end - 0.15 ? time : beginning
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
-                if ready {
-                    HStack { Text("До"); Spacer(); Text("После") }
-                        .font(.subheadline.bold()).padding(.horizontal, 12)
-                    PlayerSurface(player: player).background(.black)
-                    Button("Воспроизвести фрагмент") { play() }.buttonStyle(.borderedProminent).foregroundStyle(.black)
-                } else if let issue {
+                if let issue {
                     Text(issue).foregroundStyle(.secondary)
+                } else if let renderSize {
+                    comparisonSurface(renderSize)
+                    Button(playing ? "Пауза" : "Воспроизвести") {
+                        if playing { player.pause() }
+                        else { play(restart: player.currentTime().seconds >= end - 0.05) }
+                    }.buttonStyle(.borderedProminent).foregroundStyle(.black)
                 } else {
                     ProgressView("Подготовка сравнения")
                 }
@@ -3859,21 +3889,89 @@ private struct ComparisonPlayback: View {
         }.task {
             do {
                 let plan = try await RenderPlan.make(project, media: directory, comparison: true,
-                                                     profile: profile, preview: true)
+                                                     profile: profile, preview: true, comparisonSplit: split)
+                let activeLayers = plan.video.instructions.compactMap { $0 as? FrameInstruction }.flatMap(\.layers)
+                guard activeLayers.contains(where: {
+                    (clip == nil || $0.clip.id == clip?.id) && $0.aiModel != nil && $0.aiStrength > 0
+                }) else {
+                    issue = "К этому видео ИИ не применяется. Проверьте статус модели, силу эффекта и профиль экспорта SDR 2K или 4K."
+                    return
+                }
                 let item = plan.playerItem()
-                item.forwardPlaybackEndTime = timelineTime(min(project.duration, start + 3))
+                item.forwardPlaybackEndTime = timelineTime(end)
                 player.replaceCurrentItem(with: item)
-                ready = true
-                play()
+                playbackObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { player, _ in
+                    let active = player.timeControlStatus != .paused
+                    DispatchQueue.main.async { playing = active }
+                }
+                renderSize = plan.video.renderSize
+                play(restart: true)
             } catch { issue = error.localizedDescription }
         }
-        .onDisappear { player.pause() }
+        .onDisappear {
+            playbackObservation = nil
+            player.pause()
+        }
     }
 
-    private func play() {
-        player.seek(to: timelineTime(start), toleranceBefore: .zero, toleranceAfter: .zero)
+    private func comparisonSurface(_ renderSize: CGSize) -> some View {
+        GeometryReader { proxy in
+            let scale = min(proxy.size.width / renderSize.width, proxy.size.height / renderSize.height)
+            let canvas = project.canvasSize
+            let fit = min(renderSize.width / canvas.width, renderSize.height / canvas.height) * scale
+            let width = canvas.width * fit
+            let height = canvas.height * fit
+            ZStack {
+                PlayerSurface(player: player)
+                ZStack {
+                    HStack {
+                        Text("До")
+                        Spacer()
+                        Text("После")
+                    }.font(.caption.bold()).padding(8)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .shadow(radius: 3)
+                        .allowsHitTesting(false)
+                    Rectangle().fill(.white).frame(width: 2)
+                        .overlay {
+                            Image(systemName: "arrow.left.and.right")
+                                .font(.caption.bold()).foregroundStyle(.black)
+                                .frame(width: 40, height: 40).background(.white, in: Capsule())
+                        }.position(x: width * position, y: height / 2)
+                }.frame(width: width, height: height)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { setPosition($0.location.x / max(1, width)) }
+                        .onEnded { _ in refreshPausedFrame() })
+                    .accessibilityLabel("Граница сравнения")
+                    .accessibilityValue(position.formatted(.percent.precision(.fractionLength(0))))
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: setPosition(position + 0.1)
+                        case .decrement: setPosition(position - 0.1)
+                        @unknown default: return
+                        }
+                        refreshPausedFrame()
+                    }
+            }.background(.black)
+        }
+    }
+
+    private func setPosition(_ fraction: Double) {
+        split.position = fraction
+        position = split.position
+    }
+
+    private func refreshPausedFrame() {
+        guard player.timeControlStatus == .paused, let item = player.currentItem,
+              let composition = item.videoComposition?.mutableCopy() as? AVMutableVideoComposition else { return }
+        item.videoComposition = composition
+    }
+
+    private func play(restart: Bool) {
+        if restart { player.seek(to: timelineTime(start), toleranceBefore: .zero, toleranceAfter: .zero) }
         do { try EditorAudioPlayback.play(player) }
-        catch { issue = error.localizedDescription; ready = false }
+        catch { issue = error.localizedDescription }
     }
 }
 

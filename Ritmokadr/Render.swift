@@ -130,6 +130,21 @@ struct FrameLayer {
     var flow: FlowTrack?
 }
 
+final class ComparisonSplit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fraction = 0.5
+
+    var position: Double {
+        get { lock.withLock { fraction } }
+        set { lock.withLock { fraction = min(1, max(0, newValue)) } }
+    }
+
+    func processedRegion(in canvas: CGRect) -> CGRect {
+        let boundary = canvas.minX + canvas.width * position
+        return CGRect(x: boundary, y: canvas.minY, width: canvas.maxX - boundary, height: canvas.height)
+    }
+}
+
 final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @unchecked Sendable {
     let timeRange: CMTimeRange
     let enablePostProcessing = false
@@ -141,6 +156,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let captions: [EditProject.TitleCue]
     let effects: [TimelineVideoEffect]
     let comparison: Bool
+    let comparisonSplit: ComparisonSplit?
     let profile: OutputProfile
     let color: VideoColor
     let projectSize: CGSize
@@ -150,12 +166,13 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
 
     init(range: CMTimeRange, layers: [FrameLayer], captions: [EditProject.TitleCue], effects: [TimelineVideoEffect], comparison: Bool,
          profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool,
-         forceSoftware: Bool, cancellation: ExportCancellation?) {
+         forceSoftware: Bool, cancellation: ExportCancellation?, comparisonSplit: ComparisonSplit? = nil) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
         self.effects = effects
         self.comparison = comparison
+        self.comparisonSplit = comparisonSplit
         self.profile = profile
         self.color = color
         self.projectSize = projectSize
@@ -303,6 +320,15 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         }
                     }
                     image = image.transformed(by: transform)
+                    if instruction.comparison && layer.aiModel != nil && layer.aiStrength > 0 {
+                        let processed = instruction.comparisonSplit?.processedRegion(in: canvas)
+                            ?? CGRect(x: canvas.midX, y: canvas.minY, width: canvas.width / 2, height: canvas.height)
+                        if processed.width == 0 {
+                            image = original
+                        } else if processed.width < canvas.width {
+                            image = image.cropped(to: processed).composited(over: original)
+                        }
+                    }
                     let strength = clip.enhancement
                     if strength > 0 {
                         image = image.clampedToExtent()
@@ -333,10 +359,6 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                        let keyed = kernel.apply(extent: image.extent,
                            arguments: [image, key == .blue ? 1.0 : 0.0, clip.chromaStrength ?? 0.5]) {
                         image = keyed
-                    }
-                    if instruction.comparison && layer.primary {
-                        let half = CGRect(x: canvas.midX, y: canvas.minY, width: canvas.width / 2, height: canvas.height)
-                        image = image.cropped(to: half).composited(over: original)
                     }
                     if let mask = clip.mask { image = self.applyMask(mask, image: image, canvas: canvas) }
                     var alpha = motion.opacity
@@ -708,7 +730,8 @@ struct RenderPlan {
     static func make(_ project: EditProject, media: URL, comparison: Bool = false,
                      profile: OutputProfile = .compatible, preview: Bool = false,
                      interactiveTitles: Bool = false, previewProxies: [String: URL] = [:],
-                     backgroundSafe: Bool = false, forceSoftware: Bool = false, cancellation: ExportCancellation? = nil) async throws -> RenderPlan {
+                     backgroundSafe: Bool = false, forceSoftware: Bool = false, cancellation: ExportCancellation? = nil,
+                     comparisonSplit: ComparisonSplit? = nil) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
@@ -941,7 +964,7 @@ struct RenderPlan {
                 },
                 effects: project.timelineEffects ?? [], comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvasSize, backgroundSafe: backgroundSafe,
-                forceSoftware: forceSoftware, cancellation: cancellation))
+                forceSoftware: forceSoftware, cancellation: cancellation, comparisonSplit: comparisonSplit))
         }
         if preview && !mainClips.isEmpty && duration > project.duration {
             let tail = CMTimeRange(start: timelineTime(project.duration), end: timelineTime(duration))

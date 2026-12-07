@@ -1150,6 +1150,16 @@ enum ExportSmoke {
         defer { try? FileManager.default.removeItem(at: folder) }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let split = ComparisonSplit()
+            let comparisonCanvas = CGRect(x: 120, y: 30, width: 800, height: 450)
+            try require(split.processedRegion(in: comparisonCanvas) == CGRect(x: 520, y: 30, width: 400, height: 450),
+                        "Comparison did not start in the center of the video")
+            split.position = 0.25
+            try require(split.processedRegion(in: comparisonCanvas) == CGRect(x: 320, y: 30, width: 600, height: 450),
+                        "Comparison did not follow the moved divider")
+            split.position = 1.5
+            try require(split.processedRegion(in: comparisonCanvas).width == 0,
+                        "Comparison did not clamp the divider to the video edge")
             let source = folder.appendingPathComponent("source.mov")
             try await fixtureVideo(to: source)
             let wideSource = folder.appendingPathComponent("wide.mov")
