@@ -759,9 +759,13 @@ enum Media {
             if let coordinationError { throw coordinationError }
             if let copyError { throw copyError }
             if !audioOnly, UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
-                guard CIImage(contentsOf: local) != nil else { throw EditError.message("Формат изображения не поддерживается.") }
-                return Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
-                            kind: .image, sourceLength: 3, sourceEnd: 3)
+                guard let image = CIImage(contentsOf: local, options: [.applyOrientationProperty: true]) else {
+                    throw EditError.message("Формат изображения не поддерживается.")
+                }
+                var clip = Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
+                                kind: .image, sourceLength: 3, sourceEnd: 3)
+                clip.sourceFrameSize = image.extent.size
+                return clip
             }
             let asset = AVURLAsset(url: local)
             let video = audioOnly ? nil : try await asset.loadTracks(withMediaType: .video).first
@@ -798,7 +802,10 @@ enum Media {
             }
             var clip = Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
                             kind: video != nil ? .video : .audio, sourceLength: length, sourceEnd: length)
-            if let video { clip.sourceFPS = try await video.load(.nominalFrameRate) }
+            if let video {
+                clip.sourceFPS = try await video.load(.nominalFrameRate)
+                clip.sourceFrameSize = try await RenderPlan.sourceSize(video, rotation: 0)
+            }
             clip.hasSourceAudio = audio != nil
             return clip
         } catch {
@@ -1145,6 +1152,17 @@ enum ExportSmoke {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let source = folder.appendingPathComponent("source.mov")
             try await fixtureVideo(to: source)
+            let wideSource = folder.appendingPathComponent("wide.mov")
+            try await fixtureVideo(to: wideSource, width: 320, height: 136)
+            let wideClip = try await Media.ingest(wideSource, into: folder, audioOnly: false)
+            var sourceCanvas = EditProject()
+            sourceCanvas.addImportedVisual(wideClip, overlay: false)
+            let widePreview = try await RenderPlan.make(sourceCanvas, media: folder, preview: true)
+            try require(wideClip.sourceFrameSize == CGSize(width: 320, height: 136)
+                        && sourceCanvas.canvasSize == CGSize(width: 1920, height: 816)
+                        && widePreview.video.renderSize == sourceCanvas.canvasSize
+                        && OutputProfile.qhd.dimensions(canvas: sourceCanvas.canvasSize) == CGSize(width: 2560, height: 1088),
+                        "A widescreen source did not set the native aspect ratio for preview and QHD")
             let reverse = folder.appendingPathComponent("reverse.mov")
             let duration = try await Media.reverseVideo(from: source, to: reverse)
             let clip = Clip(file: "reverse.mov", name: "Synthetic reverse", kind: .video, sourceLength: duration, sourceEnd: duration)

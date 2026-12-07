@@ -1028,9 +1028,9 @@ struct Editor: View {
             EmptyView()
         case .frame:
             if mode != .transform {
-            Picker("Формат", selection: Binding(get: { project.canvas }, set: { value in edit { $0.canvas = value } })) {
+            Picker("Формат", selection: Binding(get: { project.canvas }, set: setCanvas)) {
                 ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
+            }.pickerStyle(.menu)
             Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit { $0.fps = value } })) {
                 ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
             }
@@ -1510,7 +1510,7 @@ struct Editor: View {
                     })) {
                         ForEach(["480p", "720p", "1080p", "2K", "4K"], id: \.self) { Text($0).tag($0) }
                     }
-                    let size = profile.dimensions(canvas: project.canvas)
+                    let size = profile.dimensions(canvas: project.canvasSize)
                     Text("\(Int(size.width)) × \(Int(size.height))").font(.caption).foregroundStyle(.secondary)
                     Picker("Кодек и цвет", selection: $profile) {
                         ForEach(OutputProfile.allCases.filter { $0.outputResolution == profile.outputResolution }, id: \.self) {
@@ -1782,12 +1782,11 @@ struct Editor: View {
 
     private var previewCanvas: some View {
         GeometryReader { proxy in
-            let output: CGSize = profile.ultra && project.canvas == .square
-                ? CGSize(width: 1920, height: 1080) : project.canvas.size
+            let output = project.canvasSize
             let zoom = min(proxy.size.width / output.width, proxy.size.height / output.height)
             let width = output.width * zoom
             let height = output.height * zoom
-            let actualWidth = profile.ultra && project.canvas == .square ? height : width
+            let actualWidth = width
             let clip = positionedClip
             let position = clip.map { $0.motion(at: cursorSourceTime($0)) } ?? MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
             let target = clipCanvasGesture.map {
@@ -1873,8 +1872,8 @@ struct Editor: View {
     }
 
     private func previewTitle(_ line: Caption, canvas: CGRect, elapsed: Double, duration: Double, word: CaptionWord?) -> some View {
-        let artwork = TitleArtwork.image(line, canvas: project.canvas.size, word: word)
-        let ratio = canvas.width / project.canvas.size.width
+        let artwork = TitleArtwork.image(line, canvas: project.canvasSize, word: word)
+        let ratio = canvas.width / project.canvasSize.width
         let size = CGSize(width: artwork.size.width * ratio, height: artwork.size.height * ratio)
         let base = TitleArtwork.frame(line, artwork: size, canvas: canvas.size)
         let change = draggedTitle == line.id ? titleGesture : nil
@@ -3213,6 +3212,45 @@ struct Editor: View {
         if time > project.timelineDuration { seek(project.timelineDuration) }
     }
 
+    private func setCanvas(_ format: Canvas) {
+        if format != .source {
+            edit { $0.canvas = format }
+            return
+        }
+        guard let clip = positionedClip ?? project.primary.first else {
+            edit { $0.canvas = .source }
+            return
+        }
+        if let size = clip.sourceFrameSize {
+            edit {
+                $0.canvas = .source
+                $0.sourceCanvasSize = size
+            }
+            return
+        }
+        Task {
+            await run("Проверка формата исходника") {
+                let url = library.media.appendingPathComponent(clip.file)
+                let size: CGSize
+                if clip.kind == .image, let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
+                    size = image.extent.size
+                } else {
+                    let asset = AVURLAsset(url: url)
+                    guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                        throw EditError.message("Не удалось определить пропорции исходника.")
+                    }
+                    size = try await RenderPlan.sourceSize(track, rotation: 0)
+                }
+                guard clips.contains(where: { $0.id == clip.id && $0.file == clip.file }) else { return }
+                edit { draft in
+                    draft.canvas = .source
+                    draft.sourceCanvasSize = size
+                    draft.updateVisualClip(clip.id) { $0.sourceFrameSize = size }
+                }
+            }
+        }
+    }
+
     private func openFiles(_ lane: Lane, replacing original: Clip? = nil) {
         guard busy == nil else {
             error = "Дождитесь завершения текущей операции перед импортом."
@@ -3254,6 +3292,7 @@ struct Editor: View {
                                 slot.name = clip.name
                                 slot.kind = clip.kind
                                 slot.sourceFPS = clip.sourceFPS
+                                slot.sourceFrameSize = clip.sourceFrameSize
                                 slot.hasSourceAudio = clip.hasSourceAudio
                                 slot.sourceAudioDetached = nil
                                 slot.sourceStart = 0
@@ -3272,6 +3311,7 @@ struct Editor: View {
                     edit { draft in
                         draft.updateVisualClip(target) { visual in
                             visual.file = clip.file
+                            visual.sourceFrameSize = clip.sourceFrameSize
                             visual.hasSourceAudio = clip.hasSourceAudio
                             visual.sourceAudioDetached = nil
                             visual.cleanAudioFile = nil

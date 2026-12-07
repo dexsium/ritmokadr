@@ -3,11 +3,11 @@ import Combine
 import Foundation
 
 enum Canvas: String, Codable, CaseIterable {
-    case portrait = "9:16", landscape = "16:9", square = "1:1"
+    case source = "Как в исходнике", portrait = "9:16", landscape = "16:9", square = "1:1"
 
     var size: CGSize {
         switch self {
-        case .portrait: CGSize(width: 1080, height: 1920)
+        case .source, .portrait: CGSize(width: 1080, height: 1920)
         case .landscape: CGSize(width: 1920, height: 1080)
         case .square: CGSize(width: 1080, height: 1080)
         }
@@ -182,6 +182,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var aiStrength: Double?
     var aiModelOverride: UpscaleModel?
     var sourceFPS: Float?
+    var sourceFrameSize: CGSize?
     var isDialogue: Bool?
     var motion: [MotionKey]?
     var speedSegments: [SpeedSegment] {
@@ -471,7 +472,8 @@ struct EditProject: Identifiable, Codable, Equatable {
     var id = UUID()
     var name = "Новый проект"
     var modified = Date()
-    var canvas: Canvas = .portrait
+    var canvas: Canvas = .source
+    var sourceCanvasSize: CGSize?
     var fps = 30
     var preserveSourceFPS: Bool?
     var opticalFlow: Bool?
@@ -492,6 +494,14 @@ struct EditProject: Identifiable, Codable, Equatable {
     var captions: [Caption] = []
     var timelineEffects: [TimelineVideoEffect]?
     var markers: [Marker] = []
+
+    var canvasSize: CGSize {
+        guard canvas == .source, let size = sourceCanvasSize ?? primary.first?.sourceFrameSize,
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return canvas.size }
+        let envelope = size.height > size.width ? Canvas.portrait.size : Canvas.landscape.size
+        let ratio = min(envelope.width / size.width, envelope.height / size.height)
+        return CGSize(width: size.width * ratio, height: size.height * ratio)
+    }
 
     var requestedModel: UpscaleModel { aiModel ?? ((projectAI ?? 0) > 0 ? .automatic : .off) }
 
@@ -516,7 +526,10 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     mutating func addImportedVisual(_ clip: Clip, overlay: Bool) {
         if overlay { overlays.append(clip) }
-        else { primary.append(clip) }
+        else {
+            if canvas == .source && sourceCanvasSize == nil { sourceCanvasSize = clip.sourceFrameSize }
+            primary.append(clip)
+        }
         if clip.kind == .video && clip.hasSourceAudio == true { detachSourceAudio(of: clip.id) }
     }
 

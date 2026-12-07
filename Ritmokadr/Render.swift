@@ -50,12 +50,16 @@ enum OutputProfile: String, Codable, CaseIterable {
         String(rawValue.prefix { $0 != " " })
     }
 
-    func dimensions(canvas: Canvas) -> CGSize {
+    func dimensions(canvas: CGSize) -> CGSize {
         if ultra {
-            return canvas == .portrait ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
+            return canvas.height > canvas.width ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
         }
-        return CGSize(width: (canvas.size.width * scale / 2).rounded() * 2,
-                      height: (canvas.size.height * scale / 2).rounded() * 2)
+        return Self.evenDimensions(canvas, scale: scale)
+    }
+
+    static func evenDimensions(_ canvas: CGSize, scale: CGFloat) -> CGSize {
+        CGSize(width: max(2, (canvas.width * scale / 2).rounded() * 2),
+               height: max(2, (canvas.height * scale / 2).rounded() * 2))
     }
 }
 
@@ -617,11 +621,11 @@ struct RenderPlan {
         }
     }
 
-    private static func needsUpscale(_ size: CGSize, canvas: Canvas, profile: OutputProfile) -> Bool {
+    private static func needsUpscale(_ size: CGSize, canvas: CGSize, profile: OutputProfile) -> Bool {
         let output = profile.dimensions(canvas: canvas)
-        let fit = min(output.width / canvas.size.width, output.height / canvas.size.height)
-        let projectWidth = canvas.size.width * fit
-        let projectHeight = canvas.size.height * fit
+        let fit = min(output.width / canvas.width, output.height / canvas.height)
+        let projectWidth = canvas.width * fit
+        let projectHeight = canvas.height * fit
         return min(projectWidth / size.width, projectHeight / size.height) > 1.001
     }
 
@@ -636,7 +640,7 @@ struct RenderPlan {
         guard shortEdge.isFinite, shortEdge > 0 else {
             return UpscaleDecision(error: "Не удалось определить размеры кадра.")
         }
-        guard needsUpscale(size, canvas: project.canvas, profile: profile) else {
+        guard needsUpscale(size, canvas: project.canvasSize, profile: profile) else {
             return UpscaleDecision(note: "Разрешения исходника достаточно")
         }
         let configuredModel = project.requestedModel(for: clip)
@@ -675,7 +679,7 @@ struct RenderPlan {
                               size: CGSize) async -> UpscaleSourceQuality? {
         let edge = min(size.width, size.height)
         guard profile.allowsAI, project.requestedModel(for: clip) == .automatic, (600...1200).contains(edge),
-              needsUpscale(size, canvas: project.canvas, profile: profile) else { return nil }
+              needsUpscale(size, canvas: project.canvasSize, profile: profile) else { return nil }
         return await UpscaleSourceAnalysis.shared.quality(for: url, clip: clip)
     }
 
@@ -726,11 +730,13 @@ struct RenderPlan {
         } else {
             video.customVideoCompositorClass = FrameCompositor.self
         }
-        let envelope = profile.dimensions(canvas: project.canvas)
-        if profile.ultra {
-            video.renderSize = preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
+        let envelope = profile.dimensions(canvas: project.canvasSize)
+        if preview && !comparison {
+            video.renderSize = OutputProfile.evenDimensions(project.canvasSize, scale: min(1, profile.scale))
+        } else if preview && profile.ultra {
+            video.renderSize = CGSize(width: envelope.width / 2, height: envelope.height / 2)
         } else {
-            video.renderSize = preview && !comparison && profile.scale > 1 ? project.canvas.size : envelope
+            video.renderSize = envelope
         }
         video.frameDuration = frameDuration(project, profile: profile)
         video.colorPrimaries = color.primaries
@@ -934,13 +940,13 @@ struct RenderPlan {
                         (cue.source == nil || cue.caption.clipID == front.0.clip.id || audioIDs.contains(cue.caption.clipID))
                 },
                 effects: project.timelineEffects ?? [], comparison: comparison,
-                profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
+                profile: profile, color: color, projectSize: project.canvasSize, backgroundSafe: backgroundSafe,
                 forceSoftware: forceSoftware, cancellation: cancellation))
         }
         if preview && !mainClips.isEmpty && duration > project.duration {
             let tail = CMTimeRange(start: timelineTime(project.duration), end: timelineTime(duration))
             instructions.append(FrameInstruction(range: tail, layers: [], captions: [], effects: [], comparison: false,
-                                                 profile: profile, color: color, projectSize: project.canvas.size,
+                                                 profile: profile, color: color, projectSize: project.canvasSize,
                                                  backgroundSafe: backgroundSafe, forceSoftware: forceSoftware,
                                                  cancellation: cancellation))
         }
@@ -979,8 +985,8 @@ struct RenderPlan {
                   (clip.exposure ?? 0) == 0, (clip.saturation ?? 1) == 1, (clip.contrast ?? 1) == 1 else { return nil }
             let oriented = CGRect(origin: .zero, size: layer.naturalSize).applying(layer.transform)
             guard oriented.width > 0, oriented.height > 0 else { return nil }
-            let projectScale = min(size.width / project.canvas.size.width, size.height / project.canvas.size.height)
-            let extent = CGSize(width: project.canvas.size.width * projectScale, height: project.canvas.size.height * projectScale)
+            let projectScale = min(size.width / project.canvasSize.width, size.height / project.canvasSize.height)
+            let extent = CGSize(width: project.canvasSize.width * projectScale, height: project.canvasSize.height * projectScale)
             let fit = min(extent.width / oriented.width, extent.height / oriented.height)
             let transform = layer.transform.concatenating(CGAffineTransform(scaleX: fit, y: fit))
                 .concatenating(CGAffineTransform(translationX: size.width / 2 - oriented.midX * fit,
