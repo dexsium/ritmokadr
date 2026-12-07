@@ -110,9 +110,11 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let color: VideoColor
     let projectSize: CGSize
     let backgroundSafe: Bool
+    let cancellation: ExportCancellation?
 
     init(range: CMTimeRange, layers: [FrameLayer], captions: [Caption], offset: Double, comparison: Bool,
-         profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool) {
+         profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool,
+         cancellation: ExportCancellation?) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
@@ -122,6 +124,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.color = color
         self.projectSize = projectSize
         self.backgroundSafe = backgroundSafe
+        self.cancellation = cancellation
         requiredSourceTrackIDs = layers.compactMap { $0.track.map { NSNumber(value: $0) } }
     }
 }
@@ -140,7 +143,8 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         [kCVPixelBufferPixelFormatTypeKey as String: [pixelFormat]]
     }
     private let titleCache = NSCache<NSString, CIImage>()
-    private var superResolution: SuperResolution?
+    private lazy var acceleratedResolution = SuperResolution(backgroundSafe: false)
+    private lazy var softwareResolution = SuperResolution(backgroundSafe: true)
     private let chromaKernel = CIColorKernel(source: """
         kernel vec4 chroma(__sample pixel, float blue, float strength) {
             vec3 rgb = unpremultiply(pixel).rgb;
@@ -185,7 +189,9 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     request.finish(with: EditError.message("Не удалось создать кадр."))
                     return
                 }
+                if instruction.cancellation?.isCancelled == true { request.finishCancelledRequest(); return }
                 let outputBounds = CGRect(origin: .zero, size: request.renderContext.size)
+                let needsCPU = instruction.backgroundSafe && ExportComputeMode.shared.isBackground
                 let fit = min(outputBounds.width / instruction.projectSize.width, outputBounds.height / instruction.projectSize.height)
                 let width = instruction.projectSize.width * fit
                 let height = instruction.projectSize.height * fit
@@ -221,11 +227,10 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let original = image.transformed(by: transform)
                     if layer.aiStrength > 0 {
                         do {
-                            let processor = self.superResolution ?? SuperResolution(backgroundSafe: instruction.backgroundSafe)
-                            self.superResolution = processor
+                            let processor = needsCPU ? self.softwareResolution : self.acceleratedResolution
                             image = try processor.apply(image, clip: clip.id, time: request.compositionTime.seconds,
                                                                    strength: layer.aiStrength) {
-                                started != self.currentGeneration()
+                                started != self.currentGeneration() || instruction.cancellation?.isCancelled == true
                             }
                         } catch is CancellationError {
                             request.finishCancelledRequest()
@@ -236,7 +241,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         }
                     }
                     if clip.isolatePerson == true {
-                        do { image = try self.isolatePerson(image, backgroundSafe: instruction.backgroundSafe) }
+                        do { image = try self.isolatePerson(image, backgroundSafe: needsCPU) }
                         catch {
                             request.finish(with: error)
                             return
@@ -300,9 +305,11 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, instruction.color.primaries as CFString, .shouldPropagate)
                 CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, instruction.color.transfer as CFString, .shouldPropagate)
                 CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, instruction.color.matrix as CFString, .shouldPropagate)
-                let context = instruction.backgroundSafe ? self.softwareContext : self.context
+                let context = needsCPU ? self.softwareContext : self.context
                 context.render(frame.cropped(to: outputBounds), to: output, bounds: outputBounds, colorSpace: instruction.color.space)
-                if started == self.currentGeneration() { request.finish(withComposedVideoFrame: output) }
+                if started == self.currentGeneration() && instruction.cancellation?.isCancelled != true {
+                    request.finish(withComposedVideoFrame: output)
+                }
                 else { request.finishCancelledRequest() }
             }
         }
@@ -458,6 +465,7 @@ struct RenderPlan {
     let profile: OutputProfile
     let color: VideoColor
     let bitrate: Int
+    let cancellation: ExportCancellation?
 
     func playerItem() -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
@@ -468,7 +476,7 @@ struct RenderPlan {
 
     static func make(_ project: EditProject, media: URL, comparison: Bool = false,
                      profile: OutputProfile = .compatible, preview: Bool = false,
-                     backgroundSafe: Bool = false) async throws -> RenderPlan {
+                     backgroundSafe: Bool = false, cancellation: ExportCancellation? = nil) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
@@ -632,7 +640,8 @@ struct RenderPlan {
             let layers = visible.map { $0.0 } + overlays.filter { $0.1 <= midpoint && $0.2 > midpoint }.map { $0.0 }
             instructions.append(FrameInstruction(range: CMTimeRange(start: startTime, end: endTime), layers: layers,
                 captions: project.captions.filter { $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
-                profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe))
+                profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
+                cancellation: cancellation))
         }
         let wanted = timelineTime(project.duration)
         if asset.duration < wanted {
@@ -641,7 +650,8 @@ struct RenderPlan {
         video.instructions = instructions
         audio.inputParameters = mixes
         let bitrate = Int((project.exportBitrate ?? profile.suggestedBitrate) * 1_000_000)
-        return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color, bitrate: bitrate)
+        return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color, bitrate: bitrate,
+                          cancellation: cancellation)
     }
 
     private static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {

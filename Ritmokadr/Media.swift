@@ -9,12 +9,63 @@ import VideoToolbox
 import UIKit
 import Vision
 
+final class ExportComputeMode: @unchecked Sendable {
+    static let shared = ExportComputeMode()
+    private let lock = NSLock()
+    private var background = false
+
+    func setBackground(_ value: Bool) {
+        lock.lock()
+        background = value
+        lock.unlock()
+    }
+
+    var isBackground: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return background
+    }
+}
+
+final class ExportCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var action: (() -> Void)?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func onCancel(_ action: (() -> Void)?) {
+        lock.lock()
+        self.action = cancelled ? nil : action
+        let run = cancelled ? action : nil
+        lock.unlock()
+        run?()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let run = action
+        action = nil
+        lock.unlock()
+        run?()
+    }
+}
+
 @MainActor
 final class ExportSession: ObservableObject {
     static let shared = ExportSession()
     private static let identifier = (Bundle.main.bundleIdentifier ?? "com.dexsium.ritmokadr") + ".export"
 
     @Published private(set) var progress = 0.0
+    @Published private(set) var rendering = false
+    @Published private(set) var wroteFrame = false
+    @Published private(set) var cancelling = false
+    @Published private(set) var startedAt = Date()
     @Published private(set) var running = false
     @Published private(set) var result: URL?
     @Published private(set) var projectID: UUID?
@@ -23,6 +74,7 @@ final class ExportSession: ObservableObject {
     @Published var saved = false
 
     private var work: Task<Void, Never>?
+    private var cancellation: ExportCancellation?
     private var backgroundTask: BGTask?
     private var lease = UIBackgroundTaskIdentifier.invalid
     private var registered = false
@@ -44,6 +96,10 @@ final class ExportSession: ObservableObject {
         error = nil
         saved = false
         progress = 0
+        rendering = false
+        wroteFrame = false
+        cancelling = false
+        startedAt = Date()
         running = true
         projectID = project.id
         self.profile = profile
@@ -61,6 +117,8 @@ final class ExportSession: ObservableObject {
                 // Keep the standard UIKit background allowance when the scheduler is busy.
             }
         }
+        let cancellation = ExportCancellation()
+        self.cancellation = cancellation
         work = Task {
             let url = URL.temporaryDirectory.appendingPathComponent("Ritmokadr-\(UUID().uuidString).mp4")
             var completed = false
@@ -69,10 +127,13 @@ final class ExportSession: ObservableObject {
                 finish(success: completed)
             }
             do {
-                let plan = try await RenderPlan.make(project, media: media, profile: profile, backgroundSafe: true)
+                let plan = try await RenderPlan.make(project, media: media, profile: profile, backgroundSafe: true,
+                                                     cancellation: cancellation)
+                rendering = true
                 try await Exporter.write(plan, to: url) { fraction in
                     Task { @MainActor in
-                        guard self.running else { return }
+                        guard self.running && !self.cancelling else { return }
+                        self.wroteFrame = true
                         self.updateProgress(fraction)
                     }
                 }
@@ -86,7 +147,12 @@ final class ExportSession: ObservableObject {
         }
     }
 
-    func cancel() { work?.cancel() }
+    func cancel() {
+        guard running, !cancelling else { return }
+        cancelling = true
+        cancellation?.cancel()
+        work?.cancel()
+    }
 
     func clearResult() {
         guard !running else { return }
@@ -137,6 +203,8 @@ final class ExportSession: ObservableObject {
         backgroundTask = nil
         endLease()
         work = nil
+        cancellation = nil
+        cancelling = false
         running = false
     }
 
@@ -707,7 +775,13 @@ actor StillClock {
 
 enum Exporter {
     static func write(_ plan: RenderPlan, to output: URL, progress: @escaping (Double) -> Void) async throws {
+        try Task.checkCancellation()
+        if plan.cancellation?.isCancelled == true { throw CancellationError() }
         let reader = try AVAssetReader(asset: plan.asset)
+        plan.cancellation?.onCancel {
+            DispatchQueue.global(qos: .userInitiated).async { reader.cancelReading() }
+        }
+        defer { plan.cancellation?.onCancel(nil) }
         let size = plan.video.renderSize
         let pixelFormat = plan.profile.main10
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
@@ -769,6 +843,7 @@ enum Exporter {
         var wroteVideo = false
         while ended.count < streams.count {
             try Task.checkCancellation()
+            if plan.cancellation?.isCancelled == true { throw CancellationError() }
             if reader.status == .failed || writer.status == .failed {
                 throw reader.error ?? writer.error ?? EditError.message("Экспорт прерван.")
             }
@@ -796,6 +871,7 @@ enum Exporter {
         writer.endSession(atSourceTime: duration)
         await writer.finishWriting()
         try Task.checkCancellation()
+        if plan.cancellation?.isCancelled == true { throw CancellationError() }
         guard writer.status == .completed else { throw writer.error ?? EditError.message("Не удалось завершить экспорт.") }
         succeeded = true
         progress(1)

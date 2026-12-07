@@ -395,6 +395,7 @@ struct Editor: View {
         .onChange(of: compare) { _, _ in Task { await refresh() } }
         .onChange(of: profile) { _, value in edit { $0.exportProfile = value } }
         .onChange(of: scenePhase) { _, phase in
+            ExportComputeMode.shared.setBackground(phase == .background)
             if phase != .active { player.pause() }
             if phase == .background { persistCursor() }
         }
@@ -840,7 +841,12 @@ struct Editor: View {
                     }
                 }.frame(maxWidth: 520).padding(22).frame(maxWidth: .infinity)
             }
-            .background(surface).navigationTitle("Экспорт видео").navigationBarTitleDisplayMode(.inline)
+            .background {
+                LinearGradient(colors: [Color(red: 0.12, green: 0.17, blue: 0.15), surface, .black],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+            }
+            .navigationTitle("Экспорт видео").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Закрыть") { showingExport = false }
@@ -914,22 +920,40 @@ struct Editor: View {
 
     private var exportProgress: some View {
         let fraction = exported == nil ? exporter.progress : 1
-        return VStack(spacing: 21) {
+        return VStack(spacing: 20) {
             ZStack {
-                RoundedRectangle(cornerRadius: 28).stroke(accent.opacity(0.18), lineWidth: 6)
-                RoundedRectangle(cornerRadius: 28).trim(from: 0, to: fraction)
-                    .stroke(accent, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                Circle().fill(accent.opacity(0.06))
+                Circle().strokeBorder(.white.opacity(0.12), lineWidth: 7)
+                Circle().trim(from: 0, to: fraction)
+                    .stroke(AngularGradient(colors: [accent.opacity(0.55), accent], center: .center),
+                            style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                    .rotationEffect(.degrees(-90)).padding(4)
                     .animation(.easeOut(duration: 0.22), value: fraction)
                 if exported != nil {
                     Image(systemName: "checkmark").font(.system(size: 42, weight: .semibold)).foregroundStyle(accent)
                 } else {
-                    Text(fraction.formatted(.percent.precision(.fractionLength(0))))
-                        .font(.system(size: 34, weight: .semibold, design: .monospaced))
-                        .contentTransition(.numericText())
+                    VStack(spacing: 9) {
+                        if !exporter.wroteFrame || exporter.cancelling { ProgressView().tint(accent) }
+                        Text(fraction.formatted(.percent.precision(.fractionLength(fraction < 0.01 ? 1 : 0))))
+                            .font(.system(size: 35, weight: .semibold, design: .rounded).monospacedDigit())
+                            .contentTransition(.numericText())
+                    }
                 }
-            }.frame(width: 142, height: 142).padding(.top, 24)
-            Text(exported == nil ? "Экспортируем видео" : "Видео готово").font(.title2.bold())
-            Text(exporter.profile.rawValue).font(.footnote).foregroundStyle(.secondary)
+            }.frame(width: 162, height: 162).padding(.top, 26)
+            Text(exportStatus).font(.title2.bold()).multilineTextAlignment(.center)
+            VStack(alignment: .leading, spacing: 12) {
+                Label(project.name, systemImage: "film").font(.headline).lineLimit(1)
+                HStack {
+                    Text(exporter.profile.rawValue)
+                    Spacer()
+                    if exporting {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(stamp(max(0, context.date.timeIntervalSince(exporter.startedAt))))
+                                .monospacedDigit()
+                        }
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+            }.padding(16).background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 18))
             if let exported {
                 Button(exporter.saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
                     Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); exporter.saved = true } }
@@ -939,9 +963,18 @@ struct Editor: View {
                     Button("Готово") { showingExport = false }
                 }
             } else {
-                Button("Отменить экспорт", role: .cancel) { exporter.cancel() }
+                Button(exporter.cancelling ? "Отменяем…" : "Отменить экспорт", role: .cancel) { exporter.cancel() }
+                    .buttonStyle(.bordered).disabled(exporter.cancelling)
             }
         }.frame(maxWidth: .infinity)
+    }
+
+    private var exportStatus: String {
+        if exported != nil { return "Видео готово" }
+        if exporter.cancelling { return "Отменяем экспорт" }
+        if !exporter.rendering { return "Подготовка видео" }
+        if !exporter.wroteFrame { return "Обработка первого кадра" }
+        return "Экспортируем видео"
     }
 
     private var preview: some View {

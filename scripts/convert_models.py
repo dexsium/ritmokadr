@@ -35,7 +35,7 @@ def main():
                                                         num_conv=32, upscale=4, act_type="prelu")),
     ]
     args.output.mkdir(parents=True, exist_ok=True)
-    sample = torch.rand(1, 3, 128, 128)
+    sample = torch.rand(1, 3, 256, 256)
     for name, path, backbone in candidates:
         weights = torch.load(path, map_location="cpu", weights_only=True)
         backbone.load_state_dict(weights["params_ema"] if "params_ema" in weights else weights["params"], strict=True)

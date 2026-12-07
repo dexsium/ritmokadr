@@ -46,8 +46,8 @@ final class SuperResolution {
         let factor = shortEdge <= 800 ? 4 : 2
         let magnification = Double(factor)
         let model = try load(modelName)
-        let tile = 128
-        let halo = 24
+        let tile = model.modelDescription.inputDescriptionsByName["input"]?.imageConstraint?.pixelsWide ?? 128
+        let halo = tile > 128 ? 32 : 24
         let step = tile - 2 * halo
         let scene = adaptiveStrength(image, clip: clip, time: time)
         let adjusted = scene.strength * strength
