@@ -264,7 +264,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             + (stable.x * stabilization + tracked.x * tracking) * bounds.width * scale,
                         ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height
                             + (stable.y * stabilization + tracked.y * tracking) * bounds.height * scale)
-                    if let angle = clip.freeRotation, angle != 0 {
+                    if let angle = motion.rotation ?? clip.freeRotation, angle != 0 {
                         let center = CGPoint(x: bounds.midX, y: bounds.midY).applying(transform)
                         transform = transform
                             .concatenating(CGAffineTransform(translationX: -center.x, y: -center.y))

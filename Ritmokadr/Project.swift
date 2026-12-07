@@ -25,6 +25,7 @@ struct MotionKey: Codable, Equatable, Identifiable {
     var y: Double
     var zoom: Double
     var opacity: Double
+    var rotation: Double?
 }
 
 enum MaskShape: String, Codable, CaseIterable {
@@ -263,16 +264,29 @@ struct Clip: Identifiable, Codable, Equatable {
     }
 
     func motion(at time: Double) -> MotionKey {
-        let fallback = MotionKey(sourceTime: time, x: x, y: y, zoom: zoom, opacity: opacity)
+        let fallback = MotionKey(sourceTime: time, x: x, y: y, zoom: zoom, opacity: opacity, rotation: freeRotation)
         guard let motion, let first = motion.first, let last = motion.last else { return fallback }
         if time <= first.sourceTime { return first }
         guard let index = motion.firstIndex(where: { $0.sourceTime > time }), index > 0 else { return last }
         let left = motion[index - 1]
         let right = motion[index]
-        let weight = (time - left.sourceTime) / (right.sourceTime - left.sourceTime)
+        let start = elapsed(at: left.sourceTime)
+        let end = elapsed(at: right.sourceTime)
+        // Keys outside a trimmed source still define its animation at the new edge.
+        let fraction: Double
+        if left.sourceTime >= sourceStart && right.sourceTime <= sourceEnd && end > start {
+            fraction = (elapsed(at: time) - start) / (end - start)
+        } else {
+            fraction = (time - left.sourceTime) / (right.sourceTime - left.sourceTime)
+        }
+        let t = min(1, max(0, fraction))
+        let weight = t * t * (3 - 2 * t)
         func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * weight }
+        let angle = left.rotation ?? freeRotation ?? 0
+        let destination = right.rotation ?? freeRotation ?? 0
+        let rotation = angle + (destination - angle).remainder(dividingBy: 360) * weight
         return MotionKey(sourceTime: time, x: mix(left.x, right.x), y: mix(left.y, right.y),
-                         zoom: mix(left.zoom, right.zoom), opacity: mix(left.opacity, right.opacity))
+                         zoom: mix(left.zoom, right.zoom), opacity: mix(left.opacity, right.opacity), rotation: rotation)
     }
 }
 

@@ -1171,13 +1171,43 @@ enum ExportSmoke {
             }
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
             try await verifyMotionAndFlow(in: folder, source: raw)
+            try await verifyAnimatedExport(in: folder, source: raw)
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func verifyAnimatedExport(in folder: URL, source: Clip) async throws {
+        var clip = source
+        clip.sourceEnd = 0.45
+        clip.setMotionKey(MotionKey(sourceTime: 0, x: -0.25, y: 0, zoom: 0.45, opacity: 1), at: 0)
+        clip.setMotionKey(MotionKey(sourceTime: 0.4, x: 0.25, y: 0, zoom: 0.45, opacity: 1), at: 0.4)
+        var project = EditProject()
+        project.canvas = .landscape
+        project.primary = [clip]
+        let restored = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
+        guard let animated = restored.primary.first else { throw EditError.message("Animated clip missing") }
+        try require(animated.motion?.count == 2 && abs(animated.motion(at: 0.1).x + 0.171875) < 0.001,
+                    "Keyframes did not preserve the ease between the saved positions")
+        let plan = try await RenderPlan.make(restored, media: folder, profile: .compact)
+        let file = folder.appendingPathComponent("animated-keyframes.mp4")
+        try await Exporter.write(plan, to: file) { _ in }
+        let reader = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+        reader.requestedTimeToleranceBefore = .zero
+        reader.requestedTimeToleranceAfter = .zero
+        for (elapsed, left, right) in [(0.0, true, false), (0.2, true, true), (0.4, false, true)] {
+            let frame = try await reader.image(at: timelineTime(elapsed)).image
+            func red(at x: Double) -> Bool {
+                let box = CGRect(x: CGFloat(frame.width) * x, y: CGFloat(frame.height) * 0.5, width: 3, height: 3)
+                return frame.cropping(to: box).map { pixel($0)[0] > 80 } ?? false
+            }
+            try require(red(at: 0.35) == left && red(at: 0.65) == right,
+                        "Export did not match the transformed position at " + String(elapsed))
         }
     }
 

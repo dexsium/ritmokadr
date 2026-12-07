@@ -794,6 +794,7 @@ struct Editor: View {
             }
             inspectorAction("Обрезка", icon: "arrow.left.and.right", tool: tool, mode: .trim)
             inspectorAction("Скорость", icon: "speedometer", tool: tool, mode: .speed)
+            textAction("Метка монтажа", icon: "flag") { addTimelineMarker() }.disabled(project.primary.isEmpty)
             inspectorAction("Другие действия", icon: "ellipsis", tool: tool)
         case .audio:
             textAction("Добавить аудио", icon: "music.note") {
@@ -825,11 +826,11 @@ struct Editor: View {
         case .color:
             if let active, active.kind != .audio { textAction("Фильтры", icon: "camera.filters") { openFilter(active) } }
             inspectorAction("Цветокоррекция", icon: "slider.horizontal.3", tool: tool)
-            if let clip = positionedClip {
+            if let clip = selectedVisualClip {
                 let key = clip.keyframe(at: cursorSourceTime(clip)) != nil
                 textAction(key ? "Удалить ключ" : "Добавить ключ", icon: key ? "diamond.fill" : "diamond") {
                     toggleMotionKey(clip)
-                }
+                }.disabled(!canSetMotionKey(clip))
             }
         case .quality:
             inspectorAction("Улучшение", icon: "wand.and.stars", tool: tool)
@@ -1026,10 +1027,7 @@ struct Editor: View {
             else if mode == .transform { Text("Выберите клип на таймлайне.").foregroundStyle(.secondary) }
         case .quality:
             if mode != .clipModel {
-                Toggle("Оптический поток", isOn: Binding(get: { project.opticalFlow == true },
-                                                         set: { value in edit { $0.opticalFlow = value } }))
-                Text("Интерполирует кадры SDR при повышении FPS или замедлении на постоянной скорости.")
-                    .font(.caption).foregroundStyle(.secondary)
+                opticalFlowControl
             }
             if mode == .clipModel {
                 if let clip = positionedClip, clip.kind == .video { clipModelSettings(clip) }
@@ -1480,6 +1478,17 @@ struct Editor: View {
         }
     }
 
+    private var opticalFlowControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Оптический поток", isOn: Binding(
+                get: { !profile.hdr && project.opticalFlow == true },
+                set: { enabled in edit { $0.opticalFlow = enabled } }
+            )).disabled(profile.hdr)
+            Text(profile.hdr ? "Доступно для SDR." : "Достраивает кадры при повышении FPS или замедлении на постоянной скорости.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
     private var exportSettings: some View {
         NavigationStack {
             Form {
@@ -1506,6 +1515,7 @@ struct Editor: View {
                         Text("Как в первом клипе").tag(0)
                         ForEach([24, 25, 30, 50, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
                     }
+                    opticalFlowControl
                     Menu("Качество кодирования") {
                         Button("Компактное") { changeBitrate(profile.suggestedBitrate * 0.65) }
                         Button("Сбалансированное") { edit { $0.exportBitrate = nil } }
@@ -1986,25 +1996,24 @@ struct Editor: View {
 
     private func updateCanvasTransform(_ clip: Clip, point: CGPoint, zoom: Double, rotation: Double) {
         let sourceTime = cursorSourceTime(clip)
-        func update(_ clip: inout Clip) {
-            if rotation != 0 {
-                clip.freeRotation = ((clip.freeRotation ?? 0) - rotation).truncatingRemainder(dividingBy: 360)
-            }
-            if clip.motion?.isEmpty == false {
-                var key = clip.motion(at: sourceTime)
+        edit { draft in
+            draft.updateVisualClip(clip.id) { target in
+                var key = target.motion(at: sourceTime)
                 key.x = point.x
                 key.y = point.y
                 key.zoom = zoom
-                clip.setMotionKey(key, at: sourceTime)
-            } else {
-                clip.x = point.x
-                clip.y = point.y
-                clip.zoom = zoom
+                if rotation != 0 {
+                    key.rotation = ((key.rotation ?? target.freeRotation ?? 0) - rotation).remainder(dividingBy: 360)
+                }
+                if target.motion?.isEmpty == false {
+                    target.setMotionKey(key, at: sourceTime)
+                } else {
+                    target.x = key.x
+                    target.y = key.y
+                    target.zoom = key.zoom
+                    target.freeRotation = key.rotation
+                }
             }
-        }
-        edit { draft in
-            if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) { update(&draft.primary[index]) }
-            if let index = draft.overlays.firstIndex(where: { $0.id == clip.id }) { update(&draft.overlays[index]) }
         }
     }
 
@@ -2020,18 +2029,47 @@ struct Editor: View {
                 .disabled(project.primary.isEmpty).accessibilityLabel("Полноэкранный просмотр")
             Text("\(stamp(time)) / \(stamp(project.timelineDuration))").font(.caption.monospacedDigit())
             Spacer()
-            Button {
-                let marker = Marker(time: time)
-                edit { $0.markers.append(marker) }
-            selectedMarker = marker.id; selectedCaption = nil; selected = nil; tool = .edit
-            } label: { Image(systemName: "diamond") }
-            .disabled(project.primary.isEmpty).accessibilityLabel("Добавить метку")
+            keyframeButton
             Button { seek(time - 1 / Double(project.fps)) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
             Button { seek(time + 1 / Double(project.fps)) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
             Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty).accessibilityLabel("Отменить")
             Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty).accessibilityLabel("Повторить")
             }
         }.frame(height: 32)
+    }
+
+    private var selectedVisualClip: Clip? {
+        guard let active, active.kind != .audio else { return nil }
+        return active
+    }
+
+    private func canSetMotionKey(_ clip: Clip) -> Bool {
+        let start = project.offset(of: clip.id) ?? clip.position
+        return time >= start - 0.001 && time <= min(project.duration, start + clip.length) + 0.001
+    }
+
+    private var keyframeButton: some View {
+        let clip = selectedVisualClip
+        let onKey = clip.map { canSetMotionKey($0) && $0.keyframe(at: cursorSourceTime($0)) != nil } ?? false
+        return Button {
+            if let clip { toggleMotionKey(clip) }
+        } label: {
+            Image(systemName: onKey ? "diamond.fill" : "diamond")
+                .foregroundStyle(onKey ? accent : .primary)
+                .frame(minWidth: 29, minHeight: 32)
+                .contentShape(Rectangle())
+        }
+        .disabled(clip.map { !canSetMotionKey($0) } ?? true)
+        .accessibilityLabel(onKey ? "Удалить ключевой кадр" : "Добавить ключевой кадр")
+    }
+
+    private func addTimelineMarker() {
+        let marker = Marker(time: time)
+        edit { $0.markers.append(marker) }
+        selectedMarker = marker.id
+        selectedCaption = nil
+        selected = nil
+        tool = .edit
     }
 
     private var timeline: some View {
@@ -2082,7 +2120,8 @@ struct Editor: View {
                         Button {
                             selectedMarker = marker.id; selectedCaption = nil; selected = nil; tool = .edit; seek(marker.time)
                         } label: {
-                            Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(marker.detected ? accent : .orange)
+                            Image(systemName: marker.detected ? "waveform" : "flag.fill").font(.caption2)
+                                .foregroundStyle(marker.detected ? accent : .orange)
                         }.buttonStyle(.plain).offset(x: marker.time * scale)
                     }
                 }.frame(height: 16)
@@ -2333,6 +2372,9 @@ struct Editor: View {
                         .modifier(TimelineSegmentOutline(selected: selected))
                         .offset(x: range.lowerBound * scale)
                         .zIndex(selected ? 1 : 0)
+                    if clip.kind != .audio && timelineTrim?.id != clip.id {
+                        clipKeyframes(clip, range: visibleRange, selected: selected)
+                    }
                     if selected {
                         timelineHandles(id: clip.id, range: visibleRange, height: 45,
                                         label: clip.kind == .audio ? "звука" : "клипа", tap: select) { leading, delta in
@@ -2360,6 +2402,39 @@ struct Editor: View {
                 return true
             }
             .accessibilityLabel(title)
+    }
+
+    private func clipKeyframes(_ clip: Clip, range: ClosedRange<Double>, selected: Bool) -> some View {
+        let width = segmentWidth(range, selected: selected)
+        let keys = (clip.motion ?? []).filter { key in
+            key.sourceTime >= clip.sourceStart && key.sourceTime <= clip.sourceEnd &&
+                range.lowerBound + clip.elapsed(at: key.sourceTime) <= range.upperBound + 0.001
+        }
+        return ZStack(alignment: .topLeading) {
+            Color.clear.allowsHitTesting(false)
+            ForEach(keys) { key in
+                let time = range.lowerBound + clip.elapsed(at: key.sourceTime)
+                let atKey = selected && canSetMotionKey(clip) && clip.keyframe(at: cursorSourceTime(clip))?.id == key.id
+                Button {
+                    player.pause()
+                    selectCanvasClip(clip)
+                    seek(time)
+                } label: {
+                    Image(systemName: "diamond.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(atKey ? accent : .white)
+                        .shadow(color: .black, radius: 2)
+                        .frame(width: 20, height: 23)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: (time - range.lowerBound) * scale - 10)
+                .accessibilityLabel("Ключевой кадр \(stamp(time))")
+            }
+        }
+        .frame(width: width, height: 24)
+        .offset(x: range.lowerBound * scale, y: -7)
+        .zIndex(selected ? 3 : 1)
     }
 
     private func mediaSegment(_ clip: Clip, width: CGFloat, color: Color) -> some View {
@@ -2477,14 +2552,14 @@ struct Editor: View {
             control("Масштаб", motion.zoom, 0.4...3) { changeMotion(clip, \.zoom, \.zoom, $0) }
             control("Положение X", motion.x, -1...1) { changeMotion(clip, \.x, \.x, $0) }
             control("Положение Y", motion.y, -1...1) { changeMotion(clip, \.y, \.y, $0) }
-            let rotation = (clip.rotation + (clip.freeRotation ?? 0)).remainder(dividingBy: 360)
+            let rotation = (clip.rotation + (motion.rotation ?? clip.freeRotation ?? 0)).remainder(dividingBy: 360)
             control("Поворот", rotation, -180...180) {
-                set(clip.id, \.freeRotation, Optional($0 - clip.rotation))
+                changeRotation(clip, $0 - clip.rotation)
             }
             control("Прозрачность", motion.opacity, 0...1) { changeMotion(clip, \.opacity, \.opacity, $0) }
             HStack {
                 let atKey = clip.keyframe(at: sourceTime) != nil
-                Button(atKey ? "Удалить ключ" : "Добавить ключ") { toggleMotionKey(clip) }
+                Button(atKey ? "Удалить ключ" : "Добавить ключ") { toggleMotionKey(clip) }.disabled(!canSetMotionKey(clip))
 
             }.buttonStyle(.bordered)
         }
@@ -2948,6 +3023,7 @@ struct Editor: View {
     }
 
     private func toggleMotionKey(_ clip: Clip) {
+        guard canSetMotionKey(clip) else { return }
         let sourceTime = cursorSourceTime(clip)
         player.pause()
         if let key = clip.keyframe(at: sourceTime) {
@@ -2959,12 +3035,23 @@ struct Editor: View {
                         target.y = key.y
                         target.zoom = key.zoom
                         target.opacity = key.opacity
+                        target.freeRotation = key.rotation ?? target.freeRotation
                     }
                     target.motion = remaining.isEmpty ? nil : remaining
                 }
             }
         } else {
             storeMotion(clip, clip.motion(at: sourceTime))
+        }
+    }
+
+    private func changeRotation(_ clip: Clip, _ value: Double) {
+        if clip.motion?.isEmpty != false {
+            set(clip.id, \.freeRotation, Optional(value))
+        } else {
+            var key = clip.motion(at: cursorSourceTime(clip))
+            key.rotation = value
+            storeMotion(clip, key)
         }
     }
 
