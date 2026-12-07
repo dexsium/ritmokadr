@@ -3773,7 +3773,7 @@ private struct TitleStudio: View {
 
     private func studioSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
         let percentage = sliderPercentage(value.wrappedValue, in: range)
-        VStack(spacing: 4) {
+        return VStack(spacing: 4) {
             LabeledContent(label, value: percentage).monospacedDigit()
             Slider(value: value, in: range).accessibilityLabel(label).accessibilityValue(percentage)
         }
