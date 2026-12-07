@@ -41,6 +41,6 @@ GitHub Actions использует Xcode 27 и SDK iOS 27. Минимальна
 python scripts/convert_models.py --x2 path/RealESRGAN_x2plus.pth --x4 path/realesr-general-x4v3.pth --output Models
 ```
 
-Для локальной сборки и GitHub Actions используйте один и тот же каталог `Models` с двумя `.mlpackage` и `NOTICE.txt`, в котором указаны разрешение на распространение, лицензии и атрибуция. В архив проекта веса не входят. Сборка с обеими моделями показывает настройку силы для клипа и проекта в профиле 4K SDR. Для HDR доступны 4K HDR без Core ML или явное преобразование в SDR с Core ML. У Real-ESRGAN репозиторий кода под BSD-3-Clause, условия конкретных весов проверяются перед включением в релиз. [Модели и релизы Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN/releases)
+GitHub Actions скачивает и конвертирует официальные веса при сборке неподписанного IPA и TestFlight. При локальной сборке можно использовать `scripts/prepare_models.sh` с Python 3.11 либо подготовить каталог `Models` с двумя `.mlpackage` и `NOTICE.txt`. Сборка с обеими моделями показывает настройку силы для клипа и проекта в профиле 4K SDR. Для HDR доступны 4K HDR без Core ML или явное преобразование в SDR с Core ML. [Модели и релизы Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN/releases)
 
 См. [таблицу соответствия](docs/feature-matrix.md) и [отчёт о проверках](docs/verification.md).

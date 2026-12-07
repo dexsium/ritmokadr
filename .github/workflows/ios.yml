@@ -45,6 +45,11 @@ jobs:
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Convert and bundle local Real-ESRGAN models
+        run: bash scripts/prepare_models.sh
       - name: Install distribution signing assets
         env:
           DISTRIBUTION_P12_BASE64: ${{ secrets.DISTRIBUTION_P12_BASE64 }}
@@ -94,6 +99,9 @@ jobs:
             "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             CODE_SIGN_STYLE=Manual 'CODE_SIGN_IDENTITY=Apple Distribution' \
             "PROVISIONING_PROFILE_SPECIFIER=$PROFILE_NAME" archive
+          app="$RUNNER_TEMP/Ritmokadr.xcarchive/Products/Applications/Ritmokadr.app"
+          test -s "$app/RealESRGAN_x2plus.mlmodelc/weights/weight.bin"
+          test -s "$app/realesr_general_x4v3.mlmodelc/weights/weight.bin"
           python3 - "$RUNNER_TEMP/ExportOptions.plist" <<'PY'
           import os, plistlib, sys
           with open(sys.argv[1], "wb") as file:
