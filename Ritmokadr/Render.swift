@@ -186,6 +186,17 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.35 * strength])
                             .cropped(to: image.extent)
                     }
+                    let exposure = clip.exposure ?? 0
+                    if exposure != 0 {
+                        image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: exposure])
+                    }
+                    let contrast = clip.contrast ?? 1
+                    let saturation = clip.saturation ?? 1
+                    if contrast != 1 || saturation != 1 {
+                        image = image.applyingFilter("CIColorControls", parameters: [
+                            kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation
+                        ])
+                    }
                     if instruction.comparison && layer.primary {
                         let half = CGRect(x: canvas.midX, y: canvas.minY, width: canvas.width / 2, height: canvas.height)
                         image = image.cropped(to: half).composited(over: original)
@@ -223,14 +234,32 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         let key = "\(caption.id)-\(canvas.width)-\(canvas.height)" as NSString
         if let cached = titleCache.object(forKey: key) { return cached }
         let style = NSMutableParagraphStyle()
-        style.alignment = .center
+        switch caption.alignment ?? .center {
+        case .left: style.alignment = .left
+        case .center: style.alignment = .center
+        case .right: style.alignment = .right
+        }
         let size = caption.size * canvas.width / 1080
-        let base = UIFont.systemFont(ofSize: size, weight: .semibold)
+        let weight: UIFont.Weight
+        switch caption.weight ?? .semibold {
+        case .regular: weight = .regular
+        case .semibold: weight = .semibold
+        case .bold: weight = .bold
+        }
+        let base = UIFont.systemFont(ofSize: size, weight: weight)
         let font = caption.serif
             ? base.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: size) } ?? base
             : base
+        let color: UIColor
+        switch caption.palette ?? .white {
+        case .white: color = .white
+        case .yellow: color = .systemYellow
+        case .lime: color = UIColor(red: 0.79, green: 0.99, blue: 0.39, alpha: 1)
+        case .pink: color = .systemPink
+        case .blue: color = .systemCyan
+        }
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: UIColor.white, .strokeColor: UIColor.black,
+            .font: font, .foregroundColor: color, .strokeColor: UIColor.black,
             .strokeWidth: -caption.outline, .paragraphStyle: style
         ]
         let text = NSAttributedString(string: caption.text, attributes: attributes)
@@ -241,7 +270,11 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { _ in
-            text.draw(with: CGRect(x: 0, y: 4, width: width, height: height - 4),
+            if caption.backdrop == true {
+                UIColor.black.withAlphaComponent(0.65).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height), cornerRadius: 12).fill()
+            }
+            text.draw(with: CGRect(x: 10, y: 4, width: width - 20, height: height - 4),
                       options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
         }
         let image = bitmap.cgImage.map {

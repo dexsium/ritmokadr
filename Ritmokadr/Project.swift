@@ -51,6 +51,9 @@ struct Clip: Identifiable, Codable, Equatable {
     var rotation = 0.0
     var opacity = 1.0
     var enhancement = 0.0
+    var exposure: Double?
+    var contrast: Double?
+    var saturation: Double?
     var aiStrength: Double?
     var sourceFPS: Float?
     var isDialogue: Bool?
@@ -81,6 +84,22 @@ struct Caption: Identifiable, Codable, Equatable {
     var outline = 4.0
     var height = 0.18
     var serif = false
+    var palette: CaptionColor?
+    var weight: CaptionWeight?
+    var backdrop: Bool?
+    var alignment: CaptionAlignment?
+}
+
+enum CaptionColor: String, Codable, CaseIterable {
+    case white = "Белый", yellow = "Жёлтый", lime = "Лайм", pink = "Розовый", blue = "Голубой"
+}
+
+enum CaptionWeight: String, Codable, CaseIterable {
+    case regular = "Обычное", semibold = "Полужирное", bold = "Жирное"
+}
+
+enum CaptionAlignment: String, Codable, CaseIterable {
+    case left = "Слева", center = "По центру", right = "Справа"
 }
 
 struct Marker: Identifiable, Codable, Equatable {

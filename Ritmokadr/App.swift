@@ -157,10 +157,58 @@ private struct Thumbnail: View {
     }
 }
 
+private struct Filmstrip: View {
+    let clip: Clip
+    let directory: URL
+    let width: CGFloat
+    @State private var frames: [UIImage?] = []
+
+    private var count: Int { min(32, max(1, Int((width / 46).rounded(.up)))) }
+
+    var body: some View {
+        let tile = width / CGFloat(count)
+        HStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { index in
+                ZStack {
+                    Color.white.opacity(0.10)
+                    if frames.indices.contains(index), let frame = frames[index] {
+                        Image(uiImage: frame).resizable().scaledToFill()
+                            .frame(width: tile, height: 45).clipped()
+                    }
+                }.frame(width: tile, height: 45)
+            }
+        }
+        .task(id: "\(clip.file)-\(clip.sourceStart)-\(clip.sourceEnd)-\(count)") {
+            let url = directory.appendingPathComponent(clip.file)
+            let samples = count
+            frames = Array(repeating: nil, count: samples)
+            if clip.kind == .image {
+                frames = Array(repeating: UIImage(contentsOfFile: url.path), count: samples)
+                return
+            }
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 120, height: 100)
+            generator.requestedTimeToleranceBefore = timelineTime(0.18)
+            generator.requestedTimeToleranceAfter = timelineTime(0.18)
+            for index in 0..<samples {
+                guard !Task.isCancelled else { return }
+                let position = (Double(index) + 0.30) / Double(samples)
+                let seconds = clip.sourceStart + (clip.sourceEnd - clip.sourceStart) * position
+                if let result = try? await generator.image(at: timelineTime(seconds)),
+                   !Task.isCancelled, frames.indices.contains(index) {
+                    frames[index] = UIImage(cgImage: result.image)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 private enum Lane: String { case video = "Видео", overlay = "Наложение", audio = "Звук" }
 
 private enum EditingTool: String {
-    case edit = "Монтаж", audio = "Звук", text = "Текст", frame = "Кадр", quality = "Качество"
+    case edit = "Монтаж", audio = "Звук", text = "Текст", frame = "Кадр", color = "Цвет", quality = "Качество"
 
     var icon: String {
         switch self {
@@ -168,6 +216,7 @@ private enum EditingTool: String {
         case .audio: "waveform"
         case .text: "captions.bubble"
         case .frame: "crop"
+        case .color: "circle.lefthalf.filled"
         case .quality: "wand.and.stars"
         }
     }
@@ -200,6 +249,7 @@ struct Editor: View {
     @State private var profile: OutputProfile = .compatible
     @State private var dragging: UUID?
     @State private var tool: EditingTool?
+    @State private var fullscreenPreview = false
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -229,7 +279,16 @@ struct Editor: View {
         .background(Color(red: 0.06, green: 0.07, blue: 0.09))
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Качество экспорта", selection: $profile) {
+                        ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                } label: {
+                    Label(profile == .compatible ? "1080p" : (profile == .main10HDR ? "4K HDR" : "4K SDR"),
+                          systemImage: "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                }
                 Button("Экспорт") { showingExport = true }
                     .buttonStyle(.borderedProminent).foregroundStyle(.black)
                     .disabled(project.primary.isEmpty)
@@ -237,6 +296,14 @@ struct Editor: View {
         }
         .sheet(isPresented: $showingExport) {
             exportSheet
+        }
+        .fullScreenCover(isPresented: $fullscreenPreview) {
+            ZStack(alignment: .topTrailing) {
+                PlayerSurface(player: player).ignoresSafeArea().background(.black)
+                Button { fullscreenPreview = false } label: {
+                    Image(systemName: "xmark.circle.fill").font(.title).padding(16)
+                }.accessibilityLabel("Закрыть полноэкранный просмотр")
+            }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio], allowsMultipleSelection: replacing == nil) { result in
             let target = replacing
@@ -285,7 +352,8 @@ struct Editor: View {
     }
 
     private var toolShelf: some View {
-        HStack(spacing: 2) {
+        ScrollView(.horizontal) {
+        HStack(spacing: 5) {
             Menu {
                 Button { selectingPhotos = true } label: {
                     Label("Медиатека", systemImage: "photo.on.rectangle")
@@ -295,21 +363,22 @@ struct Editor: View {
                 fileAction("Музыка", .audio)
             } label: { toolLabel("Добавить", icon: "plus", selected: false) }
                 .disabled(busy != nil)
-            ForEach([EditingTool.edit, .audio, .text, .frame, .quality], id: \.self) { item in
+            ForEach([EditingTool.edit, .audio, .text, .frame, .color, .quality], id: \.self) { item in
                 Button {
                     tool = tool == item ? nil : item
                 } label: { toolLabel(item.rawValue, icon: item.icon, selected: tool == item) }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(tool == item ? .isSelected : [])
             }
-        }.padding(.horizontal, 8).padding(.vertical, 7).background(surface)
+        }.padding(.horizontal, 8).padding(.vertical, 7)
+        }.scrollIndicators(.hidden).background(surface)
     }
 
     private func toolLabel(_ title: String, icon: String, selected: Bool) -> some View {
         VStack(spacing: 5) {
             Image(systemName: icon).font(.system(size: 17, weight: .semibold))
             Text(title).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-        }.frame(maxWidth: .infinity, minHeight: 46)
+        }.frame(width: 56, height: 46)
             .foregroundStyle(selected ? .black : .primary)
             .background(selected ? accent : .clear, in: RoundedRectangle(cornerRadius: 11))
     }
@@ -371,6 +440,28 @@ struct Editor: View {
             if let active { clipInspector(active, tool: tool) }
             else if !SuperResolution.available || project.primary.isEmpty {
                 Text("Выберите клип, чтобы настроить улучшение.").foregroundStyle(.secondary)
+            }
+        case .color:
+            if let clip = active, clip.kind != .audio {
+                control("Экспозиция", clip.exposure ?? 0, -2...2) { set(clip.id, \.exposure, Optional($0)) }
+                control("Контраст", clip.contrast ?? 1, 0.65...1.5) { set(clip.id, \.contrast, Optional($0)) }
+                control("Насыщенность", clip.saturation ?? 1, 0...2) { set(clip.id, \.saturation, Optional($0)) }
+                Button("Сбросить цвет") {
+                    edit { draft in
+                        if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) {
+                            draft.primary[index].exposure = nil
+                            draft.primary[index].contrast = nil
+                            draft.primary[index].saturation = nil
+                        }
+                        if let index = draft.overlays.firstIndex(where: { $0.id == clip.id }) {
+                            draft.overlays[index].exposure = nil
+                            draft.overlays[index].contrast = nil
+                            draft.overlays[index].saturation = nil
+                        }
+                    }
+                }
+            } else {
+                Text("Выберите видео или фото на таймлайне.").foregroundStyle(.secondary)
             }
         }
     }
@@ -469,12 +560,15 @@ struct Editor: View {
     }
 
     private var transport: some View {
-        HStack(spacing: 13) {
+        ZStack {
             Button {
                 if player.rate != 0 { player.pause() }
                 else { if time >= project.duration - 0.02 { seek(0) }; player.play() }
             } label: { Image(systemName: player.rate == 0 ? "play.fill" : "pause.fill") }
             .accessibilityLabel("Воспроизведение")
+            HStack(spacing: 13) {
+            Button { fullscreenPreview = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                .disabled(project.primary.isEmpty).accessibilityLabel("Полноэкранный просмотр")
             Text("\(stamp(time)) / \(stamp(project.duration))").font(.caption.monospacedDigit())
             Spacer()
             Button {
@@ -487,23 +581,48 @@ struct Editor: View {
             Button { seek(time + 1 / Double(project.fps)) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
             Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty).accessibilityLabel("Отменить")
             Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty).accessibilityLabel("Повторить")
+            }
         }.frame(height: 32)
     }
 
     private var timeline: some View {
-        ScrollView(.horizontal) {
+        Group {
+            if #available(iOS 18.0, *) {
+                CenteredTimeline(time: time, duration: project.duration, scale: scale) { position, finished in
+                    player.pause()
+                    seek(position, snap: finished)
+                } content: {
+                    timelineTracks(centered: true)
+                }
+            } else {
+                ScrollView(.horizontal) { timelineTracks(centered: false).padding(.horizontal, 12) }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .simultaneousGesture(MagnifyGesture().updating($magnification) { value, state, _ in state = value.magnification }
+            .onEnded { pointsPerSecond = min(280, max(14, pointsPerSecond * $0.magnification)) })
+    }
+
+    private func timelineTracks(centered: Bool) -> some View {
             VStack(alignment: .leading, spacing: 4) {
-                timeRuler
+                timeRuler(centered: centered)
                 clipLane(project.primary, title: "Видео", color: .indigo, sequential: true)
                 if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
                 if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal) }
+                else {
+                    quickLane("Добавить аудио", icon: "waveform") {
+                        lane = .audio
+                        replacing = nil
+                        importing = true
+                    }
+                }
                 if !project.captions.isEmpty {
                     ZStack(alignment: .leading) {
                         Color.clear
                         ForEach(project.captions) { line in
                             if let clip = project.primary.first(where: { $0.id == line.clipID }),
                                let offset = project.offset(of: clip.id), line.end > clip.sourceStart, line.start < clip.sourceEnd {
-                        Button { selectedCaption = line.id; selectedMarker = nil; selected = nil; tool = .text } label: {
+                                Button { selectedCaption = line.id; selectedMarker = nil; selected = nil; tool = .text } label: {
                                     Text(line.text).font(.caption2).lineLimit(1).frame(
                                         width: max(8, (min(line.end, clip.sourceEnd) - max(line.start, clip.sourceStart)) / clip.speed * scale),
                                         height: 24).background(.brown, in: RoundedRectangle(cornerRadius: 4))
@@ -511,6 +630,11 @@ struct Editor: View {
                             }
                         }
                     }.frame(height: 24)
+                } else {
+                    quickLane("Добавить текст", icon: "textformat") {
+                        let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
+                        if let clip { addTitle(to: clip) }
+                    }
                 }
                 ZStack(alignment: .leading) {
                     Color.clear
@@ -523,23 +647,39 @@ struct Editor: View {
                     }
                 }.frame(height: 16)
             }
-            .frame(width: max(90, project.duration * scale + 14))
+            .frame(width: max(110, project.duration * scale + 14))
             .overlay(alignment: .leading) {
-                Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
+                if !centered {
+                    Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
+                }
             }
-            .padding(.horizontal, 12)
-            .simultaneousGesture(MagnifyGesture().updating($magnification) { value, state, _ in state = value.magnification }
-                .onEnded { pointsPerSecond = min(280, max(14, pointsPerSecond * $0.magnification)) })
-        }.fixedSize(horizontal: false, vertical: true)
     }
 
-    private var timeRuler: some View {
-        ZStack(alignment: .leading) {
+    private func quickLane(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).font(.caption.weight(.semibold))
+                .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+        }.buttonStyle(.plain)
+    }
+
+    private func timeRuler(centered: Bool) -> some View {
+        let step = max(1, Int((62 / scale).rounded(.up)))
+        return ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.10))
-            Text(stamp(project.duration)).font(.caption2.monospacedDigit()).padding(.leading, 8)
-            Image(systemName: "arrowtriangle.down.fill")
-                .font(.system(size: 13, weight: .bold)).foregroundStyle(accent)
-                .offset(x: time * scale - 5)
+            ForEach(0...(Int(project.duration) / step), id: \.self) { mark in
+                let seconds = mark * step
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(String(format: "%02d:%02d", seconds / 60, seconds % 60))
+                        .font(.caption2.monospacedDigit())
+                    Rectangle().fill(.white.opacity(0.38)).frame(width: 1, height: 5)
+                }.foregroundStyle(.secondary).offset(x: Double(seconds) * scale + 3)
+            }
+            if !centered {
+                Image(systemName: "arrowtriangle.down.fill")
+                    .font(.system(size: 13, weight: .bold)).foregroundStyle(accent)
+                    .offset(x: time * scale - 5)
+            }
         }.frame(height: 36)
             .contentShape(Rectangle())
             .highPriorityGesture(DragGesture(minimumDistance: 0)
@@ -572,10 +712,16 @@ struct Editor: View {
                     } label: {
                         ZStack(alignment: .leading) {
                             color.opacity(0.55)
-                            if clip.kind != .audio { Thumbnail(clip: clip, directory: library.media).opacity(0.65) }
+                            if clip.kind != .audio {
+                                Filmstrip(clip: clip, directory: library.media, width: max(3, width - 2))
+                            }
                             else { Waveform(clip: clip, directory: library.media).opacity(0.65) }
-                            Text(clip.name).font(.caption2.bold()).lineLimit(1).padding(.horizontal, 4)
-                        }.frame(width: max(3, width - 2), height: 35)
+                            Text(clip.name).font(.caption2.bold()).lineLimit(1)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(.black.opacity(0.65), in: Capsule())
+                                .frame(maxHeight: .infinity, alignment: .bottomLeading)
+                                .padding(3)
+                        }.frame(width: max(3, width - 2), height: 45)
                             .clipShape(RoundedRectangle(cornerRadius: 5))
                             .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(selected == clip.id ? accent : .clear, lineWidth: 2) }
                     }.buttonStyle(.plain)
@@ -604,7 +750,7 @@ struct Editor: View {
                         .offset(x: position * scale)
                 }
             }
-        }.frame(height: 35)
+        }.frame(height: 45)
             .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
             .contentShape(Rectangle())
             .dropDestination(for: String.self) { items, location in
@@ -622,7 +768,7 @@ struct Editor: View {
         Image(systemName: "line.3.horizontal")
             .rotationEffect(.degrees(90))
             .font(.system(size: 7, weight: .bold)).foregroundStyle(.black)
-            .frame(width: 14, height: 35)
+            .frame(width: 14, height: 45)
             .background(accent, in: RoundedRectangle(cornerRadius: 4))
             .contentShape(Rectangle())
             .highPriorityGesture(DragGesture(minimumDistance: 4).onEnded { drag in
@@ -645,11 +791,7 @@ struct Editor: View {
                 if isMain && tool == .text {
                     Button("Английские субтитры") { transcribe(clip) }.disabled(clip.kind != .video || busy != nil)
                     Button("Добавить титр") {
-                        let start = min(clip.sourceEnd - 0.04, max(clip.sourceStart, clip.sourceStart + (time - (project.offset(of: clip.id) ?? 0)) * clip.speed))
-                        let line = Caption(clipID: clip.id, text: "Новый титр", start: start, end: min(start + 2, clip.sourceEnd))
-                        edit { $0.captions.append(line) }
-                        selected = nil
-                        selectedCaption = line.id
+                        addTitle(to: clip)
                     }
                 }
                 if clip.kind == .video && isMain && tool == .audio {
@@ -740,6 +882,16 @@ struct Editor: View {
         }
     }
 
+    private func addTitle(to clip: Clip) {
+        let start = max(clip.sourceStart, min(clip.sourceEnd - 0.04, cursorSourceTime(clip)))
+        let line = Caption(clipID: clip.id, text: "Новый титр", start: start, end: min(start + 2, clip.sourceEnd))
+        edit { $0.captions.append(line) }
+        selected = nil
+        selectedMarker = nil
+        selectedCaption = line.id
+        tool = .text
+    }
+
     @ViewBuilder private func captionInspector(_ line: Caption) -> some View {
         if let clip = project.primary.first(where: { $0.id == line.clipID }) {
             TextField("Текст", text: Binding(get: { caption?.text ?? line.text }, set: { captionEdit(line.id, \.text, $0) }))
@@ -750,6 +902,16 @@ struct Editor: View {
             control("Обводка", line.outline, 0...10) { captionEdit(line.id, \.outline, $0) }
             control("Высота", line.height, 0.02...0.9) { captionEdit(line.id, \.height, $0) }
             Toggle("Шрифт с засечками", isOn: Binding(get: { line.serif }, set: { captionEdit(line.id, \.serif, $0) }))
+            Picker("Цвет текста", selection: Binding(get: { line.palette ?? .white }, set: { captionEdit(line.id, \.palette, Optional($0)) })) {
+                ForEach(CaptionColor.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Picker("Начертание", selection: Binding(get: { line.weight ?? .semibold }, set: { captionEdit(line.id, \.weight, Optional($0)) })) {
+                ForEach(CaptionWeight.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Picker("Выравнивание", selection: Binding(get: { line.alignment ?? .center }, set: { captionEdit(line.id, \.alignment, Optional($0)) })) {
+                ForEach(CaptionAlignment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Toggle("Фон под текстом", isOn: Binding(get: { line.backdrop == true }, set: { captionEdit(line.id, \.backdrop, Optional($0)) }))
             HStack {
                 Button("Разделить") { splitCaption(line) }
                 Button("Объединить со следующим") { mergeCaption(line) }
@@ -1040,6 +1202,61 @@ private struct Waveform: View {
         }.task(id: "\(clip.file)-\(clip.sourceStart)-\(clip.sourceEnd)") {
             let url = directory.appendingPathComponent(clip.file)
             values = (try? await Media.withAudio(from: url) { try Media.waveform($0, clip: clip) }) ?? []
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct CenteredTimeline<Tracks: View>: View {
+    let time: Double
+    let duration: Double
+    let scale: Double
+    let seek: (Double, Bool) -> Void
+    @ViewBuilder let content: () -> Tracks
+    @State private var scroll = ScrollPosition(x: 0)
+    @State private var tracking = false
+    @State private var dragStart: Double?
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            content()
+                .containerRelativeFrame(.horizontal, alignment: .center) { size, _ in
+                    max(110, duration * scale + 14) + size
+                }
+        }
+        .contentMargins(.horizontal, 0)
+        .overlay(alignment: .top) {
+            VStack(spacing: 0) {
+                Image(systemName: "arrowtriangle.down.fill").font(.system(size: 13, weight: .heavy))
+                    .frame(width: 27, height: 29)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 1).onChanged { value in
+                        if dragStart == nil { dragStart = time }
+                        seek((dragStart ?? time) + value.translation.width / scale, false)
+                    }.onEnded { value in
+                        seek((dragStart ?? time) + value.translation.width / scale, true)
+                        dragStart = nil
+                    })
+                    .accessibilityLabel("Перетащить курсор")
+                Rectangle().frame(width: 2).allowsHitTesting(false)
+            }.foregroundStyle(accent)
+        }
+        .scrollPosition($scroll)
+        .onScrollPhaseChange { _, phase in
+            let wasTracking = tracking
+            tracking = phase == .tracking || phase == .interacting || phase == .decelerating
+            if wasTracking && !tracking { seek(time, true) }
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            geometry.contentOffset.x + geometry.contentInsets.leading
+        } action: { _, offset in
+            if tracking { seek(offset / scale, false) }
+        }
+        .onChange(of: time) { _, time in
+            if !tracking { scroll.scrollTo(x: time * scale) }
+        }
+        .onChange(of: scale) { _, scale in
+            if !tracking { scroll.scrollTo(x: time * scale) }
         }
     }
 }
