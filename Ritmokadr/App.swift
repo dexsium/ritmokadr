@@ -478,6 +478,10 @@ struct Editor: View {
 
     @ViewBuilder private var statusPanel: some View {
         if let busy { ProgressView(busy).font(.caption).padding(6) }
+        if exported != nil && !showingExport {
+            Button { showingExport = true } label: { Label("Готовое видео", systemImage: "checkmark.circle") }
+                .font(.caption.weight(.semibold)).padding(6)
+        }
     }
 
     private var exportSheet: some View {
