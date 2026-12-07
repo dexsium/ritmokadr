@@ -500,6 +500,7 @@ struct Editor: View {
     @State private var deletingTitle: Caption?
     @State private var inspector: InspectorRoute?
     @State private var speedStudio: SpeedStudioDraft?
+    @State private var displayedSpeedClip: Clip?
     @State private var showingMaterials = false
     @State private var materialDraft: MaterialDraft?
     @State private var speechStrength = 0.65
@@ -2784,6 +2785,7 @@ struct Editor: View {
 
     private func openSpeedStudio(_ clip: Clip) {
         player.pause()
+        displayedSpeedClip = clip
         speedStudio = SpeedStudioDraft(clipID: clip.id, curve: clip.speedCurve)
         seekInside((project.offset(of: clip.id) ?? clip.position)...((project.offset(of: clip.id) ?? clip.position) + clip.length))
     }
@@ -2909,7 +2911,12 @@ struct Editor: View {
         let start = curve.sourceWindow?.first ?? clip.sourceStart
         let end = curve.sourceWindow?.last ?? clip.sourceEnd
         let source = min(clip.sourceEnd, max(clip.sourceStart, start + (end - start) * fraction))
-        seek((project.offset(of: clip.id) ?? clip.position) + candidate.elapsed(at: source))
+        let offset = project.offset(of: clip.id) ?? clip.position
+        let installed = displayedSpeedClip ?? clip
+        let frame = player.currentItem?.videoComposition?.frameDuration.seconds ?? project.frameStep
+        time = min(offset + max(0, candidate.length - frame), offset + candidate.elapsed(at: source))
+        let visible = min(offset + max(0, installed.length - frame), offset + installed.elapsed(at: source))
+        player.seek(to: timelineTime(visible), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     private func cleanSpeech(_ clip: Clip) {
@@ -3186,6 +3193,12 @@ struct Editor: View {
         player.pause()
         if let observer { player.removeTimeObserver(observer) }
         player = source
+        if let speedStudio {
+            let rendered = preparedPreview.request.project
+            displayedSpeedClip = (rendered.primary + rendered.overlays).first { $0.id == speedStudio.clipID }
+        } else {
+            displayedSpeedClip = nil
+        }
         observePlayback(source)
         heldClipProjection = nil
         self.preparedPreview = nil
