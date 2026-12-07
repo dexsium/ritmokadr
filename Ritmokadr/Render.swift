@@ -915,7 +915,7 @@ struct RenderPlan {
             }
             let strength = model == nil ? 0 : (clip.aiStrength ?? project.projectAI ?? 0.65)
             return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
-                              aiStrength: strength, aiModel: model, aiFastProcessing: project.aiFastProcessing != false,
+                              aiStrength: strength, aiModel: model, aiFastProcessing: project.aiFastProcessing == true,
                               position: position, dissolve: fadeIn, naturalSize: naturalSize, flow: flow)
         }
         var overlays: [(FrameLayer, Double, Double)] = []

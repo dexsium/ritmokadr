@@ -1613,7 +1613,7 @@ struct Editor: View {
                 }
                 Toggle("Оставлять несовместимые клипы без ИИ", isOn: Binding(get: { project.aiSkipIncompatible == true },
                     set: { value in edit { $0.aiSkipIncompatible = value } }))
-                Toggle("Ускоренная ИИ-обработка", isOn: Binding(get: { project.aiFastProcessing != false },
+                Toggle("Ускоренная ИИ-обработка", isOn: Binding(get: { project.aiFastProcessing == true },
                     set: { value in edit { $0.aiFastProcessing = value } }))
                 Text("Локальная модель анализирует уменьшенный кадр и добавляет улучшенные детали к исходнику. Для обработки модели в полном разрешении выключите ускорение.")
                     .font(.footnote).foregroundStyle(.secondary)

@@ -4,6 +4,9 @@ import argparse
 from pathlib import Path
 
 
+INPUT_TILE_SIZE = 384
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--x2", type=Path, required=True, help="RealESRGAN_x2plus.pth")
@@ -35,7 +38,7 @@ def main():
                                                         num_conv=32, upscale=4, act_type="prelu")),
     ]
     args.output.mkdir(parents=True, exist_ok=True)
-    sample = torch.rand(1, 3, 256, 256)
+    sample = torch.rand(1, 3, INPUT_TILE_SIZE, INPUT_TILE_SIZE)
     for name, path, backbone in candidates:
         weights = torch.load(path, map_location="cpu", weights_only=True)
         backbone.load_state_dict(weights["params_ema"] if "params_ema" in weights else weights["params"], strict=True)
@@ -48,6 +51,7 @@ def main():
             compute_precision=ct.precision.FLOAT16,
         )
         model.save(str(args.output / (name + ".mlpackage")))
+    (args.output / "realesrgan-tile-size.txt").write_text(f"{INPUT_TILE_SIZE}\n", encoding="ascii")
 
 
 if __name__ == "__main__":

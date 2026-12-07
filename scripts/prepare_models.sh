@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ -f Models/NOTICE.txt && -d Models/RealESRGAN_x2plus.mlpackage && -d Models/realesr_general_x4v3.mlpackage && -d Models/PiperSR_2x.mlpackage && -d Models/PiperSR_2x_video_720p.mlpackage ]]; then
+if [[ -f Models/NOTICE.txt && -d Models/RealESRGAN_x2plus.mlpackage && -d Models/realesr_general_x4v3.mlpackage && -d Models/PiperSR_2x.mlpackage && -d Models/PiperSR_2x_video_720p.mlpackage ]] &&
+   grep -qx '384' Models/realesrgan-tile-size.txt 2>/dev/null; then
     exit 0
 fi
 
