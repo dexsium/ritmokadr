@@ -90,11 +90,18 @@ struct MotionSample: Codable, Equatable {
     var y: Double
 }
 
+struct SpeedCurvePoint: Codable, Equatable {
+    var time: Double
+    var rate: Double
+}
+
 struct SpeedCurve: Codable, Equatable {
     var start: Double
     var middle: Double
     var end: Double
     var middlePosition: Double?
+    var customPoints: [SpeedCurvePoint]?
+    var sourceWindow: [Double]?
 
     static let uniform = SpeedCurve(start: 1, middle: 1, end: 1)
     static let ramp = SpeedCurve(start: 0.6, middle: 1, end: 2)
@@ -103,14 +110,42 @@ struct SpeedCurve: Codable, Equatable {
     static let slowdown = SpeedCurve(start: 2, middle: 1, end: 0.6)
 
     var midpoint: Double { min(0.95, max(0.05, middlePosition ?? 0.5)) }
+    var points: [SpeedCurvePoint] {
+        customPoints ?? [SpeedCurvePoint(time: 0, rate: start), SpeedCurvePoint(time: midpoint, rate: middle),
+                         SpeedCurvePoint(time: 1, rate: end)]
+    }
+
+    static func custom(_ rates: [Double]) -> Self {
+        var curve = Self.uniform
+        curve.customPoints = rates.enumerated().map {
+            SpeedCurvePoint(time: Double($0.offset) / Double(max(1, rates.count - 1)), rate: $0.element)
+        }
+        return curve
+    }
 
     func multiplier(at fraction: Double) -> Double {
-        fraction <= midpoint
+        if let customPoints, let first = customPoints.first, let last = customPoints.last {
+            if fraction <= first.time { return first.rate }
+            guard let index = customPoints.firstIndex(where: { $0.time > fraction }), index > 0 else { return last.rate }
+            let left = customPoints[index - 1]
+            let right = customPoints[index]
+            let phase = (fraction - left.time) / (right.time - left.time)
+            let eased = phase * phase * (3 - 2 * phase)
+            return left.rate + (right.rate - left.rate) * eased
+        }
+        return fraction <= midpoint
             ? start + (middle - start) * fraction / midpoint
             : middle + (end - middle) * (fraction - midpoint) / (1 - midpoint)
     }
 
-    func reversed() -> Self { Self(start: end, middle: middle, end: start, middlePosition: middlePosition.map { 1 - $0 }) }
+    func reversed(sourceLength: Double? = nil) -> Self {
+        var result = Self(start: end, middle: middle, end: start, middlePosition: middlePosition.map { 1 - $0 })
+        result.customPoints = customPoints?.reversed().map { SpeedCurvePoint(time: 1 - $0.time, rate: $0.rate) }
+        if let sourceWindow, sourceWindow.count == 2, let sourceLength {
+            result.sourceWindow = [sourceLength - sourceWindow[1], sourceLength - sourceWindow[0]]
+        }
+        return result
+    }
 }
 
 struct SpeedSegment {
@@ -222,6 +257,20 @@ struct Clip: Identifiable, Codable, Equatable {
     var speedSegments: [SpeedSegment] {
         guard sourceLength > 0, let speedCurve else {
             return [SpeedSegment(start: sourceStart, end: sourceEnd, rate: speed)]
+        }
+        if let knots = speedCurve.customPoints, knots.count > 1 {
+            let window = speedCurve.sourceWindow
+            let startTime = window?.first ?? 0
+            let span = max(0.001, (window?.last ?? sourceLength) - startTime)
+            let fractions = zip(knots, knots.dropFirst()).flatMap { left, right in
+                (0..<6).map { left.time + (right.time - left.time) * Double($0) / 6 }
+            } + [1]
+            let cuts = fractions.map { startTime + span * $0 }.filter { $0 > sourceStart && $0 < sourceEnd }
+            let times = [sourceStart] + cuts + [sourceEnd]
+            return zip(times, times.dropFirst()).map { start, end in
+                let fraction = ((start + end) / 2 - startTime) / span
+                return SpeedSegment(start: start, end: end, rate: max(0.125, min(8, speed * speedCurve.multiplier(at: fraction))))
+            }
         }
         let count = 16
         let cuts = (1..<count).map { sourceLength * Double($0) / Double(count) }

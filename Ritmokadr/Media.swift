@@ -1192,6 +1192,15 @@ enum ExportSmoke {
             try require(abs(customSpeed.multiplier(at: 0.3) - customSpeed.middle) < 0.001 &&
                         abs(customSpeed.reversed().multiplier(at: 0.7) - customSpeed.middle) < 0.001,
                         "Dragging or reversing the middle speed point changed its value")
+            var studio = SpeedCurve.custom([1, 0.5, 2, 1, 1])
+            studio.sourceWindow = [duration * 0.25, duration * 0.75]
+            keyed.sourceStart = duration * 0.25
+            keyed.sourceEnd = duration * 0.75
+            keyed.speedCurve = studio
+            let studioPoint = duration * 0.375
+            try require(studio.points.count == 5 && keyed.speedSegments.count == 24
+                        && abs(keyed.sourceTime(at: keyed.elapsed(at: studioPoint)) - studioPoint) < 0.001,
+                        "The speed studio lost a point or mapped the trimmed clip incorrectly")
             let first = try await MotionAnalysis.image(clip, url: reverse, at: 0.1)
             let last = try await MotionAnalysis.image(clip, url: reverse, at: 0.9)
             let firstPixel = pixel(first)
