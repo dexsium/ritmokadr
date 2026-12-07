@@ -248,6 +248,12 @@ struct Caption: Identifiable, Codable, Equatable {
     var titleAnimation: CaptionAnimation?
     var titleOpacity: Double?
     var placement: TitlePlacement?
+    var canvasPosition: TitleCanvasPosition?
+}
+
+struct TitleCanvasPosition: Codable, Equatable {
+    var x: Double
+    var y: Double
 }
 
 struct TitlePlacement: Codable, Equatable {

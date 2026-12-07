@@ -5,6 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private let accent = Color(red: 0.79, green: 0.99, blue: 0.39)
+private let editorGraphite = Color(red: 0.16, green: 0.17, blue: 0.18)
 private let surface = Color(red: 0.10, green: 0.12, blue: 0.15)
 
 struct PhotoAsset: Transferable {
@@ -312,6 +313,8 @@ struct Editor: View {
     @State private var trimProposal: TrimProposal?
     @State private var timelineHeight = 178.0
     @GestureState private var timelineResize = 0.0
+    @GestureState private var draggedTitle: UUID?
+    @GestureState private var titleTranslation: CGSize = .zero
     @GestureState private var canvasDrag: CGSize?
     @GestureState private var titleTrim: TitleTrim?
 
@@ -347,7 +350,9 @@ struct Editor: View {
                 else { contextShelf(tool) }
             } else { toolShelf }
         }
-        .background(Color(red: 0.06, green: 0.07, blue: 0.09))
+        .background(editorGraphite.ignoresSafeArea())
+        .toolbarBackground(editorGraphite, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -1311,7 +1316,7 @@ struct Editor: View {
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
                 }
             }
-        }.frame(minHeight: 148, maxHeight: .infinity).frame(maxWidth: .infinity).background(.black)
+        }.frame(minHeight: 148, maxHeight: .infinity).frame(maxWidth: .infinity).background(editorGraphite)
     }
 
     private var previewDivider: some View {
@@ -1345,31 +1350,105 @@ struct Editor: View {
             let target = canvasDrag.map { dragPosition($0, base: base, width: actualWidth, height: height) }
             let position = base ?? MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
             ZStack {
-                Color.black
-                PlayerSurface(player: player)
-                    .offset(x: (target.map { $0.x - position.x } ?? 0) * actualWidth,
-                            y: -(target.map { $0.y - position.y } ?? 0) * height)
-                if let target {
-                    Rectangle().fill(abs(target.x) < 0.001 ? accent : .white.opacity(0.65))
-                        .frame(width: 1, height: height)
-                    Rectangle().fill(abs(target.y) < 0.001 ? accent : .white.opacity(0.65))
-                        .frame(width: width, height: 1)
-                }
-            }.frame(width: width, height: height)
-                .clipped()
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 5)
-                    .updating($canvasDrag) { value, state, _ in
-                        if clip != nil { state = value.translation }
+                ZStack {
+                    Color.black
+                    PlayerSurface(player: player)
+                        .offset(x: (target.map { $0.x - position.x } ?? 0) * actualWidth,
+                                y: -(target.map { $0.y - position.y } ?? 0) * height)
+                    if let target {
+                        Rectangle().fill(abs(target.x) < 0.001 ? accent : .white.opacity(0.65))
+                            .frame(width: 1, height: height)
+                        Rectangle().fill(abs(target.y) < 0.001 ? accent : .white.opacity(0.65))
+                            .frame(width: width, height: 1)
                     }
-                    .onChanged { _ in player.pause() }
-                    .onEnded { value in
-                        guard let clip else { return }
-                        updateCanvasPosition(clip, point: dragPosition(value.translation, base: base, width: actualWidth, height: height))
-                    })
+                }.frame(width: width, height: height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 5)
+                        .updating($canvasDrag) { value, state, _ in
+                            if clip != nil { state = value.translation }
+                        }
+                        .onChanged { _ in player.pause() }
+                        .onEnded { value in
+                            guard let clip else { return }
+                            updateCanvasPosition(clip, point: dragPosition(value.translation, base: base, width: actualWidth, height: height))
+                        })
+                let canvas = CGRect(x: (width - actualWidth) / 2, y: 0, width: actualWidth, height: height)
+                let titleTime = min(time, max(0, project.duration - 1 / Double(max(1, project.fps))))
+                let front = project.primary.last { item in
+                    let start = project.offset(of: item.id) ?? 0
+                    return titleTime >= start && titleTime < start + item.length
+                }
+                ForEach(project.captions) { line in
+                    if (line.placement != nil || line.clipID == front?.id),
+                       let range = project.titleRange(line), titleTime >= range.lowerBound, titleTime < range.upperBound {
+                        previewTitle(line, canvas: canvas, elapsed: titleTime - range.lowerBound,
+                                     duration: range.upperBound - range.lowerBound)
+                    }
+                }
+            }
+                .frame(width: width, height: height)
+                .clipped()
+                .overlay { Rectangle().strokeBorder(.white.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
         }
+    }
+
+    private func previewTitle(_ line: Caption, canvas: CGRect, elapsed: Double, duration: Double) -> some View {
+        let artwork = TitleArtwork.image(line, canvas: project.canvas.size)
+        let ratio = canvas.width / project.canvas.size.width
+        let size = CGSize(width: artwork.size.width * ratio, height: artwork.size.height * ratio)
+        let base = TitleArtwork.frame(line, artwork: size, canvas: canvas.size)
+        let moving = draggedTitle == line.id
+        let position = moving ? titlePosition(base, translation: titleTranslation, canvas: canvas.size) : nil
+        let rect = TitleArtwork.frame(line, artwork: size, canvas: canvas.size, position: position)
+        let motion = (line.titleAnimation ?? .none).appearance(elapsed: elapsed, duration: duration)
+        let selected = selectedCaption == line.id
+        return Image(uiImage: artwork)
+            .resizable()
+            .frame(width: rect.width, height: rect.height)
+            .opacity((moving ? 1 : motion.opacity) * (line.titleOpacity ?? 1))
+            .scaleEffect(moving ? 1 : motion.scale)
+            .overlay {
+                if selected { RoundedRectangle(cornerRadius: 4).strokeBorder(accent, lineWidth: 1) }
+            }
+            .padding(8)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if selected { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
+                else { selectPreviewTitle(line) }
+            }
+            .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .updating($draggedTitle) { _, state, _ in state = line.id }
+                .updating($titleTranslation) { value, state, _ in state = value.translation }
+                .onChanged { _ in
+                    if player.rate != 0 { player.pause() }
+                    if selectedCaption != line.id { selectPreviewTitle(line) }
+                }
+                .onEnded { value in
+                    let position = titlePosition(base, translation: value.translation, canvas: canvas.size)
+                    captionEdit(line.id, \.canvasPosition, Optional(position))
+                })
+            .accessibilityLabel(line.text)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAction(named: "Редактировать текст") { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
+            .position(x: canvas.minX + rect.midX,
+                      y: canvas.minY + rect.midY - (moving ? 0 : motion.offset * canvas.height))
+    }
+
+    private func titlePosition(_ base: CGRect, translation: CGSize, canvas: CGSize) -> TitleCanvasPosition {
+        let x = min(canvas.width - base.width / 2, max(base.width / 2, base.midX + translation.width))
+        let y = min(canvas.height - base.height / 2, max(base.height / 2, base.midY + translation.height))
+        return TitleCanvasPosition(x: x / max(1, canvas.width), y: y / max(1, canvas.height))
+    }
+
+    private func selectPreviewTitle(_ line: Caption) {
+        player.pause()
+        selectedCaption = line.id
+        selected = nil
+        selectedMarker = nil
+        tool = .text
     }
 
     private var positionedClip: Clip? {
@@ -2075,7 +2154,7 @@ struct Editor: View {
         do {
             let comparison = compare
             let mode = profile
-            let plan = try await RenderPlan.make(snapshot, media: library.media, comparison: comparison, profile: mode, preview: true)
+            let plan = try await RenderPlan.make(snapshot, media: library.media, comparison: comparison, profile: mode, preview: true, interactiveTitles: true)
             guard !Task.isCancelled, snapshot == project, comparison == compare, mode == profile else { return }
             let playing = player.rate != 0
             let position = time
@@ -2603,12 +2682,8 @@ private struct TitleStudio: View {
             studioSlider("Размер", value: $draft.size, range: 24...110)
             studioSlider("Обводка", value: $draft.outline, range: 0...10)
             studioSlider("Прозрачность", value: Binding(get: { draft.titleOpacity ?? 1 }, set: { draft.titleOpacity = $0 }), range: 0.1...1)
-            studioSlider("Высота", value: $draft.height, range: 0.02...0.9)
             Picker("Начертание", selection: Binding(get: { draft.weight ?? .semibold }, set: { draft.weight = $0 })) {
                 ForEach(CaptionWeight.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
-            Picker("Выравнивание", selection: Binding(get: { draft.alignment ?? .center }, set: { draft.alignment = $0 })) {
-                ForEach(CaptionAlignment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
             Toggle("Фон под текстом", isOn: Binding(get: { draft.backdrop == true }, set: { draft.backdrop = $0 }))
         }

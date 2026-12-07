@@ -157,7 +157,6 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
         [kCVPixelBufferPixelFormatTypeKey as String: [pixelFormat]]
     }
-    private let titleCache = NSCache<NSString, CIImage>()
     private lazy var acceleratedResolution = SuperResolution(backgroundSafe: false)
     private lazy var softwareResolution = SuperResolution(backgroundSafe: true)
     private let chromaKernel = CIColorKernel(source: """
@@ -317,7 +316,11 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         return $0.start <= sourceTime && sourceTime < $0.end
                     }
                     for caption in captions {
-                        if let title = self.title(caption, canvas: canvas) {
+                        let bitmap = TitleArtwork.image(caption, canvas: canvas.size)
+                        if let cgImage = bitmap.cgImage {
+                            let rect = TitleArtwork.frame(caption, artwork: bitmap.size, canvas: canvas.size)
+                            let title = CIImage(cgImage: cgImage).transformed(by: CGAffineTransform(
+                                translationX: canvas.minX + rect.minX, y: canvas.maxY - rect.maxY))
                             let age = caption.placement.map { compositionTime - $0.start }
                                 ?? (clip.elapsed(at: sourceTime) - clip.elapsed(at: caption.start))
                             let length = caption.placement.map { $0.end - $0.start }
@@ -419,9 +422,22 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         ]).cropped(to: canvas)
     }
 
-    private func title(_ caption: Caption, canvas: CGRect) -> CIImage? {
-        let key = "\(caption.id)-\(canvas.width)-\(canvas.height)" as NSString
-        if let cached = titleCache.object(forKey: key) { return cached }
+}
+
+enum TitleArtwork {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    static func image(_ caption: Caption, canvas: CGSize) -> UIImage {
+        let key = String(reflecting: [caption.text, String(caption.size), String(caption.outline),
+            String(caption.serif), caption.typeface?.rawValue ?? "", caption.weight?.rawValue ?? "",
+            caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
+            caption.alignment?.rawValue ?? "", String(caption.backdrop == true),
+            String(canvas.width), String(canvas.height)]) as NSString
+        if let bitmap = cache.object(forKey: key) { return bitmap }
         let style = NSMutableParagraphStyle()
         switch caption.alignment ?? .center {
         case .left: style.alignment = .left
@@ -470,27 +486,49 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
             attributes[.shadow] = shadow
         }
         let text = NSAttributedString(string: caption.text, attributes: attributes)
-        let width = canvas.width * 0.9
+        let padding = canvas.width * 20 / 1080
+        let top = padding * 0.2
+        let maxWidth = canvas.width * 0.9
+        let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+        let measure = text.boundingRect(with: CGSize(width: maxWidth - padding, height: canvas.height),
+                                        options: options, context: nil)
+        let width = min(maxWidth, max(padding + 1, ceil(measure.width + padding)))
         let height = min(canvas.height * 0.55,
-                         ceil(text.boundingRect(with: CGSize(width: width, height: canvas.height),
-                                               options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height) + max(12, size * 0.32))
+                         ceil(measure.height) + max(canvas.width * 12 / 1080, size * 0.32))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { _ in
             if caption.backdrop == true {
                 UIColor.black.withAlphaComponent(0.65).setFill()
-                UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height), cornerRadius: 12).fill()
+                UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height),
+                             cornerRadius: padding * 0.6).fill()
             }
-            text.draw(with: CGRect(x: 10, y: 4, width: width - 20, height: height - 4),
-                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            text.draw(with: CGRect(x: padding / 2, y: top, width: width - padding, height: height - top),
+                      options: options, context: nil)
         }
-        let image = bitmap.cgImage.map {
-            CIImage(cgImage: $0).transformed(by: CGAffineTransform(translationX: canvas.minX + canvas.width * 0.05,
-                                                                   y: canvas.minY + min(canvas.height - height, canvas.height * caption.height)))
+        cache.setObject(bitmap, forKey: key, cost: Int(bitmap.size.width * bitmap.size.height) * 4)
+        return bitmap
+    }
+
+    // Top-left coordinates for both the editing surface and the exported frame.
+    static func frame(_ caption: Caption, artwork: CGSize, canvas: CGSize,
+                      position: TitleCanvasPosition? = nil) -> CGRect {
+        let x: CGFloat
+        let y: CGFloat
+        if let position = position ?? caption.canvasPosition {
+            x = canvas.width * position.x - artwork.width / 2
+            y = canvas.height * position.y - artwork.height / 2
+        } else {
+            switch caption.alignment ?? .center {
+            case .left: x = canvas.width * 0.05
+            case .center: x = (canvas.width - artwork.width) / 2
+            case .right: x = canvas.width * 0.95 - artwork.width
+            }
+            y = canvas.height * (1 - caption.height) - artwork.height
         }
-        titleCache.countLimit = 32
-        if let image { titleCache.setObject(image, forKey: key) }
-        return image
+        return CGRect(x: max(0, min(canvas.width - artwork.width, x)),
+                      y: max(0, min(canvas.height - artwork.height, y)),
+                      width: artwork.width, height: artwork.height)
     }
 }
 
@@ -559,6 +597,7 @@ struct RenderPlan {
 
     static func make(_ project: EditProject, media: URL, comparison: Bool = false,
                      profile: OutputProfile = .compatible, preview: Bool = false,
+                     interactiveTitles: Bool = false,
                      backgroundSafe: Bool = false, cancellation: ExportCancellation? = nil) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
@@ -732,7 +771,7 @@ struct RenderPlan {
             guard let front = visible.last else { continue }
             let layers = visible.map { $0.0 } + overlays.filter { $0.1 <= midpoint && $0.2 > midpoint }.map { $0.0 }
             instructions.append(FrameInstruction(range: CMTimeRange(start: startTime, end: endTime), layers: layers,
-                captions: project.captions.filter { $0.placement != nil || $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
+                captions: interactiveTitles ? [] : project.captions.filter { $0.placement != nil || $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
                 cancellation: cancellation))
         }
