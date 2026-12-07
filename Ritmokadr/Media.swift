@@ -1094,10 +1094,12 @@ enum ExportSmoke {
             try require(frame != original && variants.insert(frame).inserted, "Color preset did not change the frame distinctly: " + filter.title)
         }
         variants.removeAll()
+        let next = MaterialRenderer.color(.warm, strength: 1, image: pattern.oriented(.down))
+        let nextPixels = pixels(next)
         for transition in CutTransition.allCases {
             let frame = pixels(MaterialRenderer.transition(transition, direction: .up, progress: 0.37,
-                                                            outgoing: pattern, incoming: backdrop, canvas: bounds))
-            try require(frame != original && frame != pixels(backdrop) && variants.insert(frame).inserted,
+                                                            outgoing: pattern, incoming: next, canvas: bounds))
+            try require(frame != original && frame != nextPixels && variants.insert(frame).inserted,
                         "Transition did not generate a distinct intermediate frame: " + transition.title)
         }
         var plain = EditProject()
@@ -1153,17 +1155,19 @@ enum ExportSmoke {
             generator.videoComposition = preview.video
             generator.requestedTimeToleranceBefore = .zero
             generator.requestedTimeToleranceAfter = .zero
-            let time = timelineTime(0.13)
-            let reference = try await generator.image(at: time).image
             let plan = try await RenderPlan.make(restored, media: folder, profile: .compact)
             let output = folder.appendingPathComponent("catalog-\(index).mp4")
             try await Exporter.write(plan, to: output) { _ in }
             let exported = AVAssetImageGenerator(asset: AVURLAsset(url: output))
             exported.requestedTimeToleranceBefore = .zero
             exported.requestedTimeToleranceAfter = .zero
-            let delivered = try await exported.image(at: time).image
-            let difference = zip(pixel(reference), pixel(delivered)).map { abs($0 - $1) }
-            try require(difference.max()! < 30, "Catalog export disagreed with the rendered preview")
+            for seconds in [0.13333333, 0.36666667] {
+                let time = timelineTime(seconds)
+                let reference = try await generator.image(at: time).image
+                let delivered = try await exported.image(at: time).image
+                let difference = zip(pixel(reference), pixel(delivered)).map { abs($0 - $1) }
+                try require(difference.max()! < 30, "Catalog export disagreed with the rendered preview")
+            }
         }
     }
 
