@@ -13,6 +13,10 @@ def main():
 
     import coremltools as ct
     import torch
+    import sys
+    from torchvision.transforms import functional
+    # BasicSR 1.4.2 still uses the former torchvision module path.
+    sys.modules.setdefault("torchvision.transforms.functional_tensor", functional)
     from basicsr.archs.rrdbnet_arch import RRDBNet
     from realesrgan.archs.srvgg_arch import SRVGGNetCompact
 

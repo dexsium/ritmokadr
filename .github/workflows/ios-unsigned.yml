@@ -12,6 +12,11 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Convert and bundle local Real-ESRGAN models
+        run: bash scripts/prepare_models.sh
       - name: Build unsigned iPhone app
         run: |
           set -euo pipefail
@@ -23,6 +28,8 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/Ritmokadr.app"
           test -f "$app/Info.plist"
+          test -s "$app/RealESRGAN_x2plus.mlmodelc/weights/weight.bin"
+          test -s "$app/realesr_general_x4v3.mlmodelc/weights/weight.bin"
           xcrun lipo -verify_arch arm64 "$app/Ritmokadr"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$app" "$RUNNER_TEMP/ipa/Payload/Ritmokadr.app"
