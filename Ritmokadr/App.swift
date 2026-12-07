@@ -302,6 +302,7 @@ struct Editor: View {
     @State private var subtitleExport: URL?
     @State private var titleStudio: TitleStudioRequest?
     @State private var showingTitleTiming = false
+    @State private var deletingTitle: Caption?
     @State private var inspector: InspectorRoute?
     @State private var showingMaterials = false
     @State private var speechStrength = 0.65
@@ -312,6 +313,7 @@ struct Editor: View {
     @State private var timelineHeight = 178.0
     @GestureState private var timelineResize = 0.0
     @GestureState private var canvasDrag: CGSize?
+    @GestureState private var titleTrim: TitleTrim?
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -376,7 +378,10 @@ struct Editor: View {
         .sheet(isPresented: $showingMaterials) { materialLibrary }
         .sheet(item: $titleStudio) { request in
             TitleStudio(request: request, clip: project.primary.first(where: { $0.id == request.caption.clipID }),
-                        directory: library.media) { line in
+                        directory: library.media, delete: project.captions.contains(where: { $0.id == request.caption.id }) ? {
+                            removeTitle(request.caption.id)
+                            titleStudio = nil
+                        } : nil) { line in
                 saveTitle(line)
                 titleStudio = nil
             }
@@ -407,6 +412,12 @@ struct Editor: View {
                     }
             }.presentationDetents([.medium, .large])
         }
+        .confirmationDialog("Удалить выбранный титр?", isPresented: Binding(
+            get: { deletingTitle != nil }, set: { if !$0 { deletingTitle = nil } }
+        ), presenting: deletingTitle) { title in
+            Button("Удалить текст", role: .destructive) { removeTitle(title.id) }
+            Button("Отмена", role: .cancel) {}
+        }
         .sheet(isPresented: $coverOpen) { coverPanel }
         .confirmationDialog("Применить ИИ-обрезку?", isPresented: Binding(
             get: { trimProposal != nil }, set: { if !$0 { trimProposal = nil } }
@@ -418,7 +429,7 @@ struct Editor: View {
         }
         .fullScreenCover(isPresented: $fullscreenPreview) {
             ZStack(alignment: .topTrailing) {
-                previewCanvas.ignoresSafeArea().background(.black)
+                previewCanvas(fitFrame: true).ignoresSafeArea().background(.black)
                 Button { fullscreenPreview = false } label: {
                     Image(systemName: "xmark.circle.fill").font(.title).padding(16)
                 }.accessibilityLabel("Закрыть полноэкранный просмотр")
@@ -514,6 +525,7 @@ struct Editor: View {
                             titleStudio = TitleStudioRequest(caption: caption, tab: .style)
                         }
                         textAction("Тайминг", icon: "clock") { showingTitleTiming = true }
+                        textAction("Удалить текст", icon: "trash") { deletingTitle = caption }
                     }
                     if !project.captions.isEmpty {
                         if let subtitleExport {
@@ -1293,7 +1305,7 @@ struct Editor: View {
                 ContentUnavailableView("Добавьте видео или фото", systemImage: "film",
                                        description: Text("Выберите материалы в нижней панели."))
             } else {
-                previewCanvas
+                previewCanvas(fitFrame: false)
                 if compare {
                     HStack { Text("До"); Spacer(); Text("После") }
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
@@ -1319,11 +1331,12 @@ struct Editor: View {
             }
     }
 
-    private var previewCanvas: some View {
+    private func previewCanvas(fitFrame: Bool) -> some View {
         GeometryReader { proxy in
             let output: CGSize = profile.ultra && project.canvas == .square
                 ? CGSize(width: 1920, height: 1080) : project.canvas.size
-            let zoom = min(proxy.size.width / output.width, proxy.size.height / output.height)
+            let zoom = fitFrame ? min(proxy.size.width / output.width, proxy.size.height / output.height)
+                : proxy.size.width / output.width
             let width = output.width * zoom
             let height = output.height * zoom
             let actualWidth = profile.ultra && project.canvas == .square ? height : width
@@ -1354,7 +1367,8 @@ struct Editor: View {
                         guard let clip else { return }
                         updateCanvasPosition(clip, point: dragPosition(value.translation, base: base, width: actualWidth, height: height))
                     })
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .clipped()
         }
     }
 
@@ -1450,20 +1464,9 @@ struct Editor: View {
                         importing = true
                     }
                 }
-                if !project.captions.isEmpty {
-                    ZStack(alignment: .leading) {
-                        Color.clear
-                        ForEach(project.captions) { line in
-                            if let clip = project.primary.first(where: { $0.id == line.clipID }),
-                               let offset = project.offset(of: clip.id), line.end > clip.sourceStart, line.start < clip.sourceEnd {
-                                Button { selectedCaption = line.id; selectedMarker = nil; selected = nil; tool = .text } label: {
-                                    Text(line.text).font(.caption2).lineLimit(1).frame(
-                                        width: max(8, (clip.elapsed(at: min(line.end, clip.sourceEnd)) - clip.elapsed(at: max(line.start, clip.sourceStart))) * scale),
-                                        height: 24).background(.brown, in: RoundedRectangle(cornerRadius: 4))
-                                }.buttonStyle(.plain).offset(x: (offset + clip.elapsed(at: max(line.start, clip.sourceStart))) * scale)
-                            }
-                        }
-                    }.frame(height: 24)
+                let lanes = project.titleLanes
+                if !lanes.isEmpty {
+                    ForEach(lanes.indices, id: \.self) { index in titleLane(lanes[index]) }
                 } else {
                     quickLane("Добавить текст", icon: "textformat") {
                         let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
@@ -1486,6 +1489,82 @@ struct Editor: View {
                 if !centered {
                     Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
                 }
+            }
+    }
+
+    private struct TitleTrim {
+        let id: UUID
+        let leading: Bool
+        let delta: Double
+    }
+
+    private func titleLane(_ spans: [EditProject.TitleSpan]) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.055))
+            ForEach(spans, id: \.caption.id) { span in
+                let range = titleRangeWhileDragging(span)
+                let on = selectedCaption == span.caption.id
+                Button {
+                    if selectedCaption == span.caption.id {
+                        titleStudio = TitleStudioRequest(caption: span.caption, tab: .style)
+                        return
+                    }
+                    selectedCaption = span.caption.id
+                    selectedMarker = nil
+                    selected = nil
+                    tool = .text
+                } label: {
+                    Text(span.caption.text).font(.caption2.weight(.semibold)).lineLimit(1)
+                        .padding(.horizontal, on ? 10 : 4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                }.buttonStyle(.plain)
+                    .frame(width: max(on ? 20 : 6, (range.upperBound - range.lowerBound) * scale), height: 30)
+                    .background(Color(red: 0.39, green: 0.25, blue: 0.55), in: RoundedRectangle(cornerRadius: 5))
+                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(on ? accent : .clear, lineWidth: 1) }
+                    .overlay(alignment: .leading) {
+                        if on { titleHandle(span, leading: true) }
+                    }
+                    .overlay(alignment: .trailing) {
+                        if on { titleHandle(span, leading: false) }
+                    }
+                    .offset(x: range.lowerBound * scale)
+            }
+        }.frame(height: 30)
+    }
+
+    private func titleRangeWhileDragging(_ span: EditProject.TitleSpan) -> ClosedRange<Double> {
+        guard let trim = titleTrim, trim.id == span.caption.id else { return span.range }
+        let bounds: ClosedRange<Double>
+        if span.caption.placement == nil, let offset = project.offset(of: span.caption.clipID),
+           let clip = project.primary.first(where: { $0.id == span.caption.clipID }) {
+            bounds = offset...(offset + clip.length)
+        } else { bounds = 0...project.duration }
+        let low = span.range.lowerBound
+        let high = span.range.upperBound
+        let duration = min(0.04, high - low)
+        if trim.leading { return min(high - duration, max(bounds.lowerBound, low + trim.delta))...high }
+        return low...max(low + duration, min(bounds.upperBound, high + trim.delta))
+    }
+
+    private func titleHandle(_ span: EditProject.TitleSpan, leading: Bool) -> some View {
+        Capsule().fill(accent).frame(width: 4, height: 16)
+            .frame(width: 12, height: 30).contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 1)
+                .updating($titleTrim) { value, state, _ in
+                    state = TitleTrim(id: span.caption.id, leading: leading, delta: value.translation.width / scale)
+                }
+                .onChanged { _ in player.pause() }
+                .onEnded { value in
+                    let edge = leading ? span.range.lowerBound : span.range.upperBound
+                    let boundary = snapped(edge + value.translation.width / scale, includeCursor: true)
+                    edit { $0.trimTitle(span.caption.id, leading: leading, to: boundary) }
+                })
+            .accessibilityLabel(leading ? "Начало титра" : "Конец титра")
+            .accessibilityAdjustableAction { direction in
+                let edge = leading ? span.range.lowerBound : span.range.upperBound
+                let step = 1 / Double(project.fps)
+                if direction == .increment { edit { $0.trimTitle(span.caption.id, leading: leading, to: edge + step) } }
+                if direction == .decrement { edit { $0.trimTitle(span.caption.id, leading: leading, to: edge - step) } }
             }
     }
 
@@ -1742,15 +1821,23 @@ struct Editor: View {
     }
 
     private func addTitle(to clip: Clip, tab: TitleStudioTab = .style) {
-        let start = max(clip.sourceStart, min(clip.sourceEnd - 0.04, cursorSourceTime(clip)))
-        let line = Caption(clipID: clip.id, text: "", start: start, end: min(start + 2, clip.sourceEnd))
+        let offset = project.offset(of: clip.id) ?? 0
+        let latest = max(0, project.duration - 0.04)
+        let start = min(latest, max(offset, time))
+        let end = min(start + 2, project.duration)
+        var line = Caption(clipID: clip.id, text: "", start: 0, end: 0)
+        line.placement = TitlePlacement(start: start, end: end)
+        let alreadyVisible = project.captions.filter { caption in
+            project.titleRange(caption)?.contains(start) == true
+        }.count
+        line.height = min(0.78, 0.18 + Double(alreadyVisible) * 0.12)
         titleStudio = TitleStudioRequest(caption: line, tab: tab)
         tool = .text
     }
 
     private func saveTitle(_ line: Caption) {
         edit { draft in
-            guard draft.primary.contains(where: { $0.id == line.clipID }) else { return }
+            guard line.placement != nil || draft.primary.contains(where: { $0.id == line.clipID }) else { return }
             if let index = draft.captions.firstIndex(where: { $0.id == line.id }) { draft.captions[index] = line }
             else { draft.captions.append(line) }
         }
@@ -1758,6 +1845,12 @@ struct Editor: View {
         selectedMarker = nil
         selectedCaption = line.id
         tool = .text
+    }
+
+    private func removeTitle(_ id: UUID) {
+        edit { $0.captions.removeAll { $0.id == id } }
+        if selectedCaption == id { selectedCaption = nil }
+        deletingTitle = nil
     }
 
     private func prepareSubtitles() {
@@ -1772,9 +1865,8 @@ struct Editor: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func voiceover(_ caption: Caption, clip: Clip) {
-        guard let offset = project.offset(of: clip.id) else { return }
-        let position = offset + clip.elapsed(at: max(caption.start, clip.sourceStart))
+    private func voiceover(_ caption: Caption) {
+        guard let position = project.titleRange(caption)?.lowerBound else { return }
         Task {
             await run("Синтез речи") {
                 let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
@@ -1865,7 +1957,7 @@ struct Editor: View {
             edit { project in
                 if let index = project.primary.firstIndex(where: { $0.id == clip.id }) { project.primary[index] = reversed }
                 if let index = project.overlays.firstIndex(where: { $0.id == clip.id }) { project.overlays[index] = reversed }
-                for index in project.captions.indices where project.captions[index].clipID == clip.id {
+                for index in project.captions.indices where project.captions[index].clipID == clip.id && project.captions[index].placement == nil {
                     let start = project.captions[index].start
                     project.captions[index].start = mapped(project.captions[index].end)
                     project.captions[index].end = mapped(start)
@@ -1934,18 +2026,21 @@ struct Editor: View {
     }
 
     @ViewBuilder private func captionInspector(_ line: Caption) -> some View {
-        if let clip = project.primary.first(where: { $0.id == line.clipID }) {
+        if let range = project.titleRange(line) {
             Text(line.text).font(.headline).lineLimit(3)
-            control("Начало в источнике", line.start, clip.sourceStart...max(clip.sourceStart + 0.001, line.end - 0.04)) { captionEdit(line.id, \.start, $0) }
-            control("Конец в источнике", line.end, (line.start + 0.04)...max(line.start + 0.041, clip.sourceEnd)) { captionEdit(line.id, \.end, $0) }
-            Button("Озвучить текст") { voiceover(line, clip: clip) }
+            control("Начало на шкале", range.lowerBound, 0...max(0.001, range.upperBound - 0.04)) { value in
+                edit { $0.trimTitle(line.id, leading: true, to: value) }
+            }
+            control("Конец на шкале", range.upperBound, (range.lowerBound + 0.04)...max(range.lowerBound + 0.041, project.duration)) { value in
+                edit { $0.trimTitle(line.id, leading: false, to: value) }
+            }
+            Button("Озвучить текст") { voiceover(line) }
                 .disabled(busy != nil || line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             HStack {
                 Button("Разделить") { splitCaption(line) }
                 Button("Объединить со следующим") { mergeCaption(line) }
                 Button("Удалить", role: .destructive) {
-                    edit { $0.captions.removeAll { $0.id == line.id } }
-                    selectedCaption = nil
+                    removeTitle(line.id)
                     showingTitleTiming = false
                 }
             }.buttonStyle(.bordered).font(.caption)
@@ -1998,6 +2093,7 @@ struct Editor: View {
         guard update != project else { return }
         update.resumeTime = time
         guard library.save(update) else { return }
+        if update.captions != project.captions { subtitleExport = nil }
         storedCursor = time
         undo.append(project)
         if undo.count > 70 { undo.removeFirst() }
@@ -2069,26 +2165,40 @@ struct Editor: View {
     private func splitCaption(_ line: Caption) {
         let words = line.text.split(separator: " ")
         guard words.count >= 2 else { return }
-        let midpoint = (line.start + line.end) / 2
+        let midpoint = ((line.placement?.start ?? line.start) + (line.placement?.end ?? line.end)) / 2
         var right = line
         right.id = UUID()
-        right.start = midpoint
+        if let position = line.placement { right.placement = TitlePlacement(start: midpoint, end: position.end) }
+        else { right.start = midpoint }
         right.text = words.suffix(words.count - words.count / 2).joined(separator: " ")
         edit { draft in
             guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
-            draft.captions[index].end = midpoint
+            if var position = draft.captions[index].placement {
+                position.end = midpoint
+                draft.captions[index].placement = position
+            } else { draft.captions[index].end = midpoint }
             draft.captions[index].text = words.prefix(words.count / 2).joined(separator: " ")
             draft.captions.append(right)
         }
     }
 
     private func mergeCaption(_ line: Caption) {
-        guard let next = project.captions.filter({ $0.clipID == line.clipID && $0.start > line.start })
-            .min(by: { $0.start < $1.start }) else { return }
+        let next: Caption?
+        if let position = line.placement {
+            next = project.captions.filter { ($0.placement?.start ?? -.infinity) > position.start }
+                .min { ($0.placement?.start ?? 0) < ($1.placement?.start ?? 0) }
+        } else {
+            next = project.captions.filter { $0.placement == nil && $0.clipID == line.clipID && $0.start > line.start }
+                .min { $0.start < $1.start }
+        }
+        guard let next else { return }
         edit { draft in
             guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
             draft.captions[index].text += " " + next.text
-            draft.captions[index].end = max(line.end, next.end)
+            if var position = line.placement, let following = next.placement {
+                position.end = max(position.end, following.end)
+                draft.captions[index].placement = position
+            } else { draft.captions[index].end = max(line.end, next.end) }
             draft.captions.removeAll { $0.id == next.id }
         }
     }
@@ -2099,7 +2209,7 @@ struct Editor: View {
         edit { draft in
             if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) {
                 draft.primary.insert(copy, at: index + 1)
-                let originals = draft.captions.filter { $0.clipID == clip.id }
+                let originals = draft.captions.filter { $0.clipID == clip.id && $0.placement == nil }
                 draft.captions += originals.map { original in
                     var line = original
                     line.id = UUID()
@@ -2120,7 +2230,7 @@ struct Editor: View {
             $0.primary.removeAll { $0.id == id }
             $0.overlays.removeAll { $0.id == id }
             $0.audio.removeAll { $0.id == id }
-            $0.captions.removeAll { $0.clipID == id }
+            $0.captions.removeAll { $0.clipID == id && $0.placement == nil }
         }
         selected = nil
     }
@@ -2165,7 +2275,7 @@ struct Editor: View {
                 let lines = try await Media.transcribe(library.media.appendingPathComponent(clip.file), clip: clip)
                 guard !lines.isEmpty else { throw EditError.message("Английские реплики не найдены.") }
                 guard project.primary.contains(clip) else { return }
-                edit { $0.captions.removeAll { $0.clipID == clip.id }; $0.captions += lines }
+                edit { $0.captions.removeAll { $0.clipID == clip.id && $0.placement == nil }; $0.captions += lines }
             }
         }
     }
@@ -2316,16 +2426,20 @@ private struct TitleStudioRequest: Identifiable {
 private struct TitleStudio: View {
     let clip: Clip?
     let directory: URL
+    let delete: (() -> Void)?
     let save: (Caption) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: Caption
     @State private var tab: TitleStudioTab
     @State private var lastPreset: CaptionPreset?
     @FocusState private var typing: Bool
+    @State private var emptyText = false
+    @State private var confirmingDelete = false
 
-    init(request: TitleStudioRequest, clip: Clip?, directory: URL, save: @escaping (Caption) -> Void) {
+    init(request: TitleStudioRequest, clip: Clip?, directory: URL, delete: (() -> Void)?, save: @escaping (Caption) -> Void) {
         self.clip = clip
         self.directory = directory
+        self.delete = delete
         self.save = save
         _draft = State(initialValue: request.caption)
         _tab = State(initialValue: request.tab)
@@ -2334,7 +2448,12 @@ private struct TitleStudio: View {
     var body: some View {
         VStack(spacing: 0) {
             entry.padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 10)
-            sample.padding(.horizontal, 12).padding(.bottom, 6)
+            if emptyText {
+                Text("Введите текст, чтобы сохранить титр.")
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 15).padding(.bottom, 6)
+            }
+            sample.padding(.horizontal, 12).padding(.bottom, 6).allowsHitTesting(false)
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ForEach(TitleStudioTab.allCases, id: \.self) { item in
@@ -2359,21 +2478,49 @@ private struct TitleStudio: View {
         }.background(surface)
             .presentationDetents([.fraction(0.62), .large])
             .presentationDragIndicator(.visible)
+            .onChange(of: draft.text) { _, value in
+                if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { emptyText = false }
+            }
+            .confirmationDialog("Удалить этот титр?", isPresented: $confirmingDelete) {
+                Button("Удалить текст", role: .destructive) { delete?() }
+                Button("Отмена", role: .cancel) {}
+            }
     }
 
     private var entry: some View {
         HStack(spacing: 9) {
             Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 38, height: 42) }
                 .buttonStyle(.plain).accessibilityLabel("Отменить правки текста")
-            TextField("Введите текст", text: $draft.text, axis: .vertical)
-                .lineLimit(1...4).focused($typing)
-                .padding(10).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            ZStack(alignment: .topLeading) {
+                if draft.text.isEmpty {
+                    Text("Введите текст").foregroundStyle(.secondary).padding(.horizontal, 9).padding(.top, 12)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: $draft.text)
+                    .font(.body).focused($typing)
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                    .accessibilityLabel("Текст титра")
+            }.frame(height: 52)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            if delete != nil {
+                Button { confirmingDelete = true } label: { Image(systemName: "trash").frame(width: 38, height: 44) }
+                    .buttonStyle(.plain).accessibilityLabel("Удалить текст")
+            }
             Button {
+                guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    emptyText = true
+                    typing = true
+                    return
+                }
                 typing = false
                 save(draft)
-            } label: { Image(systemName: "checkmark").font(.body.bold()).frame(width: 42, height: 42) }
-                .buttonStyle(.borderedProminent).tint(accent).foregroundStyle(.black)
-                .disabled(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } label: {
+                Image(systemName: "checkmark").font(.body.bold())
+                    .frame(width: 46, height: 46).foregroundStyle(.black)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
                 .accessibilityLabel("Сохранить текст")
         }
     }

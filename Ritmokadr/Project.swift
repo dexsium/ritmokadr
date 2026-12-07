@@ -247,6 +247,12 @@ struct Caption: Identifiable, Codable, Equatable {
     var titleEffect: CaptionEffect?
     var titleAnimation: CaptionAnimation?
     var titleOpacity: Double?
+    var placement: TitlePlacement?
+}
+
+struct TitlePlacement: Codable, Equatable {
+    var start: Double
+    var end: Double
 }
 
 enum CaptionEffect: String, Codable, CaseIterable {
@@ -363,11 +369,8 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     func subtitleFile() -> String {
         let visible = captions.compactMap { caption -> (Double, Double, String)? in
-            guard let clip = primary.first(where: { $0.id == caption.clipID }), let offset = offset(of: clip.id) else { return nil }
-            let start = max(caption.start, clip.sourceStart)
-            let end = min(caption.end, clip.sourceEnd)
-            guard end > start else { return nil }
-            return (offset + clip.elapsed(at: start), offset + clip.elapsed(at: end), caption.text)
+            guard let visible = titleRange(caption) else { return nil }
+            return (visible.lowerBound, visible.upperBound, caption.text)
         }.sorted { $0.0 < $1.0 }
         func timestamp(_ seconds: Double) -> String {
             let milliseconds = Int((seconds * 1000).rounded())
@@ -377,6 +380,53 @@ struct EditProject: Identifiable, Codable, Equatable {
         return visible.enumerated().map { index, line in
             "\(index + 1)\n\(timestamp(line.0)) --> \(timestamp(line.1))\n\(line.2)\n"
         }.joined(separator: "\n")
+    }
+
+    func titleRange(_ caption: Caption) -> ClosedRange<Double>? {
+        if let position = caption.placement {
+            let start = max(0, position.start)
+            let end = min(duration, position.end)
+            return end > start ? start...end : nil
+        }
+        guard let clip = primary.first(where: { $0.id == caption.clipID }), let offset = offset(of: clip.id) else { return nil }
+        let start = max(caption.start, clip.sourceStart)
+        let end = min(caption.end, clip.sourceEnd)
+        return end > start ? (offset + clip.elapsed(at: start))...(offset + clip.elapsed(at: end)) : nil
+    }
+
+    struct TitleSpan {
+        let caption: Caption
+        let range: ClosedRange<Double>
+    }
+
+    var titleLanes: [[TitleSpan]] {
+        let spans = captions.compactMap { caption in titleRange(caption).map { TitleSpan(caption: caption, range: $0) } }
+            .sorted { a, b in
+                if a.range.lowerBound == b.range.lowerBound { return a.caption.id.uuidString < b.caption.id.uuidString }
+                return a.range.lowerBound < b.range.lowerBound
+            }
+        var lanes: [[TitleSpan]] = []
+        for span in spans {
+            if let index = lanes.firstIndex(where: { ($0.last?.range.upperBound ?? 0) <= span.range.lowerBound }) {
+                lanes[index].append(span)
+            } else {
+                lanes.append([span])
+            }
+        }
+        return lanes
+    }
+
+    mutating func trimTitle(_ id: UUID, leading: Bool, to boundary: Double) {
+        guard let index = captions.firstIndex(where: { $0.id == id }), let range = titleRange(captions[index]) else { return }
+        let start = leading ? max(0, min(range.upperBound - 0.04, boundary)) : range.lowerBound
+        let end = leading ? range.upperBound : min(duration, max(range.lowerBound + 0.04, boundary))
+        guard end > start else { return }
+        if captions[index].placement != nil {
+            captions[index].placement = TitlePlacement(start: start, end: end)
+        } else if let clip = primary.first(where: { $0.id == captions[index].clipID }), let offset = offset(of: clip.id) {
+            if leading { captions[index].start = clip.sourceTime(at: start - offset) }
+            else { captions[index].end = clip.sourceTime(at: end - offset) }
+        }
     }
 
     mutating func split(_ id: UUID, at time: Double) {
@@ -390,8 +440,8 @@ struct EditProject: Identifiable, Codable, Equatable {
         primary[i].sourceEnd = cut
         primary[i].transition = nil
         primary.insert(right, at: i + 1)
-        let matching = captions.filter { $0.clipID == id }
-        captions.removeAll { $0.clipID == id }
+        let matching = captions.filter { $0.clipID == id && $0.placement == nil }
+        captions.removeAll { $0.clipID == id && $0.placement == nil }
         for caption in matching {
             if caption.start < cut {
                 var left = caption

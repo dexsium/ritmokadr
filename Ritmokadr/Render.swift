@@ -310,11 +310,18 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 }
                 if let clip = instruction.layers.last(where: \.primary)?.clip {
                     let sourceTime = clip.sourceTime(at: localTime)
-                    let captions = instruction.captions.filter { $0.start <= sourceTime && sourceTime < $0.end }
+                    let captions = instruction.captions.filter {
+                        if let placement = $0.placement {
+                            return placement.start <= compositionTime && compositionTime < placement.end
+                        }
+                        return $0.start <= sourceTime && sourceTime < $0.end
+                    }
                     for caption in captions {
                         if let title = self.title(caption, canvas: canvas) {
-                            let age = clip.elapsed(at: sourceTime) - clip.elapsed(at: caption.start)
-                            let length = clip.elapsed(at: caption.end) - clip.elapsed(at: caption.start)
+                            let age = caption.placement.map { compositionTime - $0.start }
+                                ?? (clip.elapsed(at: sourceTime) - clip.elapsed(at: caption.start))
+                            let length = caption.placement.map { $0.end - $0.start }
+                                ?? (clip.elapsed(at: caption.end) - clip.elapsed(at: caption.start))
                             let motion = (caption.titleAnimation ?? .none).appearance(elapsed: age, duration: length)
                             let center = title.extent
                             let moved = title.transformed(by: CGAffineTransform(a: motion.scale, b: 0, c: 0, d: motion.scale,
@@ -586,6 +593,7 @@ struct RenderPlan {
         video.colorYCbCrMatrix = color.matrix
         var mixes: [AVAudioMixInputParameters] = []
         let speech: [(Double, Double)] = project.duckMusic == true ? project.captions.compactMap { line in
+            guard line.placement == nil else { return nil }
             guard let clip = project.primary.first(where: { $0.id == line.clipID }), let offset = project.offset(of: clip.id),
                   line.end > clip.sourceStart, line.start < clip.sourceEnd else { return nil }
             return (offset + clip.elapsed(at: max(line.start, clip.sourceStart)),
@@ -724,7 +732,7 @@ struct RenderPlan {
             guard let front = visible.last else { continue }
             let layers = visible.map { $0.0 } + overlays.filter { $0.1 <= midpoint && $0.2 > midpoint }.map { $0.0 }
             instructions.append(FrameInstruction(range: CMTimeRange(start: startTime, end: endTime), layers: layers,
-                captions: project.captions.filter { $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
+                captions: project.captions.filter { $0.placement != nil || $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
                 cancellation: cancellation))
         }

@@ -964,7 +964,19 @@ enum ExportSmoke {
             guard let video = settings.first else { throw EditError.message("Native 4K export lacks a video track") }
             let size = try await video.load(.naturalSize)
             try require(size == CGSize(width: 3840, height: 2160), "Native export is not 4K")
-            let result = "PASS: reverse frame order, speech filtering, speed mapping and duration, catalog effect, edited cover frame, MP4 video and audio, native 4K H.264 (0.25 s source in \(seconds) s)."
+            var second = raw
+            second.id = UUID()
+            basic.primary.append(second)
+            var left = Caption(clipID: raw.id, text: "Across the cut", start: 0, end: 0)
+            left.placement = TitlePlacement(start: 0.05, end: 0.2)
+            var right = Caption(clipID: raw.id, text: "Second row", start: 0, end: 0)
+            right.placement = TitlePlacement(start: 0.08, end: 0.22)
+            basic.captions = [left, right]
+            basic.trimTitle(left.id, leading: false, to: 0.45)
+            try require(basic.titleLanes.count == 2, "Overlapping titles did not receive independent lanes")
+            try require(basic.titleRange(basic.captions[0])?.upperBound == 0.45, "Title could not be extended across the cut")
+            try require(basic.subtitleFile().contains("00:00:00,450"), "Trimmed title timing was not exported to SRT")
+            let result = "PASS: reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes and trims across cuts."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
