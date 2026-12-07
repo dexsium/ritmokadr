@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import Photos
 import UIKit
+import Vision
 
 enum OutputProfile: String, Codable, CaseIterable {
     case compact = "480p H.264 · SDR"
@@ -138,6 +139,15 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     }
     private let titleCache = NSCache<NSString, CIImage>()
     private var superResolution: SuperResolution?
+    private let chromaKernel = CIColorKernel(source: """
+        kernel vec4 chroma(__sample pixel, float blue, float strength) {
+            vec3 rgb = unpremultiply(pixel).rgb;
+            float key = mix(rgb.g, rgb.b, blue);
+            float other = max(rgb.r, mix(rgb.b, rgb.g, blue));
+            float remove = smoothstep(0.035, 0.30 - 0.20 * strength, key - other);
+            return pixel * (1.0 - remove);
+        }
+        """)
     private let cancellationLock = NSLock()
     private var generation = 0
 
@@ -186,17 +196,25 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     guard var image = source else { continue }
                     let clip = layer.clip
                     let elapsed = layer.primary ? localTime : request.compositionTime.seconds - clip.position
-                    let motion = clip.motion(at: clip.sourceStart + elapsed * clip.speed)
+                    let sourceTime = clip.sourceStart + elapsed * clip.speed
+                    let motion = clip.motion(at: sourceTime)
                     image = image.transformed(by: layer.transform)
                     image = image.transformed(by: CGAffineTransform(rotationAngle: clip.rotation * .pi / 180))
                     let bounds = image.extent
                     guard bounds.width > 0, bounds.height > 0 else { continue }
                     let horizontal = canvas.width / bounds.width
                     let vertical = canvas.height / bounds.height
-                    let scale = (instruction.profile.main10 ? min(horizontal, vertical) : max(horizontal, vertical)) * motion.zoom
+                    let stabilization = clip.stabilizationStrength ?? 0
+                    let tracking = clip.trackingStrength ?? 0
+                    let stable = clip.correction(clip.stabilization, at: sourceTime)
+                    let tracked = clip.correction(clip.tracking, at: sourceTime)
+                    let scale = (instruction.profile.main10 ? min(horizontal, vertical) : max(horizontal, vertical))
+                        * motion.zoom * (1 + 0.17 * stabilization + 0.24 * tracking)
                     let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
-                        tx: canvas.midX - bounds.midX * scale + motion.x * canvas.width,
-                        ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height)
+                        tx: canvas.midX - bounds.midX * scale + motion.x * canvas.width
+                            + (stable.x * stabilization + tracked.x * tracking) * bounds.width * scale,
+                        ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height
+                            + (stable.y * stabilization + tracked.y * tracking) * bounds.height * scale)
                     let original = image.transformed(by: transform)
                     if layer.aiStrength > 0 {
                         do {
@@ -210,6 +228,13 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             request.finishCancelledRequest()
                             return
                         } catch {
+                            request.finish(with: error)
+                            return
+                        }
+                    }
+                    if clip.isolatePerson == true {
+                        do { image = try self.isolatePerson(image, backgroundSafe: instruction.backgroundSafe) }
+                        catch {
                             request.finish(with: error)
                             return
                         }
@@ -233,10 +258,17 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation
                         ])
                     }
+                    image = self.applyLook(clip, image: image, canvas: canvas)
+                    if let key = clip.chromaColor, let kernel = self.chromaKernel,
+                       let keyed = kernel.apply(extent: image.extent,
+                           arguments: [image, key == .blue ? 1.0 : 0.0, clip.chromaStrength ?? 0.5]) {
+                        image = keyed
+                    }
                     if instruction.comparison && layer.primary {
                         let half = CGRect(x: canvas.midX, y: canvas.minY, width: canvas.width / 2, height: canvas.height)
                         image = image.cropped(to: half).composited(over: original)
                     }
+                    if let mask = clip.mask { image = self.applyMask(mask, image: image, canvas: canvas) }
                     var alpha = motion.opacity
                     if clip.fade > 0 {
                         alpha *= max(0, min(1, min(elapsed, clip.length - elapsed) / clip.fade))
@@ -244,7 +276,13 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     image = image.applyingFilter("CIColorMatrix", parameters: [
                         "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
                     ])
-                    frame = image.cropped(to: canvas).composited(over: frame)
+                    let visible = image.cropped(to: canvas)
+                    switch clip.blend ?? .normal {
+                    case .normal: frame = visible.composited(over: frame)
+                    case .screen: frame = visible.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
+                    case .multiply: frame = visible.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
+                    case .overlay: frame = visible.applyingFilter("CIOverlayBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
+                    }
                 }
                 if let clip = instruction.layers.first?.clip {
                     let sourceTime = clip.sourceStart + localTime * clip.speed
@@ -264,6 +302,79 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 else { request.finishCancelledRequest() }
             }
         }
+    }
+
+    private func isolatePerson(_ image: CIImage, backgroundSafe: Bool) throws -> CIImage {
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = .balanced
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        request.usesCPUOnly = backgroundSafe
+        let bounds = image.extent
+        let origin = image.transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+        try VNImageRequestHandler(ciImage: origin, options: [:]).perform([request])
+        guard let buffer = request.results?.first?.pixelBuffer else { return image }
+        let matte = CIImage(cvPixelBuffer: buffer)
+        let mask = matte.transformed(by: CGAffineTransform(a: bounds.width / matte.extent.width, b: 0, c: 0,
+                                                           d: bounds.height / matte.extent.height,
+                                                           tx: bounds.minX, ty: bounds.minY))
+        return image.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: bounds), kCIInputMaskImageKey: mask
+        ]).cropped(to: bounds)
+    }
+
+    private func applyLook(_ clip: Clip, image: CIImage, canvas: CGRect) -> CIImage {
+        let strength = clip.lookStrength ?? 0.65
+        let output: CIImage
+        switch clip.look ?? .original {
+        case .original: return image
+        case .mono:
+            output = image.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+        case .warm, .cool:
+            let temperature = clip.look == .warm ? 4700.0 : 8600.0
+            output = image.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: temperature, y: 0)
+            ])
+        case .vignette:
+            output = image.applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 1.6, kCIInputRadiusKey: 1.5])
+        case .soft:
+            output = image.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [
+                kCIInputRadiusKey: max(2, canvas.width * 0.011)
+            ]).cropped(to: image.extent)
+        case .pixel:
+            output = image.applyingFilter("CIPixellate", parameters: [kCIInputScaleKey: max(4, canvas.width * 0.018)])
+        }
+        return image.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: output, kCIInputTimeKey: strength
+        ]).cropped(to: image.extent)
+    }
+
+    private func applyMask(_ mask: ClipMask, image: CIImage, canvas: CGRect) -> CIImage {
+        let center = CGPoint(x: canvas.midX + mask.x * canvas.width, y: canvas.midY + mask.y * canvas.height)
+        let width = max(1, canvas.width * mask.width)
+        let height = max(1, canvas.height * mask.height)
+        let bounds = CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
+        let white = CIImage(color: .white)
+        let black = CIImage(color: .black)
+        let shape: CIImage
+        switch mask.shape {
+        case .ellipse:
+            shape = white.applyingFilter("CIRadialGradient", parameters: [
+                kCIInputCenterKey: CIVector(x: 0, y: 0), "inputRadius0": 0.98, "inputRadius1": 1.0,
+                "inputColor0": CIColor.white, "inputColor1": CIColor.black
+            ]).transformed(by: CGAffineTransform(a: width / 2, b: 0, c: 0, d: height / 2, tx: center.x, ty: center.y))
+        case .rectangle:
+            shape = white.cropped(to: bounds).composited(over: black)
+        case .split:
+            shape = white.cropped(to: CGRect(x: canvas.minX, y: center.y, width: canvas.width,
+                                             height: max(0, canvas.maxY - center.y))).composited(over: black)
+        }
+        var matte = shape.cropped(to: canvas).clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: mask.feather * min(canvas.width, canvas.height)])
+            .cropped(to: canvas)
+        if mask.inverted { matte = matte.applyingFilter("CIColorInvert") }
+        return image.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: canvas), kCIInputMaskImageKey: matte
+        ]).cropped(to: canvas)
     }
 
     private func title(_ caption: Caption, canvas: CGRect) -> CIImage? {

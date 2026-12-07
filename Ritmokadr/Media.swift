@@ -7,6 +7,7 @@ import Speech
 import UniformTypeIdentifiers
 import VideoToolbox
 import UIKit
+import Vision
 
 @MainActor
 final class ExportSession: ObservableObject {
@@ -143,6 +144,82 @@ final class ExportSession: ObservableObject {
         guard lease != .invalid else { return }
         UIApplication.shared.endBackgroundTask(lease)
         lease = .invalid
+    }
+}
+
+enum MotionAnalysis {
+    static func image(_ clip: Clip, url: URL, at time: Double) async throws -> CGImage {
+        let reader = generator(url: url)
+        return try await reader.image(at: timelineTime(time)).image
+    }
+
+    static func stabilize(_ clip: Clip, url: URL) async throws -> [MotionSample] {
+        let reader = generator(url: url)
+        let times = sampleTimes(clip, rate: 12, limit: 1800)
+        var path = [MotionSample(time: times[0], x: 0, y: 0)]
+        var previous = try await reader.image(at: timelineTime(times[0])).image
+        for time in times.dropFirst() {
+            try Task.checkCancellation()
+            let current = try await reader.image(at: timelineTime(time)).image
+            let translation = try autoreleasepool {
+                let request = VNTranslationalImageRegistrationRequest(targetedCGImage: current, options: [:])
+                try VNImageRequestHandler(cgImage: previous, options: [:]).perform([request])
+                return request.results?.first?.alignmentTransform ?? .identity
+            }
+            if let last = path.last {
+                let x = translation.tx / Double(previous.width)
+                let y = translation.ty / Double(previous.height)
+                path.append(MotionSample(time: time, x: last.x + (abs(x) < 0.13 ? x : 0),
+                                         y: last.y + (abs(y) < 0.13 ? y : 0)))
+            }
+            previous = current
+        }
+        return path.enumerated().map { index, item in
+            let neighbors = path[max(0, index - 5)...min(path.count - 1, index + 5)]
+            let x = neighbors.reduce(0.0) { $0 + $1.x } / Double(neighbors.count)
+            let y = neighbors.reduce(0.0) { $0 + $1.y } / Double(neighbors.count)
+            return MotionSample(time: item.time, x: min(0.08, max(-0.08, item.x - x)),
+                                y: min(0.08, max(-0.08, item.y - y)))
+        }
+    }
+
+    static func track(_ clip: Clip, url: URL, region: CGRect) async throws -> [MotionSample] {
+        let reader = generator(url: url)
+        let sequence = VNSequenceRequestHandler()
+        var object = VNDetectedObjectObservation(boundingBox: region)
+        let times = sampleTimes(clip, rate: 14, limit: 1800)
+        var output: [MotionSample] = []
+        for time in times {
+            try Task.checkCancellation()
+            let image = try await reader.image(at: timelineTime(time)).image
+            let next = try autoreleasepool {
+                let request = VNTrackObjectRequest(detectedObjectObservation: object)
+                request.trackingLevel = .accurate
+                try sequence.perform([request], on: image)
+                return request.results?.first as? VNDetectedObjectObservation
+            }
+            guard let next, next.confidence >= 0.35 else { break }
+            object = next
+            output.append(MotionSample(time: time, x: 0.5 - next.boundingBox.midX, y: 0.5 - next.boundingBox.midY))
+        }
+        guard output.count >= 2 else { throw EditError.message("Объект потерян. Выберите более заметную область.") }
+        return output
+    }
+
+    private static func generator(url: URL) -> AVAssetImageGenerator {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480, height: 480)
+        generator.requestedTimeToleranceBefore = timelineTime(0.035)
+        generator.requestedTimeToleranceAfter = timelineTime(0.035)
+        return generator
+    }
+
+    private static func sampleTimes(_ clip: Clip, rate: Int, limit: Int) -> [Double] {
+        let span = clip.sourceEnd - clip.sourceStart
+        let count = max(2, min(limit, Int((span * Double(rate)).rounded(.up))))
+        let end = max(clip.sourceStart, clip.sourceEnd - min(0.035, span / 4))
+        return (0..<count).map { clip.sourceStart + (end - clip.sourceStart) * Double($0) / Double(count - 1) }
     }
 }
 

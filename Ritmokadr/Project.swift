@@ -27,6 +27,62 @@ struct MotionKey: Codable, Equatable, Identifiable {
     var opacity: Double
 }
 
+enum MaskShape: String, Codable, CaseIterable {
+    case ellipse = "Эллипс", rectangle = "Прямоугольник", split = "Линия"
+}
+
+struct ClipMask: Codable, Equatable {
+    var shape: MaskShape = .ellipse
+    var width = 0.72
+    var height = 0.70
+    var feather = 0.05
+    var x = 0.0
+    var y = 0.0
+    var inverted = false
+}
+
+enum ClipLook: String, Codable, CaseIterable {
+    case original = "Исходный", mono = "Монохром", warm = "Тёплый", cool = "Холодный"
+    case vignette = "Виньетка", soft = "Рассеивание", pixel = "Пиксели"
+}
+
+enum LayerBlend: String, Codable, CaseIterable {
+    case normal = "Обычный", screen = "Экран", multiply = "Умножение", overlay = "Перекрытие"
+}
+
+enum ChromaColor: String, Codable, CaseIterable {
+    case green = "Зелёный", blue = "Синий"
+}
+
+struct MotionSample: Codable, Equatable {
+    var time: Double
+    var x: Double
+    var y: Double
+}
+
+enum EditTemplate: String, Codable, CaseIterable {
+    case portrait = "Портретная история", square = "Квадратный коллаж", cinema = "Кинохроника"
+
+    func apply(to project: inout EditProject) {
+        switch self {
+        case .portrait: project.canvas = .portrait
+        case .square: project.canvas = .square
+        case .cinema: project.canvas = .landscape
+        }
+        for index in project.primary.indices {
+            let look: ClipLook
+            switch self {
+            case .portrait: look = .warm
+            case .square: look = index.isMultiple(of: 2) ? .original : .cool
+            case .cinema: look = .mono
+            }
+            project.primary[index].look = look
+            project.primary[index].lookStrength = 0.65
+            project.primary[index].fade = min(0.24, project.primary[index].length * 0.12)
+        }
+    }
+}
+
 // 240,000 ticks represent whole frames at all four supported export rates.
 let timelineScale: CMTimeScale = 240_000
 func timelineTime(_ seconds: Double) -> CMTime {
@@ -54,11 +110,33 @@ struct Clip: Identifiable, Codable, Equatable {
     var exposure: Double?
     var contrast: Double?
     var saturation: Double?
+    var mask: ClipMask?
+    var look: ClipLook?
+    var lookStrength: Double?
+    var blend: LayerBlend?
+    var chromaColor: ChromaColor?
+    var chromaStrength: Double?
+    var isolatePerson: Bool?
+    var stabilization: [MotionSample]?
+    var tracking: [MotionSample]?
+    var stabilizationStrength: Double?
+    var trackingStrength: Double?
     var aiStrength: Double?
     var sourceFPS: Float?
     var isDialogue: Bool?
     var motion: [MotionKey]?
     var length: Double { (sourceEnd - sourceStart) / speed }
+
+    func correction(_ samples: [MotionSample]?, at time: Double) -> CGPoint {
+        guard let samples, let first = samples.first, let last = samples.last else { return .zero }
+        if time <= first.time { return CGPoint(x: first.x, y: first.y) }
+        if time >= last.time { return CGPoint(x: last.x, y: last.y) }
+        guard let index = samples.firstIndex(where: { $0.time >= time }), index > 0 else { return .zero }
+        let a = samples[index - 1]
+        let b = samples[index]
+        let ratio = (time - a.time) / max(0.0001, b.time - a.time)
+        return CGPoint(x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio)
+    }
 
     func motion(at time: Double) -> MotionKey {
         let fallback = MotionKey(sourceTime: time, x: x, y: y, zoom: zoom, opacity: opacity)
@@ -131,6 +209,25 @@ struct EditProject: Identifiable, Codable, Equatable {
     func offset(of id: UUID) -> Double? {
         guard let index = primary.firstIndex(where: { $0.id == id }) else { return nil }
         return primary.prefix(index).reduce(0) { $0 + $1.length }
+    }
+
+    func subtitleFile() -> String {
+        let visible = captions.compactMap { caption -> (Double, Double, String)? in
+            guard let clip = primary.first(where: { $0.id == caption.clipID }), let offset = offset(of: clip.id) else { return nil }
+            let start = max(caption.start, clip.sourceStart)
+            let end = min(caption.end, clip.sourceEnd)
+            guard end > start else { return nil }
+            return (offset + (start - clip.sourceStart) / clip.speed,
+                    offset + (end - clip.sourceStart) / clip.speed, caption.text)
+        }.sorted { $0.0 < $1.0 }
+        func timestamp(_ seconds: Double) -> String {
+            let milliseconds = Int((seconds * 1000).rounded())
+            return String(format: "%02d:%02d:%02d,%03d", milliseconds / 3_600_000,
+                          milliseconds / 60_000 % 60, milliseconds / 1000 % 60, milliseconds % 1000)
+        }
+        return visible.enumerated().map { index, line in
+            "\(index + 1)\n\(timestamp(line.0)) --> \(timestamp(line.1))\n\(line.2)\n"
+        }.joined(separator: "\n")
     }
 
     mutating func split(_ id: UUID, at time: Double) {

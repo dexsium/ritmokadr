@@ -209,6 +209,7 @@ private enum Lane: String { case video = "Видео", overlay = "Наложен
 
 private enum EditingTool: String {
     case edit = "Монтаж", audio = "Звук", text = "Текст", frame = "Кадр", color = "Цвет", quality = "Качество"
+    case effects = "Эффекты", mask = "Маска", motion = "Движение", templates = "Шаблоны"
 
     var icon: String {
         switch self {
@@ -218,6 +219,10 @@ private enum EditingTool: String {
         case .frame: "crop"
         case .color: "circle.lefthalf.filled"
         case .quality: "wand.and.stars"
+        case .effects: "sparkles.rectangle.stack"
+        case .mask: "circle.dashed.inset.filled"
+        case .motion: "viewfinder"
+        case .templates: "rectangle.grid.1x2"
         }
     }
 }
@@ -252,6 +257,9 @@ struct Editor: View {
     @State private var dragging: UUID?
     @State private var tool: EditingTool?
     @State private var fullscreenPreview = false
+    @State private var trackingTarget: Clip?
+    @State private var analysisTask: Task<Void, Never>?
+    @State private var subtitleExport: URL?
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -302,6 +310,12 @@ struct Editor: View {
         }
         .sheet(isPresented: $showingExportSettings) {
             exportSettings
+        }
+        .sheet(item: $trackingTarget) { clip in
+            TrackingPicker(clip: clip, url: library.media.appendingPathComponent(clip.file)) { region in
+                trackingTarget = nil
+                analyze(clip, region: region)
+            }
         }
         .fullScreenCover(isPresented: $fullscreenPreview) {
             ZStack(alignment: .topTrailing) {
@@ -373,7 +387,7 @@ struct Editor: View {
                 fileAction("Музыка", .audio)
             } label: { toolLabel("Добавить", icon: "plus", selected: false) }
                 .disabled(busy != nil)
-            ForEach([EditingTool.edit, .audio, .text, .frame, .color, .quality], id: \.self) { item in
+            ForEach([EditingTool.edit, .audio, .text, .effects, .mask, .motion, .frame, .color, .quality, .templates], id: \.self) { item in
                 Button {
                     tool = tool == item ? nil : item
                 } label: { toolLabel(item.rawValue, icon: item.icon, selected: tool == item) }
@@ -431,6 +445,10 @@ struct Editor: View {
             if let caption { captionInspector(caption) }
             else if let active, project.offset(of: active.id) != nil { clipInspector(active, tool: tool) }
             else { Text("Выберите клип для титров или коснитесь строки субтитров.").foregroundStyle(.secondary) }
+            if !project.captions.isEmpty {
+                Button("Подготовить SRT", action: prepareSubtitles)
+                if let subtitleExport { ShareLink(item: subtitleExport) { Label("Поделиться SRT", systemImage: "square.and.arrow.up") } }
+            }
         case .frame:
             Picker("Формат", selection: Binding(get: { project.canvas }, set: { value in edit { $0.canvas = value } })) {
                 ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -472,6 +490,118 @@ struct Editor: View {
                 }
             } else {
                 Text("Выберите видео или фото на таймлайне.").foregroundStyle(.secondary)
+            }
+        case .effects:
+            if let clip = active, clip.kind != .audio { effectOptions(clip) }
+            else { Text("Выберите видео или фото для эффекта.").foregroundStyle(.secondary) }
+        case .mask:
+            if let clip = active, clip.kind != .audio { maskOptions(clip) }
+            else { Text("Выберите слой, к которому нужно применить маску.").foregroundStyle(.secondary) }
+        case .motion:
+            if let clip = active, clip.kind == .video { motionOptions(clip) }
+            else { Text("Выберите видеоклип для анализа движения.").foregroundStyle(.secondary) }
+        case .templates:
+            ForEach(EditTemplate.allCases, id: \.self) { template in
+                Button(template.rawValue) { edit { draft in template.apply(to: &draft) } }
+                    .disabled(project.primary.isEmpty)
+            }
+        }
+    }
+
+    private func effectOptions(_ clip: Clip) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Эффект", selection: Binding(get: { clip.look ?? .original }, set: { set(clip.id, \.look, Optional($0)) })) {
+                ForEach(ClipLook.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if clip.look != nil && clip.look != .original {
+                control("Сила эффекта", clip.lookStrength ?? 0.65, 0...1) { set(clip.id, \.lookStrength, Optional($0)) }
+            }
+            if project.overlays.contains(where: { $0.id == clip.id }) {
+                Picker("Смешивание", selection: Binding(get: { clip.blend ?? .normal }, set: { set(clip.id, \.blend, Optional($0)) })) {
+                    ForEach(LayerBlend.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func maskOptions(_ clip: Clip) -> some View {
+        Picker("Форма", selection: Binding(get: { clip.mask?.shape }, set: { shape in
+            if let shape { changeMask(clip) { $0.shape = shape } }
+            else { set(clip.id, \.mask, nil) }
+        })) {
+            Text("Без маски").tag(nil as MaskShape?)
+            ForEach(MaskShape.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+        }
+        if let mask = clip.mask {
+            if mask.shape != .split {
+                control("Ширина", mask.width, 0.05...1.5) { value in changeMask(clip) { $0.width = value } }
+                control("Высота", mask.height, 0.05...1.5) { value in changeMask(clip) { $0.height = value } }
+                control("Сдвиг по X", mask.x, -0.5...0.5) { value in changeMask(clip) { $0.x = value } }
+            }
+            control("Сдвиг по Y", mask.y, -0.5...0.5) { value in changeMask(clip) { $0.y = value } }
+            control("Растушёвка", mask.feather, 0...0.2) { value in changeMask(clip) { $0.feather = value } }
+            Toggle("Инверсия", isOn: Binding(get: { mask.inverted }, set: { value in changeMask(clip) { $0.inverted = value } }))
+        }
+        Picker("Хромакей", selection: Binding(get: { clip.chromaColor }, set: { set(clip.id, \.chromaColor, $0) })) {
+            Text("Выкл.").tag(nil as ChromaColor?)
+            ForEach(ChromaColor.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+        }
+        if clip.chromaColor != nil {
+            control("Чувствительность", clip.chromaStrength ?? 0.5, 0...1) { set(clip.id, \.chromaStrength, Optional($0)) }
+        }
+        if clip.kind == .video {
+            Toggle("Оставить человека", isOn: Binding(get: { clip.isolatePerson == true }, set: {
+                set(clip.id, \.isolatePerson, Optional($0))
+            }))
+        }
+    }
+
+    private func changeMask(_ clip: Clip, _ modify: (inout ClipMask) -> Void) {
+        var mask = active?.id == clip.id ? active?.mask ?? ClipMask() : clip.mask ?? ClipMask()
+        modify(&mask)
+        set(clip.id, \.mask, Optional(mask))
+    }
+
+    @ViewBuilder private func motionOptions(_ clip: Clip) -> some View {
+        Button("Стабилизировать") { analyze(clip, region: nil) }.disabled(busy != nil)
+        if clip.stabilization != nil {
+            control("Сила стабилизации", clip.stabilizationStrength ?? 0.7, 0...1) { set(clip.id, \.stabilizationStrength, Optional($0)) }
+        }
+        Button("Выбрать объект для трекинга") { trackingTarget = clip }.disabled(busy != nil)
+        if clip.tracking != nil {
+            control("Сила автокадрирования", clip.trackingStrength ?? 0.65, 0...1) { set(clip.id, \.trackingStrength, Optional($0)) }
+        }
+        if analysisTask != nil {
+            Button("Отменить анализ", role: .cancel) { analysisTask?.cancel() }
+        }
+    }
+
+    private func analyze(_ clip: Clip, region: CGRect?) {
+        guard busy == nil else { return }
+        let url = library.media.appendingPathComponent(clip.file)
+        busy = region == nil ? "Анализ стабилизации" : "Трекинг объекта"
+        analysisTask = Task {
+            defer { analysisTask = nil; busy = nil }
+            do {
+                let samples: [MotionSample]
+                if let region { samples = try await MotionAnalysis.track(clip, url: url, region: region) }
+                else { samples = try await MotionAnalysis.stabilize(clip, url: url) }
+                try Task.checkCancellation()
+                guard clips.contains(where: { $0.id == clip.id && $0.file == clip.file }) else { return }
+                let sampleKey: WritableKeyPath<Clip, [MotionSample]?> = region == nil ? \.stabilization : \.tracking
+                let strengthKey: WritableKeyPath<Clip, Double?> = region == nil ? \.stabilizationStrength : \.trackingStrength
+                edit { project in
+                    if let index = project.primary.firstIndex(where: { $0.id == clip.id }) {
+                        project.primary[index][keyPath: sampleKey] = samples
+                        project.primary[index][keyPath: strengthKey] = 0.65
+                    }
+                    if let index = project.overlays.firstIndex(where: { $0.id == clip.id }) {
+                        project.overlays[index][keyPath: sampleKey] = samples
+                        project.overlays[index][keyPath: strengthKey] = 0.65
+                    }
+                }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
             }
         }
     }
@@ -845,6 +975,9 @@ struct Editor: View {
             HStack {
                 if isMain && tool == .edit {
                     Button("Разрезать") { edit { $0.split(clip.id, at: time) } }
+                    if clip.kind == .video {
+                        Button("Стоп-кадр") { freezeFrame(clip) }.disabled(busy != nil)
+                    }
                 }
                 if isMain && tool == .text {
                     Button("Английские субтитры") { transcribe(clip) }.disabled(clip.kind != .video || busy != nil)
@@ -948,6 +1081,57 @@ struct Editor: View {
         selectedMarker = nil
         selectedCaption = line.id
         tool = .text
+    }
+
+    private func prepareSubtitles() {
+        let content = project.subtitleFile()
+        guard !content.isEmpty else { error = "На видимом отрезке нет субтитров."; return }
+        let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let url = folder.appendingPathComponent("Ritmokadr.srt")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            subtitleExport = url
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func freezeFrame(_ clip: Clip) {
+        guard let offset = project.offset(of: clip.id) else { return }
+        let sourceTime = min(clip.sourceEnd - 0.02, cursorSourceTime(clip))
+        let insertAt = min(offset + clip.length, max(offset, time))
+        let source = library.media.appendingPathComponent(clip.file)
+        Task {
+            await run("Создание стоп-кадра") {
+                let frame = try await MotionAnalysis.image(clip, url: source, at: sourceTime)
+                guard let png = UIImage(cgImage: frame).pngData() else { throw EditError.message("Не удалось сохранить кадр.") }
+                let name = UUID().uuidString + ".png"
+                try png.write(to: library.media.appendingPathComponent(name), options: .atomic)
+                var still = clip
+                still.id = UUID()
+                still.file = name
+                still.name = "Стоп-кадр"
+                still.kind = .image
+                still.sourceLength = 2
+                still.sourceStart = 0
+                still.sourceEnd = 2
+                still.speed = 1
+                still.motion = nil
+                still.stabilization = nil
+                still.stabilizationStrength = nil
+                still.tracking = nil
+                still.trackingStrength = nil
+                edit { project in
+                    guard let index = project.primary.firstIndex(where: { $0.id == clip.id }) else { return }
+                    if insertAt - offset < 0.04 {
+                        project.primary.insert(still, at: index)
+                    } else {
+                        project.split(clip.id, at: insertAt)
+                        project.primary.insert(still, at: index + 1)
+                    }
+                }
+                selected = still.id
+            }
+        }
     }
 
     @ViewBuilder private func captionInspector(_ line: Caption) -> some View {
@@ -1328,6 +1512,53 @@ private struct CenteredTimeline<Tracks: View>: View {
         }
         .onChange(of: scale) { _, scale in
             if !tracking { scroll.scrollTo(x: time * scale) }
+        }
+    }
+}
+
+private struct TrackingPicker: View {
+    let clip: Clip
+    let url: URL
+    let apply: (CGRect) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: CGImage?
+    @State private var failure: String?
+    @State private var box = CGRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4)
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if let image {
+                    GeometryReader { proxy in
+                        let scale = min(proxy.size.width / CGFloat(image.width), proxy.size.height / CGFloat(image.height))
+                        let view = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+                        ZStack(alignment: .topLeading) {
+                            Image(uiImage: UIImage(cgImage: image)).resizable().frame(width: view.width, height: view.height)
+                            Rectangle().strokeBorder(accent, lineWidth: 3)
+                                .frame(width: box.width * view.width, height: box.height * view.height)
+                                .offset(x: box.minX * view.width, y: box.minY * view.height)
+                                .allowsHitTesting(false)
+                        }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 3).onChanged {
+                            let x1 = max(0, min(1, $0.startLocation.x / view.width))
+                            let y1 = max(0, min(1, $0.startLocation.y / view.height))
+                            let x2 = max(0, min(1, $0.location.x / view.width))
+                            let y2 = max(0, min(1, $0.location.y / view.height))
+                            box = CGRect(x: min(x1, x2), y: min(y1, y2), width: abs(x1 - x2), height: abs(y1 - y2))
+                        }).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    Text("Обведите объект на первом кадре клипа.").font(.footnote).foregroundStyle(.secondary)
+                    Button("Начать трекинг") {
+                        apply(CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height))
+                    }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+                        .disabled(box.width < 0.04 || box.height < 0.04)
+                } else if let failure {
+                    Text(failure).foregroundStyle(.secondary)
+                } else { ProgressView("Подготовка кадра") }
+            }.padding(16).navigationTitle("Трекинг объекта").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
+        }.task {
+            do { image = try await MotionAnalysis.image(clip, url: url, at: clip.sourceStart) }
+            catch { failure = error.localizedDescription }
         }
     }
 }
