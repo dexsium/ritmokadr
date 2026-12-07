@@ -428,7 +428,7 @@ final class SuperResolution {
         let paddedHeight = (height - 1) / step * step + tile
         let paddedBounds = CGRect(x: 0, y: 0, width: paddedWidth, height: paddedHeight)
         let padded = try pixelBuffer(width: paddedWidth, height: paddedHeight)
-        let shifted = source.transformed(by: CGAffineTransform(translationX: halo, y: halo))
+        let shifted = source.transformed(by: CGAffineTransform(translationX: CGFloat(halo), y: CGFloat(halo)))
         context.render(shifted, to: padded, bounds: paddedBounds, colorSpace: rgb)
         let tileBuffer = try pixelBuffer(width: tile, height: tile)
         let features = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: tileBuffer)])
@@ -669,7 +669,8 @@ final class SuperResolution {
         }
         defer { CVPixelBufferUnlockBaseAddress(padded, .readOnly) }
         for (x, y) in [(0, 0), (8, 8), (20, 12)] {
-            let previous = source.transformed(by: CGAffineTransform(translationX: 2 - x, y: 2 - y)).cropped(to: bounds)
+            let shift = CGAffineTransform(translationX: CGFloat(2 - x), y: CGFloat(2 - y))
+            let previous = source.transformed(by: shift).cropped(to: bounds)
             context.render(previous, to: reference, bounds: bounds, colorSpace: rgb)
             try Self.copyInferenceTile(from: padded, x: x, y: y, to: result)
             guard try pixels(reference) == pixels(result) else {
