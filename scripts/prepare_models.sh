@@ -27,21 +27,23 @@ video_revision="7bc566a63a11ae63f71b90d57f3c4280802ce444"
 video_package="PiperSR_2x_video_720p.mlpackage"
 for path in Manifest.json Data/com.apple.CoreML/model.mlmodel Data/com.apple.CoreML/weights/weight.bin; do
     mkdir -p "Models/$video_package/$(dirname "$path")"
-    curl --fail --location --retry 3 "https://huggingface.co/ModelPiper/PiperSR-2x/resolve/$video_revision/$video_package/$path" +        -o "Models/$video_package/$path"
+    url="https://huggingface.co/ModelPiper/PiperSR-2x/resolve/$video_revision/$video_package/$path"
+    curl --fail --silent --show-error --location --retry 3 --output "Models/$video_package/$path" "$url"
 done
 python - "$video_package" <<'PY'
 import sys
 import coremltools as ct
 import numpy as np
+from coremltools.proto.FeatureTypes_pb2 import ArrayFeatureType
 
 model = ct.models.MLModel("Models/" + sys.argv[1], compute_units=ct.ComputeUnit.CPU_ONLY)
 feature = model.get_spec().description.input[0]
-dtype = feature.type.multiArrayType.DataType.Name(feature.type.multiArrayType.dataType)
-frame = np.full((1, 3, 720, 1280), 0.4, dtype=np.float16 if dtype == "FLOAT16" else np.float32)
+dtype = feature.type.multiArrayType.dataType
+frame = np.full((1, 3, 720, 1280), 0.4, dtype=np.float16 if dtype == ArrayFeatureType.FLOAT16 else np.float32)
 result = model.predict({"input": frame})["clip_0"]
 assert result.shape == (1, 3, 1440, 2560), result.shape
 assert np.isfinite(result).all() and result.max() > 0.05
-print(f"PiperSR video verified: {frame.shape} -> {result.shape}, {dtype}")
+print(f"PiperSR video verified: {frame.shape} -> {result.shape}, {frame.dtype}")
 PY
 {
     printf '%s\n\n' 'Real-ESRGAN x2plus and general-x4v3. Source and official release weights by the Real-ESRGAN authors. Converted to Core ML for Ritmokadr.'
