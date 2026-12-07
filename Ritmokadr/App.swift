@@ -352,15 +352,14 @@ struct Editor: View {
     private var exporting: Bool { exporter.projectID == project.id && exporter.running }
     private var exported: URL? { exporter.projectID == project.id ? exporter.result : nil }
 
-    var body: some View {
+    private var editorContent: some View {
         VStack(spacing: 0) {
             preview
             transport.padding(.horizontal, 14).padding(.vertical, 5)
             if !project.primary.isEmpty {
                 previewDivider
                 timelineShortcuts
-                ScrollView(.vertical) { timeline }
-                    .frame(height: min(250, max(106, timelineHeight - timelineResize)))
+                timelineViewport
             }
             statusPanel
             if let tool {
@@ -386,6 +385,15 @@ struct Editor: View {
                     .disabled(project.primary.isEmpty || (exporter.running && !exporting))
             }
         }
+    }
+
+    private var timelineViewport: some View {
+        let height: CGFloat = min(250, max(106, timelineHeight - timelineResize))
+        return ScrollView(.vertical) { timeline }.frame(height: height)
+    }
+
+    var body: some View {
+        editorContent
         .sheet(isPresented: $showingExport) {
             exportSheet
         }
