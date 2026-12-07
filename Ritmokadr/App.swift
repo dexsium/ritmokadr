@@ -150,6 +150,20 @@ private struct Thumbnail: View {
 
 private enum Lane: String { case video = "Видео", overlay = "Наложение", audio = "Звук" }
 
+private enum EditingTool: String {
+    case edit = "Монтаж", audio = "Звук", text = "Текст", frame = "Кадр", quality = "Качество"
+
+    var icon: String {
+        switch self {
+        case .edit: "scissors"
+        case .audio: "waveform"
+        case .text: "captions.bubble"
+        case .frame: "crop"
+        case .quality: "wand.and.stars"
+        }
+    }
+}
+
 struct Editor: View {
     @State private var project: EditProject
     @ObservedObject private var library: Library
@@ -162,6 +176,7 @@ struct Editor: View {
     @State private var undo: [EditProject] = []
     @State private var redo: [EditProject] = []
     @State private var photos: [PhotosPickerItem] = []
+    @State private var selectingPhotos = false
     @State private var importing = false
     @State private var replacing: UUID?
     @State private var lane: Lane = .video
@@ -176,6 +191,7 @@ struct Editor: View {
     @State private var exported: URL?
     @State private var saved = false
     @State private var dragging: UUID?
+    @State private var tool: EditingTool?
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -189,39 +205,18 @@ struct Editor: View {
     private var scale: Double { min(280, max(14, pointsPerSecond * magnification)) }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 0) {
             preview
-            transport.padding(.horizontal, 12)
-            if !project.primary.isEmpty { timeline }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let marker { markerInspector(marker) }
-                    if let caption { captionInspector(caption) }
-                    if let active { clipInspector(active) }
-                    if !project.audio.isEmpty && !project.captions.isEmpty {
-                        Toggle("Приглушать музыку во время субтитров", isOn: Binding(
-                            get: { project.duckMusic == true }, set: { value in edit { $0.duckMusic = value } }
-                        ))
-                    }
-                    if let busy { ProgressView(busy) }
-                    if SuperResolution.available && profile == .main10SDR && !project.primary.isEmpty {
-                        control("Улучшить до 4K · весь проект", project.projectAI ?? 0, 0...1) { value in edit { $0.projectAI = value } }
-                    }
-                    if exportTask != nil {
-                        ProgressView(value: progress)
-                        Button("Отменить экспорт") { exportTask?.cancel() }
-                    }
-                    if let exported {
-                        HStack {
-                            Button(saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
-                                Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); saved = true } }
-                            }.disabled(saved || busy != nil)
-                            ShareLink(item: exported)
-                        }.buttonStyle(.bordered)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            }.background(surface, in: RoundedRectangle(cornerRadius: 14)).padding(.horizontal, 10)
+            transport.padding(.horizontal, 14).padding(.vertical, 5)
+            if !project.primary.isEmpty {
+                ScrollView(.vertical) { timeline }.fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: 205).padding(.vertical, 6)
+            }
+            if let tool { settingsPanel(tool) }
+            statusPanel
+            toolShelf
         }
+        .background(Color(red: 0.06, green: 0.07, blue: 0.09))
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -244,34 +239,14 @@ struct Editor: View {
                     }
                 }.disabled(project.primary.isEmpty || exportTask != nil)
             }
-            ToolbarItem(placement: .bottomBar) {
-                Menu("Файлы", systemImage: "folder") {
-                    fileAction("Добавить на монтаж", .video)
-                    fileAction("Добавить наложение", .overlay)
-                    fileAction("Добавить музыку", .audio)
-                }.disabled(busy != nil)
-            }
-            ToolbarItem(placement: .bottomBar) {
-                PhotosPicker(selection: $photos, maxSelectionCount: 20, matching: .any(of: [.videos, .images])) {
-                    Label("Фото", systemImage: "photo.on.rectangle")
-                }.disabled(busy != nil)
-            }
-            ToolbarItem(placement: .bottomBar) {
-                Menu("Кадр", systemImage: "aspectratio") {
-                    Picker("Формат", selection: Binding(get: { project.canvas }, set: { value in edit { $0.canvas = value } })) {
-                        ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit { $0.fps = value } })) {
-                        ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
-                    }
-                }
-            }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio], allowsMultipleSelection: replacing == nil) { result in
             let target = replacing
             replacing = nil
             Task { await run("Импорт") { try await importFiles(result.get(), lane: lane, replacing: target) } }
         }
+        .photosPicker(isPresented: $selectingPhotos, selection: $photos, maxSelectionCount: 20,
+                      matching: .any(of: [.videos, .images]))
         .onChange(of: photos) { _, items in
             guard !items.isEmpty else { return }
             Task {
@@ -305,6 +280,115 @@ struct Editor: View {
         } message: { Text(error ?? "") }
     }
 
+    private var toolShelf: some View {
+        HStack(spacing: 2) {
+            Menu {
+                Button { selectingPhotos = true } label: {
+                    Label("Медиатека", systemImage: "photo.on.rectangle")
+                }
+                fileAction("Видео или фото из «Файлов»", .video)
+                fileAction("Наложение", .overlay)
+                fileAction("Музыка", .audio)
+            } label: { toolLabel("Добавить", icon: "plus", selected: false) }
+                .disabled(busy != nil)
+            ForEach([EditingTool.edit, .audio, .text, .frame, .quality], id: \.self) { item in
+                Button {
+                    tool = tool == item ? nil : item
+                } label: { toolLabel(item.rawValue, icon: item.icon, selected: tool == item) }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(tool == item ? .isSelected : [])
+            }
+        }.padding(.horizontal, 8).padding(.vertical, 7).background(surface)
+    }
+
+    private func toolLabel(_ title: String, icon: String, selected: Bool) -> some View {
+        VStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+            Text(title).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+        }.frame(maxWidth: .infinity, minHeight: 46)
+            .foregroundStyle(selected ? .black : .primary)
+            .background(selected ? accent : .clear, in: RoundedRectangle(cornerRadius: 11))
+    }
+
+    private func settingsPanel(_ tool: EditingTool) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(tool.rawValue).font(.subheadline.bold())
+                if let active {
+                    Text(active.name).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { self.tool = nil } label: {
+                    Image(systemName: "chevron.down").frame(width: 42, height: 36)
+                }.accessibilityLabel("Свернуть инструменты")
+            }.padding(.leading, 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    toolOptions(tool)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }.frame(height: 126)
+        }.background(surface, in: RoundedRectangle(cornerRadius: 14)).padding(.horizontal, 8).padding(.bottom, 6)
+    }
+
+    @ViewBuilder private func toolOptions(_ tool: EditingTool) -> some View {
+        switch tool {
+        case .edit:
+            if let marker { markerInspector(marker) }
+            else if let active { clipInspector(active, tool: tool) }
+            else { Text("Выберите клип или метку на таймлайне.").foregroundStyle(.secondary) }
+        case .audio:
+            fileAction("Добавить аудиофайл", .audio)
+            if let active { clipInspector(active, tool: tool) }
+            if !project.audio.isEmpty && !project.captions.isEmpty {
+                Toggle("Приглушать музыку во время субтитров", isOn: Binding(
+                    get: { project.duckMusic == true }, set: { value in edit { $0.duckMusic = value } }
+                ))
+            }
+        case .text:
+            if let caption { captionInspector(caption) }
+            else if let active, project.offset(of: active.id) != nil { clipInspector(active, tool: tool) }
+            else { Text("Выберите клип для титров или коснитесь строки субтитров.").foregroundStyle(.secondary) }
+        case .frame:
+            Picker("Формат", selection: Binding(get: { project.canvas }, set: { value in edit { $0.canvas = value } })) {
+                ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit { $0.fps = value } })) {
+                ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
+            }
+            if let active { clipInspector(active, tool: tool) }
+            else if !SuperResolution.available || project.primary.isEmpty {
+                Text("Выберите клип, чтобы настроить улучшение.").foregroundStyle(.secondary)
+            }
+        case .quality:
+            if SuperResolution.available && !project.primary.isEmpty {
+                if profile != .main10SDR {
+                    Button("Переключить на 4K SDR для ИИ") { profile = .main10SDR }
+                } else {
+                    control("Улучшить до 4K · весь проект", project.projectAI ?? 0, 0...1) { value in edit { $0.projectAI = value } }
+                }
+            }
+            if let active { clipInspector(active, tool: tool) }
+        }
+    }
+
+    @ViewBuilder private var statusPanel: some View {
+        if let busy { ProgressView(busy).font(.caption).padding(6) }
+        if exportTask != nil {
+            HStack {
+                ProgressView(value: progress)
+                Button("Отменить экспорт") { exportTask?.cancel() }
+            }.padding(9)
+        }
+        if let exported {
+            HStack {
+                Button(saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
+                    Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); saved = true } }
+                }.disabled(saved || busy != nil)
+                ShareLink(item: exported)
+            }.buttonStyle(.bordered).padding(6)
+        }
+    }
+
     private var preview: some View {
         ZStack(alignment: .top) {
             if project.primary.isEmpty {
@@ -317,7 +401,7 @@ struct Editor: View {
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
                 }
             }
-        }.frame(height: 270).frame(maxWidth: .infinity).background(.black)
+        }.frame(minHeight: 115, maxHeight: .infinity).frame(maxWidth: .infinity).background(.black)
     }
 
     private var transport: some View {
@@ -332,7 +416,7 @@ struct Editor: View {
             Button {
                 let marker = Marker(time: time)
                 edit { $0.markers.append(marker) }
-                selectedMarker = marker.id; selectedCaption = nil; selected = nil
+            selectedMarker = marker.id; selectedCaption = nil; selected = nil; tool = .edit
             } label: { Image(systemName: "diamond") }
             .disabled(project.primary.isEmpty).accessibilityLabel("Добавить метку")
             Button { seek(time - 1 / Double(project.fps)) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
@@ -362,7 +446,7 @@ struct Editor: View {
                         ForEach(project.captions) { line in
                             if let clip = project.primary.first(where: { $0.id == line.clipID }),
                                let offset = project.offset(of: clip.id), line.end > clip.sourceStart, line.start < clip.sourceEnd {
-                                Button { selectedCaption = line.id; selectedMarker = nil; selected = nil } label: {
+                        Button { selectedCaption = line.id; selectedMarker = nil; selected = nil; tool = .text } label: {
                                     Text(line.text).font(.caption2).lineLimit(1).frame(
                                         width: max(8, (min(line.end, clip.sourceEnd) - max(line.start, clip.sourceStart)) / clip.speed * scale),
                                         height: 24).background(.brown, in: RoundedRectangle(cornerRadius: 4))
@@ -375,7 +459,7 @@ struct Editor: View {
                     Color.clear
                     ForEach(project.markers) { marker in
                         Button {
-                            selectedMarker = marker.id; selectedCaption = nil; selected = nil; seek(marker.time)
+                            selectedMarker = marker.id; selectedCaption = nil; selected = nil; tool = .edit; seek(marker.time)
                         } label: {
                             Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(marker.detected ? accent : .orange)
                         }.buttonStyle(.plain).offset(x: marker.time * scale)
@@ -401,6 +485,9 @@ struct Editor: View {
                     let width = max(4, min(clip.length, project.duration - position) * scale)
                     Button {
                         selected = clip.id; selectedCaption = nil; selectedMarker = nil
+                        if tool == nil || tool == .text || clip.kind == .audio {
+                            tool = clip.kind == .audio ? .audio : .edit
+                        }
                     } label: {
                         ZStack(alignment: .leading) {
                             color.opacity(0.55)
@@ -429,13 +516,14 @@ struct Editor: View {
         }.frame(height: 35).accessibilityLabel(title)
     }
 
-    @ViewBuilder private func clipInspector(_ clip: Clip) -> some View {
-        Text(clip.name).font(.headline)
+    @ViewBuilder private func clipInspector(_ clip: Clip, tool: EditingTool) -> some View {
         let isMain = project.offset(of: clip.id) != nil
         ScrollView(.horizontal) {
             HStack {
-                if isMain {
+                if isMain && tool == .edit {
                     Button("Разрезать") { edit { $0.split(clip.id, at: time) } }
+                }
+                if isMain && tool == .text {
                     Button("Английские субтитры") { transcribe(clip) }.disabled(clip.kind != .video || busy != nil)
                     Button("Добавить титр") {
                         let start = min(clip.sourceEnd - 0.04, max(clip.sourceStart, clip.sourceStart + (time - (project.offset(of: clip.id) ?? 0)) * clip.speed))
@@ -445,7 +533,7 @@ struct Editor: View {
                         selectedCaption = line.id
                     }
                 }
-                if clip.kind == .video && isMain {
+                if clip.kind == .video && isMain && tool == .audio {
                     Button("Извлечь звук") {
                         var extracted = clip
                         extracted.id = UUID()
@@ -458,25 +546,33 @@ struct Editor: View {
                         }
                     }
                 }
-                if clip.kind == .audio {
+                if clip.kind == .audio && tool == .audio {
                     Button("Найти биты") { detectBeats(clip) }.disabled(busy != nil)
                 }
-                Button("Дублировать") { duplicate(clip) }
-                Button("Заменить исходник") { replacing = clip.id; importing = true }.disabled(busy != nil)
-                Button("Удалить", role: .destructive) { delete(clip.id) }
+                if tool == .edit {
+                    Button("Дублировать") { duplicate(clip) }
+                    Button("Заменить исходник") { replacing = clip.id; importing = true }.disabled(busy != nil)
+                    Button("Удалить", role: .destructive) { delete(clip.id) }
+                }
             }.buttonStyle(.bordered)
         }
-        control("Начало источника", clip.sourceStart, 0...max(0.001, clip.sourceEnd - 0.04)) { set(clip.id, \.sourceStart, $0) }
-        control("Конец источника", clip.sourceEnd, (clip.sourceStart + 0.04)...max(clip.sourceStart + 0.041, clip.sourceLength)) { set(clip.id, \.sourceEnd, $0) }
-        if !isMain && project.duration > 0 {
-            control("Позиция", clip.position, 0...max(0.001, project.duration - 0.04)) {
-                set(clip.id, \.position, min(max(0, project.duration - 0.04), snapped($0, includeCursor: true)))
+        if tool == .edit {
+            control("Начало источника", clip.sourceStart, 0...max(0.001, clip.sourceEnd - 0.04)) { set(clip.id, \.sourceStart, $0) }
+            control("Конец источника", clip.sourceEnd, (clip.sourceStart + 0.04)...max(clip.sourceStart + 0.041, clip.sourceLength)) { set(clip.id, \.sourceEnd, $0) }
+            if !isMain && project.duration > 0 {
+                control("Позиция", clip.position, 0...max(0.001, project.duration - 0.04)) {
+                    set(clip.id, \.position, min(max(0, project.duration - 0.04), snapped($0, includeCursor: true)))
+                }
             }
+            control("Скорость", clip.speed, 0.25...4) { set(clip.id, \.speed, $0) }
         }
-        control("Скорость", clip.speed, 0.25...4) { set(clip.id, \.speed, $0) }
-        if clip.kind != .image { control("Громкость", clip.gain, 0...1) { set(clip.id, \.gain, $0) } }
-        control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
-        if clip.kind != .audio {
+        if tool == .audio && clip.kind != .image {
+            control("Громкость", clip.gain, 0...1) { set(clip.id, \.gain, $0) }
+        }
+        if tool == .edit || (tool == .audio && clip.kind == .audio) {
+            control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
+        }
+        if clip.kind != .audio && tool == .frame {
             let sourceTime = cursorSourceTime(clip)
             let motion = clip.motion(at: sourceTime)
             control("Масштаб", motion.zoom, 0.4...3) { changeMotion(clip, \.zoom, \.zoom, $0) }
@@ -493,6 +589,8 @@ struct Editor: View {
                     }
                 }
             }.buttonStyle(.bordered)
+        }
+        if clip.kind != .audio && tool == .quality {
             control("Улучшить качество · Быстро", clip.enhancement, 0...1) { set(clip.id, \.enhancement, $0) }
             if clip.kind == .video && SuperResolution.available && profile == .main10SDR {
                 control("Улучшить до 4K · клип", clip.aiStrength ?? project.projectAI ?? 0, 0...1) {
