@@ -324,12 +324,13 @@ final class SuperResolution {
     private let context: CIContext
     private let backgroundSafe: Bool
     private let matchLuma = CIColorKernel(source: """
-        kernel vec4 matchLuma(__sample original, __sample inferred, float strength) {
+        kernel vec4 matchLuma(__sample original, __sample inferred, float strength, float recovery) {
             vec3 weights = vec3(0.2126, 0.7152, 0.0722);
             float oldLuma = dot(original.rgb, weights);
             float newLuma = dot(inferred.rgb, weights);
             float guardHighlights = smoothstep(0.0, 0.14, oldLuma) * (1.0 - smoothstep(0.76, 1.0, oldLuma));
-            float shift = clamp(newLuma - oldLuma, -0.07, 0.07) * strength * guardHighlights;
+            float limit = mix(0.07, 0.16, recovery);
+            float shift = clamp(newLuma - oldLuma, -limit, limit) * strength * guardHighlights;
             vec3 result = oldLuma > 0.001 ? original.rgb * ((oldLuma + shift) / oldLuma) : original.rgb;
             return vec4(clamp(result, 0.0, 1.0), original.a);
         }
@@ -413,7 +414,8 @@ final class SuperResolution {
         let width = Int(extent.width)
         let height = Int(extent.height)
         let scene = adaptiveStrength(image, clip: clip, time: time)
-        let adjusted = scene.strength * strength
+        let recovery = selected == .esr2 || selected == .esr4 ? strength : 0
+        let adjusted = strength * (scene.strength + recovery * (1 - scene.strength))
         let baseline = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
             .clampedToExtent().transformed(by: CGAffineTransform(scaleX: magnification, y: magnification))
         let denoised = image.clampedToExtent().applyingFilter("CINoiseReduction", parameters: [
@@ -455,7 +457,7 @@ final class SuperResolution {
         }
         guard let first = rows.first, let matchLuma else { throw EditError.message("Нет плиток Core ML.") }
         let joined = rows.dropFirst().reduce(first) { composite, row in row.composited(over: composite) }
-        guard let mixed = matchLuma.apply(extent: joined.extent, arguments: [baseline, joined, adjusted]) else {
+        guard let mixed = matchLuma.apply(extent: joined.extent, arguments: [baseline, joined, adjusted, recovery]) else {
             throw EditError.message("Не удалось объединить результат Core ML.")
         }
         return mixed.transformed(by: CGAffineTransform(scaleX: 1 / magnification, y: 1 / magnification))
@@ -590,7 +592,7 @@ final class SuperResolution {
         }
         let joined = tiles.dropFirst().reduce(first) { composite, tile in tile.composited(over: composite) }
         let enlarged = image.transformed(by: CGAffineTransform(scaleX: 2, y: 2))
-        guard let result = matchLuma.apply(extent: joined.extent, arguments: [enlarged, joined, strength]) else {
+        guard let result = matchLuma.apply(extent: joined.extent, arguments: [enlarged, joined, strength, 0.0]) else {
             throw EditError.message("Не удалось применить улучшение яркости.")
         }
         return result.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))

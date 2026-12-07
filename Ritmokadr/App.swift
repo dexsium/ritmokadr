@@ -3862,6 +3862,10 @@ private struct ComparisonPlayback: View {
     @State private var position = 0.5
     @State private var playing = false
     @State private var playbackObservation: NSKeyValueObservation?
+    @State private var itemObservation: NSKeyValueObservation?
+    @State private var failureObservation: NSObjectProtocol?
+    @State private var poster: CGImage?
+    @State private var displaying = false
 
     private var clipOffset: Double? { clip.flatMap { project.offset(of: $0.id) } }
     private var end: Double {
@@ -3892,6 +3896,11 @@ private struct ComparisonPlayback: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
         }.task {
             do {
+                let baseline = try await RenderPlan.make(project, media: directory, profile: .compact, preview: true)
+                let generator = AVAssetImageGenerator(asset: baseline.asset)
+                generator.videoComposition = baseline.video
+                generator.maximumSize = CGSize(width: 720, height: 720)
+                poster = (try? await generator.image(at: timelineTime(start)))?.image
                 let plan = try await RenderPlan.make(project, media: directory, comparison: true,
                                                      profile: profile, preview: true, comparisonSplit: split)
                 let activeLayers = plan.video.instructions.compactMap { $0 as? FrameInstruction }.flatMap(\.layers)
@@ -3903,17 +3912,32 @@ private struct ComparisonPlayback: View {
                 }
                 let item = plan.playerItem()
                 item.forwardPlaybackEndTime = timelineTime(end)
-                player.replaceCurrentItem(with: item)
                 playbackObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { player, _ in
                     let active = player.timeControlStatus != .paused
                     DispatchQueue.main.async { playing = active }
                 }
                 renderSize = plan.video.renderSize
-                play(restart: true)
+                itemObservation = item.observe(\.status, options: [.new]) { item, _ in
+                    let status = item.status
+                    let failure = item.error?.localizedDescription
+                    DispatchQueue.main.async {
+                        if status == .readyToPlay { play(restart: true) }
+                        if status == .failed { issue = failure ?? "Не удалось открыть сравнение." }
+                    }
+                }
+                failureObservation = NotificationCenter.default.addObserver(
+                    forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+                ) { notification in
+                    let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                    DispatchQueue.main.async { issue = failure?.localizedDescription ?? "Не удалось воспроизвести сравнение." }
+                }
+                player.replaceCurrentItem(with: item)
             } catch { issue = error.localizedDescription }
         }
         .onDisappear {
             playbackObservation = nil
+            itemObservation = nil
+            if let failureObservation { NotificationCenter.default.removeObserver(failureObservation) }
             player.pause()
         }
     }
@@ -3926,7 +3950,15 @@ private struct ComparisonPlayback: View {
             let width = canvas.width * fit
             let height = canvas.height * fit
             ZStack {
-                PlayerSurface(player: player)
+                PlayerSurface(player: player, ready: { displaying = true })
+                if !displaying {
+                    if let poster {
+                        Image(uiImage: UIImage(cgImage: poster)).resizable().scaledToFit()
+                            .frame(width: width, height: height)
+                    }
+                    ProgressView("Обработка первого кадра").padding(12)
+                        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+                }
                 ZStack {
                     HStack {
                         Text("До")

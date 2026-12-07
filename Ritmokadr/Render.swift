@@ -768,6 +768,9 @@ struct RenderPlan {
             video.renderSize = envelope
         }
         video.frameDuration = frameDuration(project, profile: profile)
+        if comparison && video.frameDuration.seconds < 1.0 / 12 {
+            video.frameDuration = CMTime(value: 1, timescale: 12)
+        }
         video.colorPrimaries = color.primaries
         video.colorTransferFunction = color.transfer
         video.colorYCbCrMatrix = color.matrix
