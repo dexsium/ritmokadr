@@ -1,0 +1,424 @@
+import AVFoundation
+import CoreImage
+import Photos
+import UIKit
+
+enum OutputProfile: String, CaseIterable {
+    case compatible = "1080p H.264 · SDR"
+    case main10SDR = "4K HEVC Main10 · SDR"
+    case main10HDR = "4K HEVC Main10 · HDR источника"
+}
+
+enum VideoColor {
+    case sdr, hlg, pq
+
+    var primaries: String { self == .sdr ? AVVideoColorPrimaries_ITU_R_709_2 : AVVideoColorPrimaries_ITU_R_2020 }
+    var matrix: String { self == .sdr ? AVVideoYCbCrMatrix_ITU_R_709_2 : AVVideoYCbCrMatrix_ITU_R_2020 }
+    var transfer: String {
+        switch self {
+        case .sdr: AVVideoTransferFunction_ITU_R_709_2
+        case .hlg: AVVideoTransferFunction_ITU_R_2100_HLG
+        case .pq: AVVideoTransferFunction_SMPTE_ST_2084_PQ
+        }
+    }
+
+    var space: CGColorSpace {
+        switch self {
+        case .sdr: CGColorSpace(name: CGColorSpace.itur_709)!
+        case .hlg: CGColorSpace(name: CGColorSpace.itur_2100_HLG)!
+        case .pq: CGColorSpace(name: CGColorSpace.itur_2100_PQ)!
+        }
+    }
+
+    static func detect(_ track: AVAssetTrack) async throws -> Self {
+        for description in try await track.load(.formatDescriptions) {
+            let value = CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+            if value == AVVideoTransferFunction_ITU_R_2100_HLG { return .hlg }
+            if value == AVVideoTransferFunction_SMPTE_ST_2084_PQ { return .pq }
+        }
+        return .sdr
+    }
+}
+
+enum EditError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self { case .message(let text): text }
+    }
+}
+
+struct FrameLayer {
+    let track: CMPersistentTrackID?
+    let still: CIImage?
+    let clip: Clip
+    let transform: CGAffineTransform
+    let primary: Bool
+    var aiStrength: Double = 0
+}
+
+final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @unchecked Sendable {
+    let timeRange: CMTimeRange
+    let enablePostProcessing = false
+    let containsTweening = true
+    let passthroughTrackID = kCMPersistentTrackID_Invalid
+    let requiredSourceTrackIDs: [NSValue]?
+    let requiredSourceSampleDataTrackIDs: [NSNumber] = []
+    let layers: [FrameLayer]
+    let captions: [Caption]
+    let offset: Double
+    let comparison: Bool
+    let profile: OutputProfile
+    let color: VideoColor
+    let projectSize: CGSize
+
+    init(range: CMTimeRange, layers: [FrameLayer], captions: [Caption], offset: Double, comparison: Bool,
+         profile: OutputProfile, color: VideoColor, projectSize: CGSize) {
+        self.timeRange = range
+        self.layers = layers
+        self.captions = captions
+        self.offset = offset
+        self.comparison = comparison
+        self.profile = profile
+        self.color = color
+        self.projectSize = projectSize
+        requiredSourceTrackIDs = layers.compactMap { $0.track.map { NSNumber(value: $0) } }
+    }
+}
+
+class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
+    private let context = CIContext(options: [
+        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
+        .workingFormat: NSNumber(value: CIFormat.RGBAh.rawValue)
+    ])
+    private let queue = DispatchQueue(label: "Ritmokadr.frames")
+    var pixelFormat: OSType { kCVPixelFormatType_32BGRA }
+    var supportsHDRSourceFrames: Bool { false }
+    var supportsWideColorSourceFrames: Bool { supportsHDRSourceFrames }
+    var sourcePixelBufferAttributes: [String: any Sendable]? {
+        [kCVPixelBufferPixelFormatTypeKey as String: [pixelFormat]]
+    }
+    var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        [kCVPixelBufferPixelFormatTypeKey as String: [pixelFormat]]
+    }
+    private let titleCache = NSCache<NSString, CIImage>()
+    private lazy var superResolution = SuperResolution()
+    private let cancellationLock = NSLock()
+    private var generation = 0
+
+    func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+
+    func cancelAllPendingVideoCompositionRequests() {
+        cancellationLock.lock()
+        generation += 1
+        cancellationLock.unlock()
+    }
+
+    private func currentGeneration() -> Int {
+        cancellationLock.lock()
+        defer { cancellationLock.unlock() }
+        return generation
+    }
+
+    func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+        let started = currentGeneration()
+        queue.async {
+            autoreleasepool {
+                guard started == self.currentGeneration() else { request.finishCancelledRequest(); return }
+                guard let instruction = request.videoCompositionInstruction as? FrameInstruction,
+                      let output = request.renderContext.newPixelBuffer() else {
+                    request.finish(with: EditError.message("Не удалось создать кадр."))
+                    return
+                }
+                let outputBounds = CGRect(origin: .zero, size: request.renderContext.size)
+                let fit = min(outputBounds.width / instruction.projectSize.width, outputBounds.height / instruction.projectSize.height)
+                let width = instruction.projectSize.width * fit
+                let height = instruction.projectSize.height * fit
+                let canvas = CGRect(x: (outputBounds.width - width) / 2, y: (outputBounds.height - height) / 2,
+                                    width: width, height: height)
+                let localTime = request.compositionTime.seconds - instruction.offset
+                var frame = CIImage(color: .black).cropped(to: outputBounds)
+                for layer in instruction.layers {
+                    let source = layer.still ?? layer.track.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
+                    guard var image = source else { continue }
+                    let clip = layer.clip
+                    let elapsed = layer.primary ? localTime : request.compositionTime.seconds - clip.position
+                    let motion = clip.motion(at: clip.sourceStart + elapsed * clip.speed)
+                    image = image.transformed(by: layer.transform)
+                    image = image.transformed(by: CGAffineTransform(rotationAngle: clip.rotation * .pi / 180))
+                    let bounds = image.extent
+                    guard bounds.width > 0, bounds.height > 0 else { continue }
+                    let horizontal = canvas.width / bounds.width
+                    let vertical = canvas.height / bounds.height
+                    let scale = (instruction.profile == .compatible ? max(horizontal, vertical) : min(horizontal, vertical)) * motion.zoom
+                    let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                        tx: canvas.midX - bounds.midX * scale + motion.x * canvas.width,
+                        ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height)
+                    let original = image.transformed(by: transform)
+                    if layer.aiStrength > 0 {
+                        do {
+                            image = try self.superResolution.apply(image, clip: clip.id, time: request.compositionTime.seconds,
+                                                                   strength: layer.aiStrength) {
+                                started != self.currentGeneration()
+                            }
+                        } catch is CancellationError {
+                            request.finishCancelledRequest()
+                            return
+                        } catch {
+                            request.finish(with: error)
+                            return
+                        }
+                    }
+                    image = image.transformed(by: transform)
+                    let strength = clip.enhancement
+                    if strength > 0 {
+                        image = image.clampedToExtent()
+                            .applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.035 * strength, "inputSharpness": 0.25])
+                            .applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.35 * strength])
+                            .cropped(to: image.extent)
+                    }
+                    if instruction.comparison && layer.primary {
+                        let half = CGRect(x: canvas.midX, y: canvas.minY, width: canvas.width / 2, height: canvas.height)
+                        image = image.cropped(to: half).composited(over: original)
+                    }
+                    var alpha = motion.opacity
+                    if clip.fade > 0 {
+                        alpha *= max(0, min(1, min(elapsed, clip.length - elapsed) / clip.fade))
+                    }
+                    image = image.applyingFilter("CIColorMatrix", parameters: [
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
+                    ])
+                    frame = image.cropped(to: canvas).composited(over: frame)
+                }
+                if let clip = instruction.layers.first?.clip {
+                    let sourceTime = clip.sourceStart + localTime * clip.speed
+                    let captions = instruction.captions.filter { $0.start <= sourceTime && sourceTime < $0.end }
+                    for caption in captions {
+                        if let title = self.title(caption, canvas: canvas) {
+                            frame = title.composited(over: frame)
+                        }
+                    }
+                }
+                CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, instruction.color.primaries as CFString, .shouldPropagate)
+                CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, instruction.color.transfer as CFString, .shouldPropagate)
+                CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, instruction.color.matrix as CFString, .shouldPropagate)
+                self.context.render(frame.cropped(to: outputBounds), to: output, bounds: outputBounds, colorSpace: instruction.color.space)
+                if started == self.currentGeneration() { request.finish(withComposedVideoFrame: output) }
+                else { request.finishCancelledRequest() }
+            }
+        }
+    }
+
+    private func title(_ caption: Caption, canvas: CGRect) -> CIImage? {
+        let key = "\(caption.id)-\(canvas.width)-\(canvas.height)" as NSString
+        if let cached = titleCache.object(forKey: key) { return cached }
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let size = caption.size * canvas.width / 1080
+        let base = UIFont.systemFont(ofSize: size, weight: .semibold)
+        let font = caption.serif
+            ? base.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: size) } ?? base
+            : base
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: UIColor.white, .strokeColor: UIColor.black,
+            .strokeWidth: -caption.outline, .paragraphStyle: style
+        ]
+        let text = NSAttributedString(string: caption.text, attributes: attributes)
+        let width = canvas.width * 0.9
+        let height = min(canvas.height * 0.55,
+                         ceil(text.boundingRect(with: CGSize(width: width, height: canvas.height),
+                                               options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height) + 12)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { _ in
+            text.draw(with: CGRect(x: 0, y: 4, width: width, height: height - 4),
+                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        }
+        let image = bitmap.cgImage.map {
+            CIImage(cgImage: $0).transformed(by: CGAffineTransform(translationX: canvas.minX + canvas.width * 0.05,
+                                                                   y: canvas.minY + min(canvas.height - height, canvas.height * caption.height)))
+        }
+        titleCache.countLimit = 32
+        if let image { titleCache.setObject(image, forKey: key) }
+        return image
+    }
+}
+
+class Main10Compositor: FrameCompositor, @unchecked Sendable {
+    override var pixelFormat: OSType { kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange }
+}
+
+final class HDRCompositor: Main10Compositor, @unchecked Sendable {
+    override var supportsHDRSourceFrames: Bool { true }
+}
+
+struct RenderPlan {
+    let asset: AVMutableComposition
+    let video: AVMutableVideoComposition
+    let audio: AVMutableAudioMix
+    let profile: OutputProfile
+    let color: VideoColor
+
+    func playerItem() -> AVPlayerItem {
+        let item = AVPlayerItem(asset: asset)
+        item.videoComposition = video
+        item.audioMix = audio
+        return item
+    }
+
+    static func make(_ project: EditProject, media: URL, comparison: Bool = false,
+                     profile: OutputProfile = .compatible, preview: Bool = false) async throws -> RenderPlan {
+        let asset = AVMutableComposition()
+        let video = AVMutableVideoComposition()
+        let audio = AVMutableAudioMix()
+        var color = VideoColor.sdr
+        if profile == .main10HDR {
+            for clip in project.primary + project.overlays where clip.kind == .video {
+                let source = AVURLAsset(url: media.appendingPathComponent(clip.file))
+                if let track = try await source.loadTracks(withMediaType: .video).first {
+                    color = try await VideoColor.detect(track)
+                    if color != .sdr { break }
+                }
+            }
+            guard color != .sdr else { throw EditError.message("В проекте нет видео с тегами HLG или PQ. Выберите 4K SDR.") }
+        }
+        switch profile {
+        case .compatible: video.customVideoCompositorClass = FrameCompositor.self
+        case .main10SDR: video.customVideoCompositorClass = Main10Compositor.self
+        case .main10HDR: video.customVideoCompositorClass = HDRCompositor.self
+        }
+        let envelope = project.canvas == .portrait ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
+        video.renderSize = profile == .compatible ? project.canvas.size
+            : preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
+        video.frameDuration = frameDuration(project, profile: profile)
+        video.colorPrimaries = color.primaries
+        video.colorTransferFunction = color.transfer
+        video.colorYCbCrMatrix = color.matrix
+        var mixes: [AVAudioMixInputParameters] = []
+        let speech: [(Double, Double)] = project.duckMusic == true ? project.captions.compactMap { line in
+            guard let clip = project.primary.first(where: { $0.id == line.clipID }), let offset = project.offset(of: clip.id),
+                  line.end > clip.sourceStart, line.start < clip.sourceEnd else { return nil }
+            return (offset + (max(line.start, clip.sourceStart) - clip.sourceStart) / clip.speed,
+                    offset + (min(line.end, clip.sourceEnd) - clip.sourceStart) / clip.speed)
+        } : []
+        func insert(_ clip: Clip, at position: Double, length: Double, primary: Bool) async throws -> FrameLayer {
+            let url = media.appendingPathComponent(clip.file)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw EditError.message("Не найден исходник «\(clip.name)». Укажите его повторно.")
+            }
+            if clip.kind == .image {
+                guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
+                    throw EditError.message("Изображение «\(clip.name)» не читается.")
+                }
+                guard primary else { return FrameLayer(track: nil, still: image, clip: clip, transform: .identity, primary: false) }
+                let clockURL = try await StillClock.shared.url()
+                let clock = AVURLAsset(url: clockURL)
+                guard let input = try await clock.loadTracks(withMediaType: .video).first,
+                      let track = asset.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                    throw EditError.message("Не удалось создать видеодорожку для фото.")
+                }
+                let clockRange = try await input.load(.timeRange)
+                let start = timelineTime(position)
+                try track.insertTimeRange(clockRange, of: input, at: start)
+                track.scaleTimeRange(CMTimeRange(start: start, duration: clockRange.duration), toDuration: timelineTime(length))
+                return FrameLayer(track: track.trackID, still: image, clip: clip, transform: .identity, primary: true)
+            }
+            let source = AVURLAsset(url: url)
+            let start = timelineTime(position)
+            let target = timelineTime(length)
+            let range = CMTimeRange(start: timelineTime(clip.sourceStart), duration: timelineTime(length * clip.speed))
+            var videoID: CMPersistentTrackID?
+            var transform = CGAffineTransform.identity
+            if clip.kind == .video {
+                guard let input = try await source.loadTracks(withMediaType: .video).first,
+                      let track = asset.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                    throw EditError.message("В «\(clip.name)» отсутствует видеодорожка.")
+                }
+                try track.insertTimeRange(range, of: input, at: start)
+                track.scaleTimeRange(CMTimeRange(start: start, duration: range.duration), toDuration: target)
+                videoID = track.trackID
+                transform = try await input.load(.preferredTransform)
+            }
+            if (primary || clip.kind == .audio), let input = try await source.loadTracks(withMediaType: .audio).first,
+               let track = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let available = CMTimeRangeGetIntersection(range, try await input.load(.timeRange))
+                if available.duration > .zero {
+                    let delay = CMTimeSubtract(available.start, range.start).seconds / clip.speed
+                    let audioStart = timelineTime(position + delay)
+                    try track.insertTimeRange(available, of: input, at: audioStart)
+                    track.scaleTimeRange(CMTimeRange(start: audioStart, duration: available.duration),
+                                         toDuration: timelineTime(available.duration.seconds / clip.speed))
+                    let mix = AVMutableAudioMixInputParameters(track: track)
+                    mix.audioTimePitchAlgorithm = .spectral
+                    let volume = Float(clip.gain)
+                    let fade = min(length / 2, clip.fade)
+                    let windows = clip.kind == .audio && clip.isDialogue != true ? speech.filter {
+                        $0.1 + 0.18 > position && $0.0 - 0.18 < position + length
+                    } : []
+                    let points = windows.flatMap { [$0.0 - 0.18, $0.0, $0.1, $0.1 + 0.18] }
+                    let tail = position + length
+                    let envelope = Set([position, position + fade, tail - fade, tail]
+                                       + points.filter { $0 > position && $0 < tail }).sorted()
+                    func volumeAt(_ time: Double) -> Float {
+                        let edge = fade > 0 ? max(0, min(1, min(time - position, tail - time) / fade)) : 1
+                        let duck = windows.map { bounds -> Double in
+                            let distance = max(0, max(bounds.0 - time, time - bounds.1))
+                            return min(1, 0.30 + 0.70 * distance / 0.18)
+                        }.min() ?? 1
+                        return volume * Float(edge * duck)
+                    }
+                    mix.setVolume(volumeAt(position), at: start)
+                    for (left, right) in zip(envelope, envelope.dropFirst()) where timelineTime(right) > timelineTime(left) {
+                        mix.setVolumeRamp(fromStartVolume: volumeAt(left), toEndVolume: volumeAt(right),
+                                          timeRange: CMTimeRange(start: timelineTime(left), end: timelineTime(right)))
+                    }
+                    mixes.append(mix)
+                }
+            }
+            let strength = clip.kind == .video && profile == .main10SDR && SuperResolution.available
+                ? (clip.aiStrength ?? project.projectAI ?? 0) : 0
+            return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary, aiStrength: strength)
+        }
+        var overlays: [(FrameLayer, Double, Double)] = []
+        for clip in project.overlays where clip.position < project.duration {
+            let end = min(project.duration, clip.position + clip.length)
+            overlays.append((try await insert(clip, at: clip.position, length: end - clip.position, primary: false), clip.position, end))
+        }
+        for clip in project.audio where clip.position < project.duration {
+            _ = try await insert(clip, at: clip.position, length: min(clip.length, project.duration - clip.position), primary: false)
+        }
+        var instructions: [FrameInstruction] = []
+        var offset = 0.0
+        for clip in project.primary {
+            try Task.checkCancellation()
+            let main = try await insert(clip, at: offset, length: clip.length, primary: true)
+            let end = offset + clip.length
+            let cuts = Set([offset, end] + overlays.flatMap { [$0.1, $0.2] }.filter { $0 > offset && $0 < end }).sorted()
+            for (start, stop) in zip(cuts, cuts.dropFirst()) {
+                let layers = [main] + overlays.filter { $0.1 <= start && $0.2 > start }.map { $0.0 }
+                let range = CMTimeRange(start: timelineTime(start), end: timelineTime(stop))
+                instructions.append(FrameInstruction(range: range, layers: layers,
+                    captions: project.captions.filter { $0.clipID == clip.id }, offset: offset, comparison: comparison,
+                    profile: profile, color: color, projectSize: project.canvas.size))
+            }
+            offset = end
+        }
+        let wanted = timelineTime(project.duration)
+        if asset.duration < wanted {
+            asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
+        }
+        video.instructions = instructions
+        audio.inputParameters = mixes
+        return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color)
+    }
+
+    private static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {
+        if profile != .compatible, project.preserveSourceFPS != false,
+           let fps = project.primary.compactMap(\.sourceFPS).first(where: { $0.isFinite && $0 >= 10 && $0 <= 120 }) {
+            for nominal in [24, 30, 60, 120] where abs(Double(fps) - Double(nominal) * 1000 / 1001) < 0.015 {
+                return CMTime(value: 1001, timescale: CMTimeScale(nominal * 1000))
+            }
+            return timelineTime(1 / Double(fps))
+        }
+        return CMTime(value: 1, timescale: CMTimeScale(project.fps))
+    }
+}

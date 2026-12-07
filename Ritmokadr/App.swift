@@ -1,0 +1,865 @@
+import AVKit
+import CoreTransferable
+import PhotosUI
+import SwiftUI
+import UniformTypeIdentifiers
+
+private let accent = Color(red: 0.79, green: 0.99, blue: 0.39)
+private let surface = Color(red: 0.10, green: 0.12, blue: 0.15)
+
+struct PhotoAsset: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.temporaryCopy(received.file)
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try Self.temporaryCopy(received.file)
+        }
+    }
+
+    private static func temporaryCopy(_ file: URL) throws -> Self {
+        let output = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(file.pathExtension)
+        try FileManager.default.copyItem(at: file, to: output)
+        return Self(url: output)
+    }
+}
+
+@main
+struct RitmokadrApp: App {
+    @StateObject private var library = Library()
+
+    var body: some Scene {
+        WindowGroup {
+            ProjectsView(library: library)
+                .preferredColorScheme(.dark)
+                .tint(accent)
+                .alert("Хранилище проектов", isPresented: Binding(
+                    get: { library.error != nil }, set: { if !$0 { library.error = nil } }
+                )) { Button("OK") {} } message: { Text(library.error ?? "") }
+        }
+    }
+}
+
+struct ProjectsView: View {
+    @ObservedObject var library: Library
+    @State private var path: [UUID] = []
+    @State private var deleting: EditProject?
+    @State private var renaming: EditProject?
+    @State private var name = ""
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("Ритмокадр").font(.system(size: 44, weight: .black, design: .rounded))
+                    Text("Проекты").font(.title2.bold()).foregroundStyle(.secondary)
+                    Button {
+                        let project = EditProject()
+                        if library.save(project) { path.append(project.id) }
+                    } label: {
+                        Label("Новый проект", systemImage: "plus.circle.fill")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 55)
+                            .background(accent, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.black)
+                    }
+                    ForEach(library.projects) { project in
+                        HStack(spacing: 12) {
+                            NavigationLink(value: project.id) {
+                                HStack {
+                                    Thumbnail(clip: project.primary.first, directory: library.media)
+                                        .frame(width: 70, height: 58).clipShape(RoundedRectangle(cornerRadius: 10))
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(project.name).font(.headline)
+                                        Text("\(stamp(project.duration)) · \(project.modified.formatted(date: .abbreviated, time: .shortened))")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }.foregroundStyle(.primary)
+                            }.buttonStyle(.plain)
+                            Menu {
+                                Button("Переименовать") { name = project.name; renaming = project }
+                                Button("Дублировать") { library.duplicate(project) }
+                                Button("Удалить", role: .destructive) { deleting = project }
+                            } label: { Image(systemName: "ellipsis.circle").font(.title2).padding(6) }
+                        }.padding(10).background(surface, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                }.padding(20)
+            }
+            .navigationDestination(for: UUID.self) { id in
+                if let project = library.projects.first(where: { $0.id == id }) {
+                    Editor(project: project, library: library)
+                }
+            }
+            .alert("Переименовать проект", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { project in
+                TextField("Название", text: $name)
+                Button("Сохранить") {
+                    let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !title.isEmpty else { return }
+                    var update = project
+                    update.name = title
+                    library.save(update)
+                }
+                Button("Отмена", role: .cancel) {}
+            }
+            .confirmationDialog("Удалить проект?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { project in
+                Button("Удалить «\(project.name)»", role: .destructive) { library.delete(project) }
+            }
+        }
+    }
+}
+
+private func stamp(_ value: Double) -> String {
+    let frames = max(0, Int(value * 100))
+    return String(format: "%02d:%02d.%02d", frames / 6000, frames / 100 % 60, frames % 100)
+}
+
+private struct Thumbnail: View {
+    let clip: Clip?
+    let directory: URL
+    @State private var image: UIImage?
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                Color.white.opacity(0.08)
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height).clipped()
+                } else {
+                    Image(systemName: "film").foregroundStyle(.secondary)
+                }
+            }
+        }.task(id: clip.map { "\($0.file)-\($0.sourceStart)" }) {
+            image = nil
+            guard let clip else { return }
+            let url = directory.appendingPathComponent(clip.file)
+            if clip.kind == .image {
+                image = UIImage(contentsOfFile: url.path)
+            } else if clip.kind == .video {
+                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 240, height: 160)
+                if let result = try? await generator.image(at: timelineTime(clip.sourceStart)) {
+                    image = UIImage(cgImage: result.image)
+                }
+            }
+        }
+    }
+}
+
+private enum Lane: String { case video = "Видео", overlay = "Наложение", audio = "Звук" }
+
+struct Editor: View {
+    @State private var project: EditProject
+    @ObservedObject private var library: Library
+    @State private var player = AVPlayer()
+    @State private var time = 0.0
+    @State private var observer: Any?
+    @State private var selected: UUID?
+    @State private var selectedCaption: UUID?
+    @State private var selectedMarker: UUID?
+    @State private var undo: [EditProject] = []
+    @State private var redo: [EditProject] = []
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var importing = false
+    @State private var replacing: UUID?
+    @State private var lane: Lane = .video
+    @State private var compare = false
+    @State private var pointsPerSecond = 62.0
+    @GestureState private var magnification = 1.0
+    @State private var error: String?
+    @State private var busy: String?
+    @State private var exportTask: Task<Void, Never>?
+    @State private var profile: OutputProfile = .compatible
+    @State private var progress = 0.0
+    @State private var exported: URL?
+    @State private var saved = false
+    @State private var dragging: UUID?
+
+    init(project: EditProject, library: Library) {
+        _project = State(initialValue: project)
+        self.library = library
+    }
+
+    private var clips: [Clip] { project.primary + project.overlays + project.audio }
+    private var active: Clip? { clips.first { $0.id == selected } }
+    private var marker: Marker? { project.markers.first { $0.id == selectedMarker } }
+    private var caption: Caption? { project.captions.first { $0.id == selectedCaption } }
+    private var scale: Double { min(280, max(14, pointsPerSecond * magnification)) }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            preview
+            transport.padding(.horizontal, 12)
+            if !project.primary.isEmpty { timeline }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let marker { markerInspector(marker) }
+                    if let caption { captionInspector(caption) }
+                    if let active { clipInspector(active) }
+                    if !project.audio.isEmpty && !project.captions.isEmpty {
+                        Toggle("Приглушать музыку во время субтитров", isOn: Binding(
+                            get: { project.duckMusic == true }, set: { value in edit { $0.duckMusic = value } }
+                        ))
+                    }
+                    if let busy { ProgressView(busy) }
+                    if SuperResolution.available && profile == .main10SDR && !project.primary.isEmpty {
+                        control("Улучшить до 4K · весь проект", project.projectAI ?? 0, 0...1) { value in edit { $0.projectAI = value } }
+                    }
+                    if exportTask != nil {
+                        ProgressView(value: progress)
+                        Button("Отменить экспорт") { exportTask?.cancel() }
+                    }
+                    if let exported {
+                        HStack {
+                            Button(saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
+                                Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); saved = true } }
+                            }.disabled(saved || busy != nil)
+                            ShareLink(item: exported)
+                        }.buttonStyle(.bordered)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }.background(surface, in: RoundedRectangle(cornerRadius: 14)).padding(.horizontal, 10)
+        }
+        .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu("Экспорт") {
+                    Picker("Профиль", selection: $profile) {
+                        ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    if profile == .main10HDR && SuperResolution.available {
+                        Text("HDR сохраняется без Core ML. Для ИИ выберите 4K SDR.")
+                    }
+                    if profile != .compatible {
+                        Toggle("Частота первого видеоклипа", isOn: Binding(
+                            get: { project.preserveSourceFPS != false },
+                            set: { value in edit { $0.preserveSourceFPS = value } }
+                        ))
+                    }
+                    Button("Начать экспорт проекта") { export() }
+                    if let active, active.kind == .video, profile != .compatible {
+                        Button("Экспорт выбранного клипа в 4K") { export(clip: active) }
+                    }
+                }.disabled(project.primary.isEmpty || exportTask != nil)
+            }
+            ToolbarItem(placement: .bottomBar) {
+                Menu("Файлы", systemImage: "folder") {
+                    fileAction("Добавить на монтаж", .video)
+                    fileAction("Добавить наложение", .overlay)
+                    fileAction("Добавить музыку", .audio)
+                }.disabled(busy != nil)
+            }
+            ToolbarItem(placement: .bottomBar) {
+                PhotosPicker(selection: $photos, maxSelectionCount: 20, matching: .any(of: [.videos, .images])) {
+                    Label("Фото", systemImage: "photo.on.rectangle")
+                }.disabled(busy != nil)
+            }
+            ToolbarItem(placement: .bottomBar) {
+                Menu("Кадр", systemImage: "aspectratio") {
+                    Picker("Формат", selection: Binding(get: { project.canvas }, set: { value in edit { $0.canvas = value } })) {
+                        ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit { $0.fps = value } })) {
+                        ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio], allowsMultipleSelection: replacing == nil) { result in
+            let target = replacing
+            replacing = nil
+            Task { await run("Импорт") { try await importFiles(result.get(), lane: lane, replacing: target) } }
+        }
+        .onChange(of: photos) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                await run("Чтение медиатеки") {
+                    var loaded: [URL] = []
+                    defer { for url in loaded { try? FileManager.default.removeItem(at: url) } }
+                    for item in items {
+                        if let imported = try await item.loadTransferable(type: PhotoAsset.self) { loaded.append(imported.url) }
+                    }
+                    guard !loaded.isEmpty else { throw EditError.message("Не удалось прочитать выбранные материалы.") }
+                    try await importFiles(loaded, lane: .video, replacing: nil)
+                }
+                photos = []
+            }
+        }
+        .task(id: project) { await refresh() }
+        .onChange(of: compare) { _, _ in Task { await refresh() } }
+        .onChange(of: profile) { _, _ in Task { await refresh() } }
+        .onAppear {
+            observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) {
+                if player.rate != 0 { time = $0.seconds }
+            }
+        }
+        .onDisappear {
+            player.pause()
+            if let observer { player.removeTimeObserver(observer); self.observer = nil }
+            exportTask?.cancel()
+        }
+        .alert("Ритмокадр", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") {}
+        } message: { Text(error ?? "") }
+    }
+
+    private var preview: some View {
+        ZStack(alignment: .top) {
+            if project.primary.isEmpty {
+                ContentUnavailableView("Добавьте видео или фото", systemImage: "film",
+                                       description: Text("Выберите материалы в нижней панели."))
+            } else {
+                PlayerSurface(player: player)
+                if compare {
+                    HStack { Text("До"); Spacer(); Text("После") }
+                        .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
+                }
+            }
+        }.frame(height: 270).frame(maxWidth: .infinity).background(.black)
+    }
+
+    private var transport: some View {
+        HStack(spacing: 13) {
+            Button {
+                if player.rate != 0 { player.pause() }
+                else { if time >= project.duration - 0.02 { seek(0) }; player.play() }
+            } label: { Image(systemName: player.rate == 0 ? "play.fill" : "pause.fill") }
+            .accessibilityLabel("Воспроизведение")
+            Text("\(stamp(time)) / \(stamp(project.duration))").font(.caption.monospacedDigit())
+            Spacer()
+            Button {
+                let marker = Marker(time: time)
+                edit { $0.markers.append(marker) }
+                selectedMarker = marker.id; selectedCaption = nil; selected = nil
+            } label: { Image(systemName: "diamond") }
+            .disabled(project.primary.isEmpty).accessibilityLabel("Добавить метку")
+            Button { seek(time - 1 / Double(project.fps)) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
+            Button { seek(time + 1 / Double(project.fps)) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
+            Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty).accessibilityLabel("Отменить")
+            Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty).accessibilityLabel("Повторить")
+        }.frame(height: 32)
+    }
+
+    private var timeline: some View {
+        ScrollView(.horizontal) {
+            VStack(alignment: .leading, spacing: 4) {
+                Rectangle().fill(.white.opacity(0.10)).frame(height: 23)
+                    .overlay(alignment: .leading) {
+                        Text("Шкала · \(stamp(project.duration))").font(.caption2).padding(.leading, 5)
+                    }
+                    .gesture(DragGesture(minimumDistance: 0).onChanged {
+                        player.pause()
+                        seek($0.location.x / scale, snap: true)
+                    })
+                clipLane(project.primary, title: "Видео", color: .indigo, sequential: true)
+                if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
+                if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal) }
+                if !project.captions.isEmpty {
+                    ZStack(alignment: .leading) {
+                        Color.clear
+                        ForEach(project.captions) { line in
+                            if let clip = project.primary.first(where: { $0.id == line.clipID }),
+                               let offset = project.offset(of: clip.id), line.end > clip.sourceStart, line.start < clip.sourceEnd {
+                                Button { selectedCaption = line.id; selectedMarker = nil; selected = nil } label: {
+                                    Text(line.text).font(.caption2).lineLimit(1).frame(
+                                        width: max(8, (min(line.end, clip.sourceEnd) - max(line.start, clip.sourceStart)) / clip.speed * scale),
+                                        height: 24).background(.brown, in: RoundedRectangle(cornerRadius: 4))
+                                }.buttonStyle(.plain).offset(x: (offset + (max(line.start, clip.sourceStart) - clip.sourceStart) / clip.speed) * scale)
+                            }
+                        }
+                    }.frame(height: 24)
+                }
+                ZStack(alignment: .leading) {
+                    Color.clear
+                    ForEach(project.markers) { marker in
+                        Button {
+                            selectedMarker = marker.id; selectedCaption = nil; selected = nil; seek(marker.time)
+                        } label: {
+                            Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(marker.detected ? accent : .orange)
+                        }.buttonStyle(.plain).offset(x: marker.time * scale)
+                    }
+                }.frame(height: 16)
+            }
+            .frame(width: max(90, project.duration * scale + 14))
+            .overlay(alignment: .leading) {
+                Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
+            }
+            .padding(.horizontal, 12)
+            .simultaneousGesture(MagnifyGesture().updating($magnification) { value, state, _ in state = value.magnification }
+                .onEnded { pointsPerSecond = min(280, max(14, pointsPerSecond * $0.magnification)) })
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func clipLane(_ clips: [Clip], title: String, color: Color, sequential: Bool = false) -> some View {
+        ZStack(alignment: .leading) {
+            Color.clear
+            ForEach(clips) { clip in
+                let position = sequential ? project.offset(of: clip.id) ?? 0 : clip.position
+                if position < project.duration {
+                    let width = max(4, min(clip.length, project.duration - position) * scale)
+                    Button {
+                        selected = clip.id; selectedCaption = nil; selectedMarker = nil
+                    } label: {
+                        ZStack(alignment: .leading) {
+                            color.opacity(0.55)
+                            if clip.kind != .audio { Thumbnail(clip: clip, directory: library.media).opacity(0.65) }
+                            else { Waveform(clip: clip, directory: library.media).opacity(0.65) }
+                            Text(clip.name).font(.caption2.bold()).lineLimit(1).padding(.horizontal, 4)
+                        }.frame(width: max(3, width - 2), height: 35)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(selected == clip.id ? accent : .clear, lineWidth: 2) }
+                    }.buttonStyle(.plain)
+                        .onDrag { dragging = clip.id; return NSItemProvider(object: clip.id.uuidString as NSString) }
+                        .onDrop(of: [.text], isTargeted: nil) { _ in
+                            guard let dragging, dragging != clip.id, sequential else { return false }
+                            self.dragging = nil
+                            edit { draft in
+                                guard let from = draft.primary.firstIndex(where: { $0.id == dragging }),
+                                      let to = draft.primary.firstIndex(where: { $0.id == clip.id }) else { return }
+                                let moved = draft.primary.remove(at: from)
+                                draft.primary.insert(moved, at: to)
+                            }
+                            return true
+                        }
+                        .offset(x: position * scale)
+                }
+            }
+        }.frame(height: 35).accessibilityLabel(title)
+    }
+
+    @ViewBuilder private func clipInspector(_ clip: Clip) -> some View {
+        Text(clip.name).font(.headline)
+        let isMain = project.offset(of: clip.id) != nil
+        ScrollView(.horizontal) {
+            HStack {
+                if isMain {
+                    Button("Разрезать") { edit { $0.split(clip.id, at: time) } }
+                    Button("Английские субтитры") { transcribe(clip) }.disabled(clip.kind != .video || busy != nil)
+                    Button("Добавить титр") {
+                        let start = min(clip.sourceEnd - 0.04, max(clip.sourceStart, clip.sourceStart + (time - (project.offset(of: clip.id) ?? 0)) * clip.speed))
+                        let line = Caption(clipID: clip.id, text: "Новый титр", start: start, end: min(start + 2, clip.sourceEnd))
+                        edit { $0.captions.append(line) }
+                        selected = nil
+                        selectedCaption = line.id
+                    }
+                }
+                if clip.kind == .video && isMain {
+                    Button("Извлечь звук") {
+                        var extracted = clip
+                        extracted.id = UUID()
+                        extracted.kind = .audio
+                        extracted.position = project.offset(of: clip.id) ?? 0
+                        extracted.isDialogue = true
+                        edit { draft in
+                            draft.audio.append(extracted)
+                            if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) { draft.primary[index].gain = 0 }
+                        }
+                    }
+                }
+                if clip.kind == .audio {
+                    Button("Найти биты") { detectBeats(clip) }.disabled(busy != nil)
+                }
+                Button("Дублировать") { duplicate(clip) }
+                Button("Заменить исходник") { replacing = clip.id; importing = true }.disabled(busy != nil)
+                Button("Удалить", role: .destructive) { delete(clip.id) }
+            }.buttonStyle(.bordered)
+        }
+        control("Начало источника", clip.sourceStart, 0...max(0.001, clip.sourceEnd - 0.04)) { set(clip.id, \.sourceStart, $0) }
+        control("Конец источника", clip.sourceEnd, (clip.sourceStart + 0.04)...max(clip.sourceStart + 0.041, clip.sourceLength)) { set(clip.id, \.sourceEnd, $0) }
+        if !isMain && project.duration > 0 {
+            control("Позиция", clip.position, 0...max(0.001, project.duration - 0.04)) {
+                set(clip.id, \.position, min(max(0, project.duration - 0.04), snapped($0, includeCursor: true)))
+            }
+        }
+        control("Скорость", clip.speed, 0.25...4) { set(clip.id, \.speed, $0) }
+        if clip.kind != .image { control("Громкость", clip.gain, 0...1) { set(clip.id, \.gain, $0) } }
+        control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
+        if clip.kind != .audio {
+            let sourceTime = cursorSourceTime(clip)
+            let motion = clip.motion(at: sourceTime)
+            control("Масштаб", motion.zoom, 0.4...3) { changeMotion(clip, \.zoom, \.zoom, $0) }
+            control("Положение X", motion.x, -1...1) { changeMotion(clip, \.x, \.x, $0) }
+            control("Положение Y", motion.y, -1...1) { changeMotion(clip, \.y, \.y, $0) }
+            control("Поворот", clip.rotation, -180...180) { set(clip.id, \.rotation, $0) }
+            control("Прозрачность", motion.opacity, 0...1) { changeMotion(clip, \.opacity, \.opacity, $0) }
+            HStack {
+                Button("Ключевой кадр") { storeMotion(clip, motion) }
+                if let key = clip.motion?.first(where: { abs($0.sourceTime - sourceTime) < 0.004 }) {
+                    Button("Удалить ключ", role: .destructive) {
+                        let remaining = (clip.motion ?? []).filter { $0.id != key.id }
+                        set(clip.id, \.motion, remaining.isEmpty ? nil : remaining)
+                    }
+                }
+            }.buttonStyle(.bordered)
+            control("Улучшить качество · Быстро", clip.enhancement, 0...1) { set(clip.id, \.enhancement, $0) }
+            if clip.kind == .video && SuperResolution.available && profile == .main10SDR {
+                control("Улучшить до 4K · клип", clip.aiStrength ?? project.projectAI ?? 0, 0...1) {
+                    set(clip.id, \.aiStrength, Optional($0))
+                }
+                if clip.aiStrength != nil {
+                    Button("Использовать силу проекта") { set(clip.id, \.aiStrength, nil) }
+                }
+            }
+            if isMain { Toggle("До / После", isOn: $compare) }
+        }
+    }
+
+    private func markerInspector(_ marker: Marker) -> some View {
+        VStack(alignment: .leading) {
+            control("Положение метки", marker.time, 0...max(0.001, project.duration)) { position in
+                edit { draft in
+                    guard let index = draft.markers.firstIndex(where: { $0.id == marker.id }) else { return }
+                    draft.markers[index].time = position
+                    draft.markers[index].detected = false
+                }
+                seek(position)
+            }
+            Button("Удалить метку", role: .destructive) {
+                edit { $0.markers.removeAll { $0.id == marker.id } }
+                selectedMarker = nil
+            }
+        }
+    }
+
+    @ViewBuilder private func captionInspector(_ line: Caption) -> some View {
+        if let clip = project.primary.first(where: { $0.id == line.clipID }) {
+            TextField("Текст", text: Binding(get: { caption?.text ?? line.text }, set: { captionEdit(line.id, \.text, $0) }))
+                .textFieldStyle(.roundedBorder)
+            control("Начало в источнике", line.start, clip.sourceStart...max(clip.sourceStart + 0.001, line.end - 0.04)) { captionEdit(line.id, \.start, $0) }
+            control("Конец в источнике", line.end, (line.start + 0.04)...max(line.start + 0.041, clip.sourceEnd)) { captionEdit(line.id, \.end, $0) }
+            control("Размер", line.size, 24...110) { captionEdit(line.id, \.size, $0) }
+            control("Обводка", line.outline, 0...10) { captionEdit(line.id, \.outline, $0) }
+            control("Высота", line.height, 0.02...0.9) { captionEdit(line.id, \.height, $0) }
+            Toggle("Шрифт с засечками", isOn: Binding(get: { line.serif }, set: { captionEdit(line.id, \.serif, $0) }))
+            HStack {
+                Button("Разделить") { splitCaption(line) }
+                Button("Объединить со следующим") { mergeCaption(line) }
+                Button("Удалить", role: .destructive) {
+                    edit { $0.captions.removeAll { $0.id == line.id } }
+                    selectedCaption = nil
+                }
+            }.buttonStyle(.bordered).font(.caption)
+        }
+    }
+
+    private func control(_ title: String, _ value: Double, _ range: ClosedRange<Double>, action: @escaping (Double) -> Void) -> some View {
+        ValueSlider(title: title, value: value, range: range, action: action)
+    }
+
+    private func fileAction(_ title: String, _ target: Lane) -> some View {
+        Button(title) { lane = target; replacing = nil; importing = true }
+    }
+
+    private func seek(_ value: Double, snap: Bool = false) {
+        time = min(project.duration, max(0, snap ? snapped(value) : value))
+        player.seek(to: timelineTime(time), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func snapped(_ value: Double, includeCursor: Bool = false) -> Double {
+        let edges = project.primary.compactMap { project.offset(of: $0.id) } + [project.duration]
+        let candidates = project.markers.map(\.time) + (includeCursor ? edges + [time] : [])
+        if let nearest = candidates.min(by: { abs($0 - value) < abs($1 - value) }), abs(nearest - value) < max(0.025, 9 / scale) {
+            return nearest
+        }
+        return value
+    }
+
+    private func refresh() async {
+        let snapshot = project
+        guard !snapshot.primary.isEmpty else { player.replaceCurrentItem(with: nil); return }
+        do {
+            let comparison = compare
+            let mode = profile
+            let plan = try await RenderPlan.make(snapshot, media: library.media, comparison: comparison, profile: mode, preview: true)
+            guard !Task.isCancelled, snapshot == project, comparison == compare, mode == profile else { return }
+            let playing = player.rate != 0
+            let position = time
+            player.replaceCurrentItem(with: plan.playerItem())
+            seek(position)
+            if playing { player.play() }
+        } catch {
+            if !Task.isCancelled && snapshot == project { self.error = error.localizedDescription }
+        }
+    }
+
+    private func edit(_ modify: (inout EditProject) -> Void) {
+        var update = project
+        modify(&update)
+        guard update != project, library.save(update) else { return }
+        undo.append(project)
+        if undo.count > 70 { undo.removeFirst() }
+        redo.removeAll()
+        project = update
+    }
+
+    private func undoEdit() {
+        guard let last = undo.last, library.save(last) else { return }
+        undo.removeLast()
+        redo.append(project)
+        project = last
+    }
+
+    private func redoEdit() {
+        guard let last = redo.last, library.save(last) else { return }
+        redo.removeLast()
+        undo.append(project)
+        project = last
+    }
+
+    private func set<T>(_ id: UUID, _ key: WritableKeyPath<Clip, T>, _ value: T) {
+        edit { draft in
+            if let i = draft.primary.firstIndex(where: { $0.id == id }) { draft.primary[i][keyPath: key] = value }
+            if let i = draft.audio.firstIndex(where: { $0.id == id }) { draft.audio[i][keyPath: key] = value }
+            if let i = draft.overlays.firstIndex(where: { $0.id == id }) { draft.overlays[i][keyPath: key] = value }
+        }
+    }
+
+    private func captionEdit<T>(_ id: UUID, _ key: WritableKeyPath<Caption, T>, _ value: T) {
+        edit { draft in
+            if let i = draft.captions.firstIndex(where: { $0.id == id }) { draft.captions[i][keyPath: key] = value }
+        }
+    }
+
+    private func cursorSourceTime(_ clip: Clip) -> Double {
+        let position = project.offset(of: clip.id) ?? clip.position
+        return min(clip.sourceEnd, max(clip.sourceStart, clip.sourceStart + (time - position) * clip.speed))
+    }
+
+    private func storeMotion(_ clip: Clip, _ value: MotionKey) {
+        var key = value
+        key.sourceTime = cursorSourceTime(clip)
+        var keys = (clip.motion ?? []).filter { abs($0.sourceTime - key.sourceTime) >= 0.004 }
+        keys.append(key)
+        set(clip.id, \.motion, keys.sorted { $0.sourceTime < $1.sourceTime })
+    }
+
+    private func changeMotion(_ clip: Clip, _ base: WritableKeyPath<Clip, Double>,
+                              _ animated: WritableKeyPath<MotionKey, Double>, _ value: Double) {
+        if clip.motion?.isEmpty != false {
+            set(clip.id, base, value)
+        } else {
+            var key = clip.motion(at: cursorSourceTime(clip))
+            key[keyPath: animated] = value
+            storeMotion(clip, key)
+        }
+    }
+
+    private func splitCaption(_ line: Caption) {
+        let words = line.text.split(separator: " ")
+        guard words.count >= 2 else { return }
+        let midpoint = (line.start + line.end) / 2
+        var right = line
+        right.id = UUID()
+        right.start = midpoint
+        right.text = words.suffix(words.count - words.count / 2).joined(separator: " ")
+        edit { draft in
+            guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
+            draft.captions[index].end = midpoint
+            draft.captions[index].text = words.prefix(words.count / 2).joined(separator: " ")
+            draft.captions.append(right)
+        }
+    }
+
+    private func mergeCaption(_ line: Caption) {
+        guard let next = project.captions.filter({ $0.clipID == line.clipID && $0.start > line.start })
+            .min(by: { $0.start < $1.start }) else { return }
+        edit { draft in
+            guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
+            draft.captions[index].text += " " + next.text
+            draft.captions[index].end = max(line.end, next.end)
+            draft.captions.removeAll { $0.id == next.id }
+        }
+    }
+
+    private func duplicate(_ clip: Clip) {
+        var copy = clip
+        copy.id = UUID()
+        edit { draft in
+            if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) {
+                draft.primary.insert(copy, at: index + 1)
+                let originals = draft.captions.filter { $0.clipID == clip.id }
+                draft.captions += originals.map { original in
+                    var line = original
+                    line.id = UUID()
+                    line.clipID = copy.id
+                    return line
+                }
+            } else if clip.kind == .audio {
+                draft.audio.append(copy)
+            } else {
+                draft.overlays.append(copy)
+            }
+        }
+        selected = copy.id
+    }
+
+    private func delete(_ id: UUID) {
+        edit {
+            $0.primary.removeAll { $0.id == id }
+            $0.overlays.removeAll { $0.id == id }
+            $0.audio.removeAll { $0.id == id }
+            $0.captions.removeAll { $0.clipID == id }
+        }
+        selected = nil
+    }
+
+    private func importFiles(_ urls: [URL], lane: Lane, replacing target: UUID?) async throws {
+        var firstError: Error?
+        for url in urls {
+            do {
+                let clip = try await Media.ingest(url, into: library.media)
+                if let target, let old = clips.first(where: { $0.id == target }) {
+                    guard clip.kind == old.kind, clip.sourceLength >= old.sourceEnd else {
+                        try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
+                        throw EditError.message("Выберите исходник того же типа и достаточной длительности.")
+                    }
+                    set(target, \.file, clip.file)
+                } else {
+                    var placed = clip
+                    if lane == .overlay { placed.position = min(time, max(0, project.duration - 0.04)); placed.zoom = 0.55 }
+                    if (lane == .audio && clip.kind != .audio) || (lane == .overlay && clip.kind == .audio) {
+                        try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
+                        throw EditError.message("Тип файла не подходит выбранной дорожке.")
+                    }
+                    edit {
+                        if clip.kind == .audio { $0.audio.append(placed) }
+                        else if lane == .overlay { $0.overlays.append(placed) }
+                        else { $0.primary.append(placed) }
+                    }
+                    selected = placed.id
+                    selectedMarker = nil
+                    selectedCaption = nil
+                }
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func transcribe(_ clip: Clip) {
+        Task {
+            await run("Распознавание английской речи") {
+                let lines = try await Media.transcribe(library.media.appendingPathComponent(clip.file), clip: clip)
+                guard !lines.isEmpty else { throw EditError.message("Английские реплики не найдены.") }
+                guard project.primary.contains(clip) else { return }
+                edit { $0.captions.removeAll { $0.clipID == clip.id }; $0.captions += lines }
+            }
+        }
+    }
+
+    private func detectBeats(_ clip: Clip) {
+        let url = library.media.appendingPathComponent(clip.file)
+        let limit = max(0, project.duration - clip.position)
+        Task {
+            await run("Анализ музыки") {
+                let markers = try await Task.detached(priority: .userInitiated) {
+                    try await Media.withAudio(from: url) { audio in
+                        try Media.beats(audio, for: clip, limit: limit)
+                    }
+                }.value
+                guard project.audio.contains(clip) else { return }
+                edit { $0.markers.removeAll { $0.detected }; $0.markers += markers }
+            }
+        }
+    }
+
+    private func export(clip: Clip? = nil) {
+        var snapshot = project
+        if let clip {
+            snapshot.primary = [clip]
+            snapshot.overlays = []
+            snapshot.audio = []
+            snapshot.captions = project.captions.filter { $0.clipID == clip.id }
+        }
+        let directory = library.media
+        let mode = profile
+        progress = 0
+        saved = false
+        exported = nil
+        exportTask = Task {
+            defer { exportTask = nil }
+            let url = URL.temporaryDirectory.appendingPathComponent("Ritmokadr-\(UUID().uuidString).mp4")
+            do {
+                let plan = try await RenderPlan.make(snapshot, media: directory, profile: mode)
+                try await Exporter.write(plan, to: url) { fraction in
+                    Task { @MainActor in progress = fraction }
+                }
+                exported = url
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: url)
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func run(_ title: String, action: () async throws -> Void) async {
+        guard busy == nil else { return }
+        busy = title
+        defer { busy = nil }
+        do { try await action() } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct ValueSlider: View {
+    let title: String
+    let value: Double
+    let range: ClosedRange<Double>
+    let action: (Double) -> Void
+    @State private var draft: Double?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(title) · \((draft ?? value).formatted(.number.precision(.fractionLength(2))))").font(.caption)
+            Slider(value: Binding(get: { min(range.upperBound, max(range.lowerBound, draft ?? value)) },
+                                  set: { draft = $0 }), in: range) { editing in
+                if !editing, let draft { action(draft); self.draft = nil }
+            }.accessibilityLabel(title)
+        }
+    }
+}
+
+private struct Waveform: View {
+    let clip: Clip
+    let directory: URL
+    @State private var values: [Float] = []
+
+    var body: some View {
+        GeometryReader { proxy in
+            Path { path in
+                let center = proxy.size.height / 2
+                for (index, value) in values.enumerated() {
+                    let x = proxy.size.width * (Double(index) + 0.5) / Double(values.count)
+                    let height = max(1, center * CGFloat(value))
+                    path.move(to: CGPoint(x: x, y: center - height))
+                    path.addLine(to: CGPoint(x: x, y: center + height))
+                }
+            }.stroke(.white, lineWidth: 1)
+        }.task(id: "\(clip.file)-\(clip.sourceStart)-\(clip.sourceEnd)") {
+            let url = directory.appendingPathComponent(clip.file)
+            values = (try? await Media.withAudio(from: url) { try Media.waveform($0, clip: clip) }) ?? []
+        }
+    }
+}
+
+private struct PlayerSurface: UIViewRepresentable {
+    let player: AVPlayer
+
+    final class Surface: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+    }
+
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        let layer = view.layer as? AVPlayerLayer
+        layer?.player = player
+        layer?.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateUIView(_ uiView: Surface, context: Context) {}
+}
