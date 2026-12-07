@@ -1825,13 +1825,14 @@ struct Editor: View {
                                  trim: @escaping (Bool, Double) -> Void) -> some View {
         let width = segmentWidth(range, selected: true)
         let handleWidth = min(22, (width - 8) / 2)
-        return ZStack(alignment: .leading) {
+        return HStack(spacing: 0) {
             timelineHandle(id: id, width: handleWidth, height: height, leading: true,
                            label: "Начало " + label, tap: tap, trim: trim)
+            Color.clear.allowsHitTesting(false).accessibilityHidden(true)
             timelineHandle(id: id, width: handleWidth, height: height, leading: false,
                            label: "Конец " + label, tap: tap, trim: trim)
-                .offset(x: width - handleWidth)
         }
+        .frame(width: width, height: height)
         .offset(x: range.lowerBound * scale)
         .zIndex(2)
     }
@@ -2420,8 +2421,9 @@ struct Editor: View {
             return
         }
         do {
-            let plan = try await RenderPlan.make(request.project, media: library.media, comparison: request.comparison,
-                                                 profile: request.profile, preview: true, interactiveTitles: true)
+            let audioOnly = request.project.primary.isEmpty
+            let plan = try await RenderPlan.make(request.project, media: library.media, comparison: !audioOnly && request.comparison,
+                                                 profile: audioOnly ? .compatible : request.profile, preview: true, interactiveTitles: true)
             guard !Task.isCancelled, request == previewRequest else { return }
             let candidate = AVPlayer(playerItem: plan.playerItem())
             let frame = plan.video.frameDuration.seconds
