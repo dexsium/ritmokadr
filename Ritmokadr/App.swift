@@ -335,6 +335,8 @@ struct Editor: View {
     @GestureState private var titleGesture: CanvasGestureChange?
     @GestureState private var clipCanvasGesture: CanvasGestureChange?
     @GestureState private var titleTrim: TitleTrim?
+    @State private var titleTrimTravel = 0.0
+    @State private var timelineBounds = CGRect.zero
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -389,7 +391,10 @@ struct Editor: View {
 
     private var timelineViewport: some View {
         let height: CGFloat = min(250, max(106, timelineHeight - timelineResize))
-        return ScrollView(.vertical) { timeline }.frame(height: height)
+        return ScrollView(.vertical) { timeline }
+            .frame(height: height)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
+            .task(id: titleTrim != nil) { await autoscrollTitleTrim() }
     }
 
     var body: some View {
@@ -460,7 +465,7 @@ struct Editor: View {
         }
         .fullScreenCover(isPresented: $fullscreenPreview) {
             ZStack(alignment: .topTrailing) {
-                previewCanvas(fitFrame: true).ignoresSafeArea().background(.black)
+                previewCanvas.ignoresSafeArea().background(.black)
                 Button { fullscreenPreview = false } label: {
                     Image(systemName: "xmark.circle.fill").font(.title).padding(16)
                 }.accessibilityLabel("Закрыть полноэкранный просмотр")
@@ -1336,7 +1341,7 @@ struct Editor: View {
                 ContentUnavailableView("Добавьте видео или фото", systemImage: "film",
                                        description: Text("Выберите материалы в нижней панели."))
             } else {
-                previewCanvas(fitFrame: false)
+                previewCanvas
                 if compare {
                     HStack { Text("До"); Spacer(); Text("После") }
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
@@ -1362,22 +1367,22 @@ struct Editor: View {
             }
     }
 
-    private func previewCanvas(fitFrame: Bool) -> some View {
+    private var previewCanvas: some View {
         GeometryReader { proxy in
             let output: CGSize = profile.ultra && project.canvas == .square
                 ? CGSize(width: 1920, height: 1080) : project.canvas.size
-            let zoom = fitFrame ? min(proxy.size.width / output.width, proxy.size.height / output.height)
-                : proxy.size.width / output.width
+            let zoom = min(proxy.size.width / output.width, proxy.size.height / output.height)
             let width = output.width * zoom
             let height = output.height * zoom
             let actualWidth = profile.ultra && project.canvas == .square ? height : width
             let clip = positionedClip
-            let base = clip.map { $0.motion(at: cursorSourceTime($0)) }
-            let position = base ?? MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
-            let target = clipCanvasGesture.map { dragPosition($0.translation, base: base, width: actualWidth, height: height) }
+            let position = clip.map { $0.motion(at: cursorSourceTime($0)) } ?? MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
+            let target = clipCanvasGesture.map {
+                clipPosition(for: $0, base: position, width: actualWidth, height: height)
+            }
             let pickedClip = clip != nil && selected == clip?.id
             let zoomRatio = clipCanvasGesture.map { clipZoom(position.zoom * $0.magnification) / position.zoom } ?? 1
-            let pivot = UnitPoint(x: 0.5 + position.x * actualWidth / width, y: 0.5 - position.y)
+            let pivot = UnitPoint(x: 0.5 + position.x * actualWidth / max(1, width), y: 0.5 - position.y)
             ZStack {
                 ZStack {
                     Color.black
@@ -1386,12 +1391,6 @@ struct Editor: View {
                         .rotationEffect(.degrees(clipCanvasGesture?.degrees ?? 0), anchor: pivot)
                         .offset(x: (target.map { $0.x - position.x } ?? 0) * actualWidth,
                                 y: -(target.map { $0.y - position.y } ?? 0) * height)
-                    if let target, clipCanvasGesture?.translation != .zero {
-                        Rectangle().fill(abs(target.x) < 0.001 ? accent : .white.opacity(0.65))
-                            .frame(width: 1, height: height)
-                        Rectangle().fill(abs(target.y) < 0.001 ? accent : .white.opacity(0.65))
-                            .frame(width: width, height: 1)
-                    }
                 }.frame(width: width, height: height)
                     .clipped()
                     .contentShape(Rectangle())
@@ -1409,6 +1408,9 @@ struct Editor: View {
                                      duration: range.upperBound - range.lowerBound)
                     }
                 }
+                if let target {
+                    centerGuides(canvas: canvas, x: target.x + 0.5, y: 0.5 - target.y)
+                }
             }
                 .frame(width: width, height: height)
                 .clipped()
@@ -1420,6 +1422,20 @@ struct Editor: View {
                         .allowsHitTesting(false)
                 }
         }
+    }
+
+    private func centerGuides(canvas: CGRect, x: CGFloat, y: CGFloat) -> some View {
+        let centeredX = abs(x - 0.5) * canvas.width < 1
+        let centeredY = abs(y - 0.5) * canvas.height < 1
+        return ZStack {
+            Rectangle().fill(centeredX ? accent : .white.opacity(0.65))
+                .frame(width: centeredX ? 2 : 1, height: canvas.height)
+            Rectangle().fill(centeredY ? accent : .white.opacity(0.65))
+                .frame(width: canvas.width, height: centeredY ? 2 : 1)
+        }
+        .position(x: canvas.midX, y: canvas.midY)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func previewTitle(_ line: Caption, canvas: CGRect, elapsed: Double, duration: Double) -> some View {
@@ -1435,7 +1451,7 @@ struct Editor: View {
         let motion = (line.titleAnimation ?? .none).appearance(elapsed: elapsed, duration: duration)
         let selected = selectedCaption == line.id
         let motionOffset = change == nil ? motion.offset * canvas.height : 0
-        return Image(uiImage: artwork)
+        let image = Image(uiImage: artwork)
             .resizable()
             .frame(width: rect.width * scale, height: rect.height * scale)
             .opacity((change == nil ? motion.opacity : 1) * (line.titleOpacity ?? 1))
@@ -1456,6 +1472,13 @@ struct Editor: View {
             .accessibilityAction(named: "Редактировать текст") { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
             .position(x: canvas.minX + rect.midX,
                       y: canvas.minY + rect.midY - motionOffset)
+        return ZStack {
+            image
+            if change != nil {
+                centerGuides(canvas: canvas, x: rect.midX / max(1, canvas.width),
+                             y: rect.midY / max(1, canvas.height))
+            }
+        }
     }
 
     private func titleScale(_ value: Double) -> Double { min(4, max(0.25, value)) }
@@ -1487,9 +1510,11 @@ struct Editor: View {
     }
 
     private func titlePosition(_ base: CGRect, translation: CGSize, canvas: CGSize) -> TitleCanvasPosition {
-        let x = min(canvas.width - base.width / 2, max(base.width / 2, base.midX + translation.width))
-        let y = min(canvas.height - base.height / 2, max(base.height / 2, base.midY + translation.height))
-        return TitleCanvasPosition(x: x / max(1, canvas.width), y: y / max(1, canvas.height))
+        let x = snapToCenter(base.midX + translation.width, center: canvas.width / 2)
+        let y = snapToCenter(base.midY + translation.height, center: canvas.height / 2)
+        let clampedX = min(canvas.width - base.width / 2, max(base.width / 2, x))
+        let clampedY = min(canvas.height - base.height / 2, max(base.height / 2, y))
+        return TitleCanvasPosition(x: clampedX / max(1, canvas.width), y: clampedY / max(1, canvas.height))
     }
 
     private func selectPreviewTitle(_ line: Caption) {
@@ -1526,8 +1551,7 @@ struct Editor: View {
         .onEnded { value in
             guard let clip else { return }
             let change = CanvasGestureChange(value)
-            let point = change.translation == .zero ? CGPoint(x: base.x, y: base.y)
-                : dragPosition(change.translation, base: base, width: width, height: height)
+            let point = clipPosition(for: change, base: base, width: width, height: height)
             let zoom = clipZoom(base.zoom * change.magnification)
             updateCanvasTransform(clip, point: point, zoom: zoom, rotation: change.degrees)
         }
@@ -1542,10 +1566,15 @@ struct Editor: View {
         }
     }
 
-    private func dragPosition(_ drag: CGSize, base: MotionKey?, width: CGFloat, height: CGFloat) -> CGPoint {
-        func snap(_ value: Double) -> Double { abs(value) < 0.025 ? 0 : min(1, max(-1, value)) }
-        return CGPoint(x: snap((base?.x ?? 0) + drag.width / max(1, width)),
-                       y: snap((base?.y ?? 0) - drag.height / max(1, height)))
+    private func snapToCenter(_ value: CGFloat, center: CGFloat) -> CGFloat {
+        abs(value - center) < 7 ? center : value
+    }
+
+    private func clipPosition(for change: CanvasGestureChange, base: MotionKey, width: CGFloat, height: CGFloat) -> CGPoint {
+        guard change.translation != .zero else { return CGPoint(x: base.x, y: base.y) }
+        let x = snapToCenter(base.x * width + change.translation.width, center: 0) / max(1, width)
+        let y = snapToCenter(base.y * height - change.translation.height, center: 0) / max(1, height)
+        return CGPoint(x: min(1, max(-1, x)), y: min(1, max(-1, y)))
     }
 
     private func updateCanvasTransform(_ clip: Clip, point: CGPoint, zoom: Double, rotation: Double) {
@@ -1603,7 +1632,7 @@ struct Editor: View {
     private var timeline: some View {
         Group {
             if #available(iOS 18.0, *) {
-                CenteredTimeline(time: time, duration: project.duration, scale: scale) { position, finished in
+                CenteredTimeline(time: time, duration: project.duration, scale: scale, trimmingTitle: titleTrim != nil) { position, finished in
                     player.pause()
                     seek(position, snap: finished)
                 } content: {
@@ -1662,7 +1691,8 @@ struct Editor: View {
     private struct TitleTrim {
         let id: UUID
         let leading: Bool
-        let delta: Double
+        let translation: CGFloat
+        let fingerX: CGFloat
     }
 
     private func titleLane(_ spans: [EditProject.TitleSpan]) -> some View {
@@ -1689,41 +1719,61 @@ struct Editor: View {
                     .background(Color(red: 0.39, green: 0.25, blue: 0.55), in: RoundedRectangle(cornerRadius: 5))
                     .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(on ? accent : .clear, lineWidth: 1) }
                     .overlay(alignment: .leading) {
-                        if on { titleHandle(span, leading: true) }
+                        if on { titleHandleMark }
                     }
                     .overlay(alignment: .trailing) {
-                        if on { titleHandle(span, leading: false) }
+                        if on { titleHandleMark }
                     }
                     .offset(x: range.lowerBound * scale)
+                    .zIndex(on ? 1 : 0)
+                if on {
+                    let hitWidth = max(20, (span.range.upperBound - span.range.lowerBound) * scale)
+                    let handleWidth = min(24, hitWidth / 2)
+                    HStack(spacing: 0) {
+                        titleHandle(span, leading: true, width: handleWidth)
+                        Spacer(minLength: 0)
+                        titleHandle(span, leading: false, width: handleWidth)
+                    }
+                    .frame(width: hitWidth, height: 30)
+                    .offset(x: span.range.lowerBound * scale)
+                    .zIndex(2)
+                }
             }
         }.frame(height: 30)
     }
 
-    private func titleRangeWhileDragging(_ span: EditProject.TitleSpan) -> ClosedRange<Double> {
-        guard let trim = titleTrim, trim.id == span.caption.id else { return span.range }
-        let bounds: ClosedRange<Double>
-        if span.caption.placement == nil, let offset = project.offset(of: span.caption.clipID),
-           let clip = project.primary.first(where: { $0.id == span.caption.clipID }) {
-            bounds = offset...(offset + clip.length)
-        } else { bounds = 0...project.duration }
-        let low = span.range.lowerBound
-        let high = span.range.upperBound
-        let duration = min(0.04, high - low)
-        if trim.leading { return min(high - duration, max(bounds.lowerBound, low + trim.delta))...high }
-        return low...max(low + duration, min(bounds.upperBound, high + trim.delta))
+    private var titleHandleMark: some View {
+        Capsule().fill(accent).frame(width: 4, height: 16)
+            .frame(width: 12, height: 30).allowsHitTesting(false)
     }
 
-    private func titleHandle(_ span: EditProject.TitleSpan, leading: Bool) -> some View {
-        Capsule().fill(accent).frame(width: 4, height: 16)
-            .frame(width: 12, height: 30).contentShape(Rectangle())
-            .highPriorityGesture(DragGesture(minimumDistance: 1)
+    private func titleRangeWhileDragging(_ span: EditProject.TitleSpan) -> ClosedRange<Double> {
+        guard let trim = titleTrim, trim.id == span.caption.id else { return span.range }
+        let boundary = titleTrimBoundary(span, leading: trim.leading, translation: trim.translation)
+        return project.constrainedTitleRange(span.range, leading: trim.leading, to: boundary)
+    }
+
+    private func titleTrimBoundary(_ span: EditProject.TitleSpan, leading: Bool, translation: CGFloat) -> Double {
+        let edge = leading ? span.range.lowerBound : span.range.upperBound
+        let boundary = edge + translation / scale + titleTrimTravel
+        let threshold = 8 / scale
+        if abs(boundary - project.duration) < threshold { return project.duration }
+        if abs(boundary) < threshold { return 0 }
+        return boundary
+    }
+
+    private func titleHandle(_ span: EditProject.TitleSpan, leading: Bool, width: CGFloat) -> some View {
+        Color.clear.frame(width: width, height: 30).contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .updating($titleTrim) { value, state, _ in
-                    state = TitleTrim(id: span.caption.id, leading: leading, delta: value.translation.width / scale)
+                    state = TitleTrim(id: span.caption.id, leading: leading,
+                                      translation: value.translation.width, fingerX: value.location.x)
                 }
-                .onChanged { _ in player.pause() }
+                .onChanged { _ in
+                    if player.rate != 0 { player.pause() }
+                }
                 .onEnded { value in
-                    let edge = leading ? span.range.lowerBound : span.range.upperBound
-                    let boundary = snapped(edge + value.translation.width / scale, includeCursor: true)
+                    let boundary = titleTrimBoundary(span, leading: leading, translation: value.translation.width)
                     edit { $0.trimTitle(span.caption.id, leading: leading, to: boundary) }
                 })
             .accessibilityLabel(leading ? "Начало титра" : "Конец титра")
@@ -1733,6 +1783,28 @@ struct Editor: View {
                 if direction == .increment { edit { $0.trimTitle(span.caption.id, leading: leading, to: edge + step) } }
                 if direction == .decrement { edit { $0.trimTitle(span.caption.id, leading: leading, to: edge - step) } }
             }
+    }
+
+    @MainActor private func autoscrollTitleTrim() async {
+        if titleTrim == nil {
+            titleTrimTravel = 0
+            return
+        }
+        guard #available(iOS 18.0, *) else { return }
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(32))
+            guard !Task.isCancelled, let trim = titleTrim else { return }
+            let margin = min(58, timelineBounds.width / 4)
+            guard margin > 0 else { continue }
+            let left = max(0, timelineBounds.minX + margin - trim.fingerX)
+            let right = max(0, trim.fingerX - (timelineBounds.maxX - margin))
+            let velocity = min(1, max(-1, (right - left) / margin))
+            guard velocity != 0 else { continue }
+            let next = min(project.duration, max(0, time + velocity * 14 / scale))
+            guard next != time else { continue }
+            titleTrimTravel += next - time
+            seek(next)
+        }
     }
 
     private func quickLane(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -2533,6 +2605,7 @@ private struct CenteredTimeline<Tracks: View>: View {
     let time: Double
     let duration: Double
     let scale: Double
+    let trimmingTitle: Bool
     let seek: (Double, Bool) -> Void
     @ViewBuilder let content: () -> Tracks
     @State private var scroll = ScrollPosition(x: 0)
@@ -2567,19 +2640,19 @@ private struct CenteredTimeline<Tracks: View>: View {
         .onAppear { scroll.scrollTo(x: time * scale) }
         .onScrollPhaseChange { _, phase in
             let wasTracking = tracking
-            tracking = phase == .tracking || phase == .interacting || phase == .decelerating
-            if wasTracking && !tracking { seek(time, true) }
+            tracking = !trimmingTitle && (phase == .interacting || phase == .decelerating)
+            if wasTracking && !tracking && !trimmingTitle { seek(time, true) }
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.x + geometry.contentInsets.leading
         } action: { _, offset in
-            if tracking { seek(offset / scale, false) }
+            if tracking && !trimmingTitle { seek(offset / scale, false) }
         }
         .onChange(of: time) { _, time in
-            if !tracking { scroll.scrollTo(x: time * scale) }
+            if !tracking || trimmingTitle { scroll.scrollTo(x: time * scale) }
         }
         .onChange(of: scale) { _, scale in
-            if !tracking { scroll.scrollTo(x: time * scale) }
+            if !tracking || trimmingTitle { scroll.scrollTo(x: time * scale) }
         }
     }
 }

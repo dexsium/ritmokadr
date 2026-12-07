@@ -976,6 +976,15 @@ enum ExportSmoke {
             try require(basic.titleLanes.count == 2, "Overlapping titles did not receive independent lanes")
             try require(basic.titleRange(basic.captions[0])?.upperBound == 0.45, "Title could not be extended across the cut")
             try require(basic.subtitleFile().contains("00:00:00,450"), "Trimmed title timing was not exported to SRT")
+            var trimCheck = basic
+            trimCheck.trimTitle(left.id, leading: false, to: trimCheck.duration + 1)
+            try require(trimCheck.titleRange(trimCheck.captions[0])?.upperBound == trimCheck.duration,
+                        "Dragging past the project end did not stop at the last frame")
+            let linked = Caption(clipID: raw.id, text: "Linked title", start: 0.05, end: 0.15)
+            trimCheck.captions = [linked]
+            trimCheck.trimTitle(linked.id, leading: false, to: trimCheck.duration)
+            try require(trimCheck.titleRange(trimCheck.captions[0])?.upperBound == trimCheck.duration,
+                        "A title linked to a source clip could not be extended to the project end")
             basic.captions[0].text = "TEST"
             basic.captions[0].palette = .lime
             basic.captions[0].size = 100

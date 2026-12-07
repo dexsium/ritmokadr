@@ -425,16 +425,23 @@ struct EditProject: Identifiable, Codable, Equatable {
         return lanes
     }
 
+    func constrainedTitleRange(_ range: ClosedRange<Double>, leading: Bool, to boundary: Double) -> ClosedRange<Double> {
+        let minimum = min(0.04, range.upperBound - range.lowerBound)
+        if leading { return max(0, min(range.upperBound - minimum, boundary))...range.upperBound }
+        return range.lowerBound...min(duration, max(range.lowerBound + minimum, boundary))
+    }
+
     mutating func trimTitle(_ id: UUID, leading: Bool, to boundary: Double) {
         guard let index = captions.firstIndex(where: { $0.id == id }), let range = titleRange(captions[index]) else { return }
-        let start = leading ? max(0, min(range.upperBound - 0.04, boundary)) : range.lowerBound
-        let end = leading ? range.upperBound : min(duration, max(range.lowerBound + 0.04, boundary))
-        guard end > start else { return }
-        if captions[index].placement != nil {
-            captions[index].placement = TitlePlacement(start: start, end: end)
-        } else if let clip = primary.first(where: { $0.id == captions[index].clipID }), let offset = offset(of: clip.id) {
-            if leading { captions[index].start = clip.sourceTime(at: start - offset) }
-            else { captions[index].end = clip.sourceTime(at: end - offset) }
+        let updated = constrainedTitleRange(range, leading: leading, to: boundary)
+        if captions[index].placement == nil,
+           let clip = primary.first(where: { $0.id == captions[index].clipID }),
+           let offset = offset(of: clip.id),
+           updated.lowerBound >= offset, updated.upperBound <= offset + clip.length {
+            if leading { captions[index].start = clip.sourceTime(at: updated.lowerBound - offset) }
+            else { captions[index].end = clip.sourceTime(at: updated.upperBound - offset) }
+        } else {
+            captions[index].placement = TitlePlacement(start: updated.lowerBound, end: updated.upperBound)
         }
     }
 
