@@ -1382,6 +1382,15 @@ enum ExportSmoke {
                                                 size: CGSize(width: 3840, height: 2160), modelAvailable: hasModel)
         let qhd = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
                                              size: CGSize(width: 1920, height: 1080), modelAvailable: { $0 == .esr2 })
+        let smallSource = CGSize(width: 848, height: 464)
+        let smallManual = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
+                                                     size: smallSource, modelAvailable: hasModel)
+        var smallAutoClip = clip
+        smallAutoClip.aiModelOverride = .automatic
+        let smallAuto = RenderPlan.upscaleDecision(project, clip: smallAutoClip, profile: .ultraH264,
+                                                   size: smallSource, modelAvailable: { $0 == .esr4 })
+        try require(smallManual.model == .esr2 && smallAuto.model == .esr4,
+                    "RealESRGAN did not accept the 848×464 input for 2K and 4K")
         let sourceAtTarget = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
                                                        size: CGSize(width: 2560, height: 1440), modelAvailable: hasModel)
         try require(native.model == .esr2 && qhd.model == .esr2 && sourceAtTarget.model == .esr2,

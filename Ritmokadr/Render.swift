@@ -669,12 +669,12 @@ struct RenderPlan {
             guard needsUpscale(size, canvas: project.canvasSize, profile: profile) else {
                 return UpscaleDecision(note: "Авто · разрешения исходника достаточно. Для улучшения деталей выберите модель вручную.")
             }
-            guard (600...1200).contains(shortEdge) else {
+            guard (360...1200).contains(shortEdge) else {
                 return UpscaleDecision(note: "Авто · для исходника \(Int(size.width))×\(Int(size.height)) применяется обычное масштабирование.")
             }
         } else if configuredModel != .apple {
-            guard shortEdge >= 600, longEdge <= 4096, size.width * size.height <= 4096 * 2160 else {
-                return UpscaleDecision(error: "Локальная модель поддерживает исходники с короткой стороной от 600 пикселей и кадром до 4K.")
+            guard shortEdge >= 360, longEdge <= 4096, size.width * size.height <= 4096 * 2160 else {
+                return UpscaleDecision(error: "Локальная модель поддерживает исходники с короткой стороной от 360 пикселей и кадром до 4K.")
             }
         }
         if configuredModel == .apple {
@@ -706,7 +706,7 @@ struct RenderPlan {
     static func sourceQuality(_ project: EditProject, clip: Clip, profile: OutputProfile, url: URL,
                               size: CGSize) async -> UpscaleSourceQuality? {
         let edge = min(size.width, size.height)
-        guard profile.allowsAI, project.requestedModel(for: clip) == .automatic, (600...1200).contains(edge),
+        guard profile.allowsAI, project.requestedModel(for: clip) == .automatic, (360...1200).contains(edge),
               needsUpscale(size, canvas: project.canvasSize, profile: profile) else { return nil }
         return await UpscaleSourceAnalysis.shared.quality(for: url, clip: clip)
     }
