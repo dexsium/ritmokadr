@@ -41,6 +41,8 @@ GitHub Actions использует Xcode 27 и SDK iOS 27. Минимальна
 python scripts/convert_models.py --x2 path/RealESRGAN_x2plus.pth --x4 path/realesr-general-x4v3.pth --output Models
 ```
 
-GitHub Actions скачивает и конвертирует официальные веса при сборке неподписанного IPA и TestFlight. При локальной сборке можно использовать `scripts/prepare_models.sh` с Python 3.11 либо подготовить каталог `Models` с двумя `.mlpackage` и `NOTICE.txt`. Сборка с обеими моделями показывает настройку силы для клипа и проекта в профиле 4K SDR. Для HDR доступны 4K HDR без Core ML или явное преобразование в SDR с Core ML. [Модели и релизы Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN/releases)
+GitHub Actions проверяет SHA‑256 официальных весов Real-ESRGAN, конвертирует их и добавляет неизменённый пакет PiperSR из закреплённого коммита. Локально выполните `scripts/prepare_models.sh` с Python 3.11. В настройках экспорта доступны ручные модели, предварительный выбор «Авто», обработка проекта или выбранных клипов и сравнение в движении. Для HDR можно сохранить цвет без ИИ либо выбрать 4K SDR и применить модель. [Релизы Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN/releases) · [Лицензия весов PiperSR](https://github.com/ModelPiper/PiperSR/blob/master/MODEL_LICENSE)
+
+Системная модель Apple использует VideoToolbox на совместимом физическом устройстве с iOS 26 или новее. Для неё приложение должно оставаться открытым во время обработки. Проверки производительности и качества перечислены в отчёте. [Документация Apple](https://developer.apple.com/documentation/videotoolbox/vtsuperresolutionscalerconfiguration)
 
 См. [таблицу соответствия](docs/feature-matrix.md) и [отчёт о проверках](docs/verification.md).

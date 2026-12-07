@@ -50,16 +50,19 @@ enum UpscaleModel: String, Codable, CaseIterable {
         switch self {
         case .off, .automatic: return ""
         case .apple:
+            #if !targetEnvironment(simulator)
             if #available(iOS 26.0, *), VTSuperResolutionScalerConfiguration.isSupported,
                VTSuperResolutionScalerConfiguration.supportedScaleFactors.contains(2) {
                 return "Совместимость и состояние загрузки проверяются по клипам"
             }
+            #endif
             return "Недоступна · iOS или устройство не поддерживает ×2"
         default: return isBundled ? "Готова · локальные веса" : "Недоступна · веса не входят в сборку"
         }
     }
 }
 
+#if !targetEnvironment(simulator)
 @available(iOS 26.0, *)
 final class AppleVideoUpscale {
     static func configuration(width: Int, height: Int) -> VTSuperResolutionScalerConfiguration? {
@@ -142,6 +145,7 @@ final class AppleVideoUpscale {
 
     private final class ProcessingResult: @unchecked Sendable { var error: Error? }
 }
+#endif
 
 // Each render owns its model and smoothing state. Models use RGB SDR image I/O.
 final class SuperResolution {
@@ -183,6 +187,7 @@ final class SuperResolution {
                cancelled: () -> Bool) throws -> CIImage {
         let extent = image.extent.integral
         guard extent.width > 0, extent.height > 0 else { return image }
+        #if !targetEnvironment(simulator)
         if selected == .apple, #available(iOS 26.0, *) {
             guard !backgroundSafe else {
                 throw EditError.message("Для системной модели оставьте приложение открытым.")
@@ -196,6 +201,7 @@ final class SuperResolution {
             }
             return try processor.apply(image, clip: clip, time: time, strength: strength, cancelled: cancelled)
         }
+        #endif
         guard let modelName = selected.fileName else { return image }
         let factor = selected == .esr4 ? 4 : 2
         let magnification = Double(factor)

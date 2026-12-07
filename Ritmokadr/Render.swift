@@ -7,51 +7,51 @@ import Vision
 enum OutputProfile: String, Codable, CaseIterable {
     case compact = "480p H.264 · SDR"
     case hd = "720p H.264 · SDR"
+    case hdMain10 = "720p HEVC Main10 · SDR"
+    case hdHDR = "720p HEVC Main10 · HDR источника"
     case compatible = "1080p H.264 · SDR"
+    case fullMain10 = "1080p HEVC Main10 · SDR"
+    case fullHDR = "1080p HEVC Main10 · HDR источника"
     case qhd = "2K H.264 · SDR"
     case main10SDR = "4K HEVC Main10 · SDR"
     case main10HDR = "4K HEVC Main10 · HDR источника"
+    case ultraH264 = "4K H.264 · SDR"
 
-    var main10: Bool { self == .main10SDR || self == .main10HDR }
+    var main10: Bool { rawValue.contains("HEVC") }
+    var hdr: Bool { rawValue.hasSuffix("HDR источника") }
+    var ultra: Bool { outputResolution == "4K" }
+    var allowsAI: Bool { ultra && !hdr }
 
     var shortLabel: String {
-        switch self {
-        case .compact: "480p"
-        case .hd: "720p"
-        case .compatible: "1080p"
-        case .qhd: "2K"
-        case .main10SDR: "4K SDR"
-        case .main10HDR: "4K HDR"
-        }
+        hdr ? "\(outputResolution) HDR" : outputResolution
     }
 
     var scale: Double {
         switch self {
         case .compact: 4.0 / 9
-        case .hd: 2.0 / 3
-        case .compatible: 1
+        case .hd, .hdMain10, .hdHDR: 2.0 / 3
+        case .compatible, .fullMain10, .fullHDR: 1
         case .qhd: 4.0 / 3
-        case .main10SDR, .main10HDR: 2
+        case .main10SDR, .main10HDR, .ultraH264: 2
         }
     }
 
     var suggestedBitrate: Double {
         switch self {
         case .compact: 3
-        case .hd: 6
-        case .compatible: 10
+        case .hd, .hdMain10, .hdHDR: 6
+        case .compatible, .fullMain10, .fullHDR: 10
         case .qhd: 20
-        case .main10SDR, .main10HDR: 40
+        case .main10SDR, .main10HDR, .ultraH264: 40
         }
     }
 
     var outputResolution: String {
-        if main10 { return "4K" }
-        return shortLabel
+        String(rawValue.prefix { $0 != " " })
     }
 
     func dimensions(canvas: Canvas) -> CGSize {
-        if main10 {
+        if ultra {
             return canvas == .portrait ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
         }
         return CGSize(width: (canvas.size.width * scale / 2).rounded() * 2,
@@ -231,7 +231,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let tracking = clip.trackingStrength ?? 0
                     let stable = clip.correction(clip.stabilization, at: sourceTime)
                     let tracked = clip.correction(clip.tracking, at: sourceTime)
-                    let scale = (instruction.profile.main10 ? min(horizontal, vertical) : max(horizontal, vertical))
+                    let scale = (instruction.profile.ultra ? min(horizontal, vertical) : max(horizontal, vertical))
                         * motion.zoom * (1 + 0.17 * stabilization + 0.24 * tracking)
                     let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                         tx: canvas.midX - bounds.midX * scale + motion.x * canvas.width
@@ -484,13 +484,16 @@ struct RenderPlan {
     static func upscaleDecision(_ project: EditProject, clip: Clip, profile: OutputProfile,
                                 size: CGSize) -> (UpscaleModel?, String?) {
         guard project.appliesAI(to: clip) else { return (nil, nil) }
-        guard profile == .main10SDR else { return (nil, "Для этой модели выберите 4K HEVC SDR.") }
+        guard profile.allowsAI else { return (nil, "Для этой модели выберите экспорт в 4K SDR.") }
         let shortEdge = min(size.width, size.height)
         guard shortEdge.isFinite else { return (nil, "Не удалось определить размеры кадра.") }
         guard shortEdge >= 600 && shortEdge <= 1200 else {
             return (nil, "Короткая сторона \(Int(shortEdge)) px за пределами проверяемых входов 720p и 1080p.")
         }
         if project.requestedModel == .apple {
+            #if targetEnvironment(simulator)
+            return (nil, "Системная модель недоступна в iOS Simulator.")
+            #else
             guard #available(iOS 26.0, *),
                   let setup = AppleVideoUpscale.configuration(width: Int(size.width), height: Int(size.height)) else {
                 return (nil, "Недоступна · устройство или размеры кадра не поддерживаются.")
@@ -501,6 +504,7 @@ struct RenderPlan {
             case .ready: return (.apple, nil)
             @unknown default: return (nil, "Неизвестный статус системной модели.")
             }
+            #endif
         }
         guard let model = project.requestedModel.resolve(shortEdge: shortEdge) else {
             return (nil, project.requestedModel.status.isEmpty ? "Подходящая локальная модель недоступна." : project.requestedModel.status)
@@ -529,7 +533,7 @@ struct RenderPlan {
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
         var color = VideoColor.sdr
-        if profile == .main10HDR {
+        if profile.hdr {
             for clip in project.primary + project.overlays where clip.kind == .video {
                 let source = AVURLAsset(url: media.appendingPathComponent(clip.file))
                 if let track = try await source.loadTracks(withMediaType: .video).first {
@@ -537,15 +541,17 @@ struct RenderPlan {
                     if color != .sdr { break }
                 }
             }
-            guard color != .sdr else { throw EditError.message("В проекте нет видео с тегами HLG или PQ. Выберите 4K SDR.") }
+            guard color != .sdr else { throw EditError.message("В проекте нет видео с тегами HLG или PQ. Выберите SDR.") }
         }
-        switch profile {
-        case .compact, .hd, .compatible, .qhd: video.customVideoCompositorClass = FrameCompositor.self
-        case .main10SDR: video.customVideoCompositorClass = Main10Compositor.self
-        case .main10HDR: video.customVideoCompositorClass = HDRCompositor.self
+        if profile.hdr {
+            video.customVideoCompositorClass = HDRCompositor.self
+        } else if profile.main10 {
+            video.customVideoCompositorClass = Main10Compositor.self
+        } else {
+            video.customVideoCompositorClass = FrameCompositor.self
         }
         let envelope = profile.dimensions(canvas: project.canvas)
-        if profile.main10 {
+        if profile.ultra {
             video.renderSize = preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
         } else {
             video.renderSize = preview && profile.scale > 1 ? project.canvas.size : envelope
@@ -708,7 +714,7 @@ struct RenderPlan {
     }
 
     private static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {
-        if (project.preserveSourceFPS ?? profile.main10),
+        if (project.preserveSourceFPS ?? profile.ultra),
            let fps = project.primary.compactMap(\.sourceFPS).first(where: { $0.isFinite && $0 >= 10 && $0 <= 120 }) {
             for nominal in [24, 30, 60, 120] where abs(Double(fps) - Double(nominal) * 1000 / 1001) < 0.015 {
                 return CMTime(value: 1001, timescale: CMTimeScale(nominal * 1000))

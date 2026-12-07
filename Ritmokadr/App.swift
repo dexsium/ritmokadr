@@ -623,7 +623,7 @@ struct Editor: View {
             if let active { clipInspector(active, tool: tool) }
         case .quality:
             if SuperResolution.available && !project.primary.isEmpty {
-                if profile != .main10SDR {
+                if !profile.allowsAI {
                     Button("Переключить на 4K SDR для ИИ") { profile = .main10SDR }
                 } else {
                     control("Улучшить до 4K · весь проект", project.projectAI ?? 0, 0...1) { value in edit { $0.projectAI = value } }
@@ -875,11 +875,11 @@ struct Editor: View {
                     Text("\(Int(size.width)) × \(Int(size.height))").font(.caption).foregroundStyle(.secondary)
                     Picker("Кодек и цвет", selection: $profile) {
                         ForEach(OutputProfile.allCases.filter { $0.outputResolution == profile.outputResolution }, id: \.self) {
-                            Text($0.main10 ? ($0 == .main10HDR ? "HEVC Main10 · HDR" : "HEVC Main10 · SDR") : "H.264 · SDR").tag($0)
+                            Text($0.main10 ? ($0.hdr ? "HEVC Main10 · HDR" : "HEVC Main10 · SDR") : "H.264 · SDR").tag($0)
                         }
                     }
                     Picker("Частота кадров", selection: Binding(
-                        get: { (project.preserveSourceFPS ?? profile.main10) ? 0 : project.fps },
+                        get: { (project.preserveSourceFPS ?? profile.ultra) ? 0 : project.fps },
                         set: { fps in edit {
                             $0.preserveSourceFPS = fps == 0
                             if fps != 0 { $0.fps = fps }
@@ -902,7 +902,7 @@ struct Editor: View {
                     let estimated = project.duration * ((project.exportBitrate ?? profile.suggestedBitrate) + 0.192) / 8
                     Text("Примерный размер: \(estimated.formatted(.number.precision(.fractionLength(1)))) МБ")
                         .font(.footnote).foregroundStyle(.secondary)
-                    if profile == .main10HDR {
+                    if profile.hdr {
                         Text("Сохраняет HDR из источника. Для ИИ выберите 4K SDR.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
@@ -912,7 +912,7 @@ struct Editor: View {
                     export()
                     showingExportSettings = false
                 }.disabled(exporter.running || project.primary.isEmpty || preparingApple)
-                if let active, active.kind == .video, profile.main10 {
+                if let active, active.kind == .video, profile.ultra {
                     Button("Экспорт выбранного клипа в 4K") {
                         export(clip: active)
                         showingExportSettings = false
@@ -949,9 +949,9 @@ struct Editor: View {
             Text([model.status, model.note].filter { !$0.isEmpty }.joined(separator: "\n"))
                 .font(.footnote).foregroundStyle(.secondary)
             if model != .off {
-                if profile != .main10SDR {
+                if !profile.allowsAI {
                     Button("Преобразовать в SDR и улучшить") { profile = .main10SDR }
-                    if profile == .main10HDR { Button("Сохранить HDR без ИИ") { edit { $0.aiModel = .off } } }
+                    if profile.hdr { Button("Сохранить HDR без ИИ") { edit { $0.aiModel = .off } } }
                 }
                 Toggle("Только выбранные клипы", isOn: Binding(get: { project.aiSelectedOnly == true },
                                                               set: { value in edit { $0.aiSelectedOnly = value } }))
@@ -980,7 +980,7 @@ struct Editor: View {
                 }
                 control("Сила ИИ", project.projectAI ?? 0.65, 0...1) { value in edit { $0.projectAI = value } }
                 Button("До / После в движении") { comparingModels = true }
-                    .disabled(project.primary.isEmpty || profile != .main10SDR)
+                    .disabled(project.primary.isEmpty || !profile.allowsAI)
             }
         }
     }
@@ -1006,6 +1006,7 @@ struct Editor: View {
 
     @available(iOS 26.0, *)
     private func prepareAppleModel() async {
+        #if !targetEnvironment(simulator)
         guard !preparingApple else { return }
         preparingApple = true
         appleProgress = 0
@@ -1035,6 +1036,7 @@ struct Editor: View {
             appleProgress = 1
         } catch { self.error = error.localizedDescription }
         await updateModelSummary()
+        #endif
     }
 
     private var exportProgress: some View {
@@ -1130,12 +1132,12 @@ struct Editor: View {
 
     private var previewCanvas: some View {
         GeometryReader { proxy in
-            let output: CGSize = profile.main10 && project.canvas == .square
+            let output: CGSize = profile.ultra && project.canvas == .square
                 ? CGSize(width: 1920, height: 1080) : project.canvas.size
             let zoom = min(proxy.size.width / output.width, proxy.size.height / output.height)
             let width = output.width * zoom
             let height = output.height * zoom
-            let actualWidth = profile.main10 && project.canvas == .square ? height : width
+            let actualWidth = profile.ultra && project.canvas == .square ? height : width
             let clip = positionedClip
             let base = clip.map { $0.motion(at: cursorSourceTime($0)) }
             let target = canvasDrag.map { dragPosition($0, base: base, width: actualWidth, height: height) }
@@ -1517,7 +1519,7 @@ struct Editor: View {
         }
         if clip.kind != .audio && tool == .quality {
             control("Улучшить качество · Быстро", clip.enhancement, 0...1) { set(clip.id, \.enhancement, $0) }
-            if clip.kind == .video && SuperResolution.available && profile == .main10SDR {
+            if clip.kind == .video && SuperResolution.available && profile.allowsAI {
                 control("Улучшить до 4K · клип", clip.aiStrength ?? project.projectAI ?? 0, 0...1) {
                     set(clip.id, \.aiStrength, Optional($0))
                 }

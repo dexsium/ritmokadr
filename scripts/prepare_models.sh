@@ -15,7 +15,7 @@ curl --fail --location --retry 3 "$upstream/v0.2.5.0/realesr-general-x4v3.pth" -
 8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292  x4.pth
 HASHES
 )
-python -m pip install 'numpy<2' 'torch==2.5.1' 'torchvision==0.20.1' 'coremltools==8.3.0' 'basicsr==1.4.2'
+python -m pip install 'numpy==1.26.4' 'torch==2.5.1' 'torchvision==0.20.1' 'coremltools==8.3.0' 'basicsr==1.4.2'
 python -m pip install --no-deps 'realesrgan==0.3.0'
 python scripts/convert_models.py --x2 "$downloads/x2.pth" --x4 "$downloads/x4.pth"
 piper="$downloads/piper"
