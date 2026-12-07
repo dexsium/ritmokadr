@@ -205,7 +205,8 @@ struct Clip: Identifiable, Codable, Equatable {
         return sourceEnd
     }
 
-    func trimming(leading: Bool, by delta: Double, position: Double, sequential: Bool) -> (clip: Clip, range: ClosedRange<Double>) {
+    func trimming(leading: Bool, by delta: Double, position: Double, sequential: Bool,
+                  visibleEnd: Double? = nil) -> (clip: Clip, range: ClosedRange<Double>) {
         var source = self
         source.sourceStart = 0
         source.sourceEnd = sourceLength
@@ -221,7 +222,10 @@ struct Clip: Identifiable, Codable, Equatable {
             if !sequential { updated.position = max(0, position + offset) }
             return (updated, max(0, position + offset)...(position + length))
         }
-        let next = min(source.length, max(start + minimum, end + delta))
+        let tail = position + length
+        let displayedTail = min(tail, visibleEnd ?? tail)
+        if displayedTail < tail && delta >= 0 { return (self, position...displayedTail) }
+        let next = min(source.length, max(start + minimum, end + delta + displayedTail - tail))
         updated.sourceEnd = source.sourceTime(at: next)
         return (updated, position...(position + updated.length))
     }

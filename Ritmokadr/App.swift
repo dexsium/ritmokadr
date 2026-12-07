@@ -1468,8 +1468,8 @@ struct Editor: View {
     private func previewPlayers(projection: ClipPreviewProjection?, width: CGFloat,
                                 canvasWidth: CGFloat, height: CGFloat) -> some View {
         let players = [player] + [preparedPreview?.player].compactMap { $0 }
-        let baseX = projection?.base.x ?? 0
-        let baseY = projection?.base.y ?? 0
+        let baseX = CGFloat(projection?.base.x ?? 0)
+        let baseY = CGFloat(projection?.base.y ?? 0)
         let pivot = UnitPoint(x: 0.5 + baseX * canvasWidth / max(1, width), y: 0.5 - baseY)
         return ForEach(players, id: \.self) { source in
             let current = source === player
@@ -1958,7 +1958,9 @@ struct Editor: View {
                     if selected {
                         timelineHandles(id: clip.id, range: visibleRange, height: 45,
                                         label: clip.kind == .audio ? "звука" : "клипа", tap: select) { leading, delta in
-                            let updated = clip.trimming(leading: leading, by: delta, position: position, sequential: sequential).clip
+                            let limit = sequential || project.primary.isEmpty ? nil : project.duration
+                            let updated = clip.trimming(leading: leading, by: delta, position: position,
+                                                        sequential: sequential, visibleEnd: limit).clip
                             edit { draft in
                                 for index in draft.primary.indices where draft.primary[index].id == clip.id { draft.primary[index] = updated }
                                 for index in draft.overlays.indices where draft.overlays[index].id == clip.id { draft.overlays[index] = updated }
@@ -2004,8 +2006,9 @@ struct Editor: View {
     private func mediaRangeWhileDragging(_ clip: Clip, range: ClosedRange<Double>,
                                          position: Double, sequential: Bool) -> ClosedRange<Double> {
         guard let trim = timelineTrim, trim.id == clip.id else { return range }
+        let limit = sequential || project.primary.isEmpty ? nil : project.duration
         let preview = clip.trimming(leading: trim.leading, by: trim.translation / scale + timelineTrimTravel,
-                                    position: position, sequential: sequential)
+                                    position: position, sequential: sequential, visibleEnd: limit)
         if sequential && trim.leading {
             return preview.range.lowerBound...(preview.range.lowerBound + preview.clip.length)
         }
@@ -2379,7 +2382,9 @@ struct Editor: View {
 
     private func seek(_ value: Double, snap: Bool = false) {
         time = min(project.timelineDuration, max(0, snap ? snapped(value) : value))
-        player.seek(to: timelineTime(time), toleranceBefore: .zero, toleranceAfter: .zero)
+        let frame = player.currentItem?.videoComposition?.frameDuration.seconds ?? 0
+        let displayedTime = min(time, max(0, project.timelineDuration - frame))
+        player.seek(to: timelineTime(displayedTime), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     private func snapped(_ value: Double, includeCursor: Bool = false) -> Double {

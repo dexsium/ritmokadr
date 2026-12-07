@@ -933,6 +933,8 @@ enum ExportSmoke {
             let soundTrim = imported.trimming(leading: true, by: 0.25, position: 0, sequential: false).clip
             try require(abs(soundTrim.sourceStart - 0.25) < 0.001 && abs(soundTrim.position - 0.25) < 0.001,
                         "Leading sound trim did not preserve sync")
+            let capped = imported.trimming(leading: false, by: -0.1, position: 0, sequential: false, visibleEnd: 0.6)
+            try require(abs(capped.clip.length - 0.5) < 0.001, "Trailing sound handle did not track the visible boundary")
             let cleaned = folder.appendingPathComponent("clean.caf")
             try await Media.cleanSpeech(from: audio, to: cleaned, strength: 1)
             let dry = try rms(audio)
