@@ -186,6 +186,7 @@ struct Editor: View {
     @State private var error: String?
     @State private var busy: String?
     @State private var exportTask: Task<Void, Never>?
+    @State private var showingExport = false
     @State private var profile: OutputProfile = .compatible
     @State private var progress = 0.0
     @State private var exported: URL?
@@ -220,25 +221,13 @@ struct Editor: View {
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu("Экспорт") {
-                    Picker("Профиль", selection: $profile) {
-                        ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    if profile == .main10HDR && SuperResolution.available {
-                        Text("HDR сохраняется без Core ML. Для ИИ выберите 4K SDR.")
-                    }
-                    if profile != .compatible {
-                        Toggle("Частота первого видеоклипа", isOn: Binding(
-                            get: { project.preserveSourceFPS != false },
-                            set: { value in edit { $0.preserveSourceFPS = value } }
-                        ))
-                    }
-                    Button("Начать экспорт проекта") { export() }
-                    if let active, active.kind == .video, profile != .compatible {
-                        Button("Экспорт выбранного клипа в 4K") { export(clip: active) }
-                    }
-                }.disabled(project.primary.isEmpty || exportTask != nil)
+                Button("Экспорт") { showingExport = true }
+                    .buttonStyle(.borderedProminent).foregroundStyle(.black)
+                    .disabled(project.primary.isEmpty)
             }
+        }
+        .sheet(isPresented: $showingExport) {
+            exportSheet.interactiveDismissDisabled(exportTask != nil)
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio], allowsMultipleSelection: replacing == nil) { result in
             let target = replacing
@@ -275,7 +264,7 @@ struct Editor: View {
             if let observer { player.removeTimeObserver(observer); self.observer = nil }
             exportTask?.cancel()
         }
-        .alert("Ритмокадр", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+        .alert("Ритмокадр", isPresented: Binding(get: { error != nil && !showingExport }, set: { if !$0 { error = nil } })) {
             Button("OK") {}
         } message: { Text(error ?? "") }
     }
@@ -373,20 +362,80 @@ struct Editor: View {
 
     @ViewBuilder private var statusPanel: some View {
         if let busy { ProgressView(busy).font(.caption).padding(6) }
-        if exportTask != nil {
-            HStack {
-                ProgressView(value: progress)
-                Button("Отменить экспорт") { exportTask?.cancel() }
-            }.padding(9)
+    }
+
+    private var exportSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    if exportTask != nil || exported != nil {
+                        exportProgress
+                    } else {
+                        Picker("Профиль видео", selection: $profile) {
+                            ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.inline)
+                        if profile == .main10HDR && SuperResolution.available {
+                            Text("В профиле HDR сохраняется цветовой диапазон источника. Для локального ИИ выберите 4K SDR.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if profile != .compatible {
+                            Toggle("Частота первого видеоклипа", isOn: Binding(
+                                get: { project.preserveSourceFPS != false },
+                                set: { value in edit { $0.preserveSourceFPS = value } }
+                            ))
+                        }
+                        Button { export() } label: {
+                            Label("Экспортировать проект", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+                        if let active, active.kind == .video, profile != .compatible {
+                            Button("Экспортировать выбранный клип в 4K") { export(clip: active) }
+                        }
+                    }
+                }.frame(maxWidth: 520).padding(22).frame(maxWidth: .infinity)
+            }
+            .background(surface).navigationTitle("Экспорт видео").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Закрыть") { showingExport = false }.disabled(exportTask != nil)
+                }
+            }
+            .alert("Экспорт", isPresented: Binding(get: { error != nil && showingExport }, set: { if !$0 { error = nil } })) {
+                Button("OK") {}
+            } message: { Text(error ?? "") }
         }
-        if let exported {
-            HStack {
+    }
+
+    private var exportProgress: some View {
+        let fraction = exported == nil ? progress : 1
+        return VStack(spacing: 21) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 28).stroke(accent.opacity(0.18), lineWidth: 6)
+                RoundedRectangle(cornerRadius: 28).trim(from: 0, to: fraction)
+                    .stroke(accent, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .animation(.easeOut(duration: 0.22), value: fraction)
+                if exported != nil {
+                    Image(systemName: "checkmark").font(.system(size: 42, weight: .semibold)).foregroundStyle(accent)
+                } else {
+                    Text(fraction.formatted(.percent.precision(.fractionLength(0))))
+                        .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                        .contentTransition(.numericText())
+                }
+            }.frame(width: 142, height: 142).padding(.top, 24)
+            Text(exported == nil ? "Экспортируем видео" : "Видео готово").font(.title2.bold())
+            Text(profile.rawValue).font(.footnote).foregroundStyle(.secondary)
+            if let exported {
                 Button(saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
                     Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); saved = true } }
-                }.disabled(saved || busy != nil)
-                ShareLink(item: exported)
-            }.buttonStyle(.bordered).padding(6)
-        }
+                }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(saved || busy != nil)
+                HStack(spacing: 20) {
+                    ShareLink(item: exported)
+                    Button("Настройки экспорта") { self.exported = nil }
+                }
+            } else {
+                Button("Отменить экспорт", role: .cancel) { exportTask?.cancel() }
+            }
+        }.frame(maxWidth: .infinity)
     }
 
     private var preview: some View {
@@ -510,10 +559,48 @@ struct Editor: View {
                             }
                             return true
                         }
+                        .overlay(alignment: .leading) {
+                            if selected == clip.id && width > 34 {
+                                trimHandle(clip, leading: true)
+                            }
+                        }
+                        .overlay(alignment: .trailing) {
+                            if selected == clip.id && width > 34 {
+                                trimHandle(clip, leading: false)
+                            }
+                        }
                         .offset(x: position * scale)
                 }
             }
-        }.frame(height: 35).accessibilityLabel(title)
+        }.frame(height: 35)
+            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+            .dropDestination(for: String.self) { items, location in
+                guard !sequential, let payload = items.first, let id = UUID(uuidString: payload),
+                      clips.contains(where: { $0.id == id }) else { return false }
+                let position = min(max(0, project.duration - 0.04), max(0, snapped(location.x / scale, includeCursor: true)))
+                set(id, \.position, position)
+                selected = id
+                return true
+            }
+            .accessibilityLabel(title)
+    }
+
+    private func trimHandle(_ clip: Clip, leading: Bool) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .rotationEffect(.degrees(90))
+            .font(.system(size: 7, weight: .bold)).foregroundStyle(.black)
+            .frame(width: 14, height: 35)
+            .background(accent, in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 4).onEnded { drag in
+                let delta = drag.translation.width / scale * clip.speed
+                let edge = leading ? clip.sourceStart : clip.sourceEnd
+                let lower = leading ? 0 : clip.sourceStart + 0.04
+                let upper = leading ? clip.sourceEnd - 0.04 : clip.sourceLength
+                set(clip.id, leading ? \.sourceStart : \.sourceEnd, min(max(lower, upper), max(lower, edge + delta)))
+            })
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder private func clipInspector(_ clip: Clip, tool: EditingTool) -> some View {
