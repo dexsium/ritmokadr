@@ -512,7 +512,8 @@ struct RenderPlan {
         guard shortEdge >= 600 && shortEdge <= 1200 else {
             return (nil, "Короткая сторона \(Int(shortEdge)) px за пределами проверяемых входов 720p и 1080p.")
         }
-        if project.requestedModel == .apple {
+        let configuredModel = project.requestedModel(for: clip)
+        if configuredModel == .apple {
             #if targetEnvironment(simulator)
             return (nil, "Системная модель недоступна в iOS Simulator.")
             #else
@@ -528,8 +529,8 @@ struct RenderPlan {
             }
             #endif
         }
-        guard let model = project.requestedModel.resolve(shortEdge: shortEdge) else {
-            return (nil, project.requestedModel.status.isEmpty ? "Подходящая локальная модель недоступна." : project.requestedModel.status)
+        guard let model = configuredModel.resolve(shortEdge: shortEdge) else {
+            return (nil, configuredModel.status.isEmpty ? "Подходящая локальная модель недоступна." : configuredModel.status)
         }
         return (model, nil)
     }

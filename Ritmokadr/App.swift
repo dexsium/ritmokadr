@@ -254,7 +254,7 @@ private enum EditingTool: String {
     }
 }
 
-private enum InspectorMode { case full, trim, speed, format, transform }
+private enum InspectorMode { case full, trim, speed, format, transform, clipModel }
 
 private struct InspectorRoute: Identifiable {
     let id = UUID()
@@ -391,6 +391,11 @@ struct Editor: View {
                 .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { inspector = nil } } }
             }.presentationDetents([.medium, .large])
+                .sheet(isPresented: $comparingModels) {
+                    let clip = positionedClip
+                    ComparisonPlayback(project: project, directory: library.media,
+                                       time: clip.flatMap { project.offset(of: $0.id) } ?? time)
+                }
         }
         .sheet(isPresented: $showingTitleTiming) {
             NavigationStack {
@@ -578,6 +583,7 @@ struct Editor: View {
             inspectorAction("Цветокоррекция", icon: "slider.horizontal.3", tool: tool)
         case .quality:
             inspectorAction("Улучшение", icon: "wand.and.stars", tool: tool)
+            inspectorAction("Модель клипа", icon: "cpu", tool: tool, mode: .clipModel)
             textAction("Экспорт", icon: "square.and.arrow.up") { showingExportSettings = true }
         case .templates:
             textAction("Каталог", icon: "rectangle.grid.2x2") { showingMaterials = true }
@@ -766,6 +772,10 @@ struct Editor: View {
             if mode != .format, let active { clipInspector(active, tool: tool) }
             else if mode == .transform { Text("Выберите клип на таймлайне.").foregroundStyle(.secondary) }
         case .quality:
+            if mode == .clipModel {
+                if let clip = positionedClip, clip.kind == .video { clipModelSettings(clip) }
+                else { Text("Выберите видеоклип на таймлайне.").foregroundStyle(.secondary) }
+            } else {
             if SuperResolution.available && !project.primary.isEmpty {
                 if !profile.allowsAI {
                     Button("Переключить на 4K SDR для ИИ") { profile = .main10SDR }
@@ -776,6 +786,7 @@ struct Editor: View {
             if let active { clipInspector(active, tool: tool) }
             else if !SuperResolution.available || project.primary.isEmpty {
                 Text("Выберите клип, чтобы настроить улучшение.").foregroundStyle(.secondary)
+            }
             }
         case .color:
             if let clip = active, clip.kind != .audio {
@@ -813,6 +824,40 @@ struct Editor: View {
             Button("Сохранить оформление проекта как шаблон") { library.storeTemplate(of: project) }
                 .disabled(project.primary.isEmpty)
         }
+    }
+
+    private func clipModelSettings(_ clip: Clip) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(clip.name).font(.headline)
+            Picker("ИИ-модель этого клипа", selection: Binding(
+                get: { clip.aiModelOverride }, set: { set(clip.id, \.aiModelOverride, $0) }
+            )) {
+                Text("Как в проекте").tag(nil as UpscaleModel?)
+                ForEach(UpscaleModel.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+            }
+            let model = project.requestedModel(for: clip)
+            Text(model.note).font(.footnote).foregroundStyle(.secondary)
+            if model != .off {
+                if !profile.allowsAI {
+                    Button("Выбрать 4K SDR для обработки") { profile = .main10SDR }
+                }
+                if let summary = modelSummary[clip.id] {
+                    Text(summary).font(.caption.weight(.semibold))
+                }
+                if model == .apple, #available(iOS 26.0, *) {
+                    if preparingApple {
+                        ProgressView("Подготовка модели Apple", value: appleProgress)
+                    } else if modelSummary[clip.id]?.hasPrefix("Нужно загрузить") == true {
+                        Button("Загрузить системную модель") { Task { await prepareAppleModel(only: clip.id) } }
+                    }
+                }
+                control("Сила ИИ для клипа", clip.aiStrength ?? project.projectAI ?? 0.65, 0...1) {
+                    set(clip.id, \.aiStrength, Optional($0))
+                }
+                Button("До / После в движении") { comparingModels = true }.disabled(!profile.allowsAI)
+            }
+        }
+        .task(id: project) { await updateModelSummary() }
     }
 
     private var materialLibrary: some View {
@@ -1080,8 +1125,8 @@ struct Editor: View {
     }
 
     @ViewBuilder private var modelSettings: some View {
-        Section("ИИ-улучшение") {
-            Picker("Модель", selection: Binding(get: { project.requestedModel }, set: { model in
+        Section("ИИ по умолчанию для проекта") {
+            Picker("Модель проекта", selection: Binding(get: { project.requestedModel }, set: { model in
                 edit {
                     $0.aiModel = model
                     if model != .off && ($0.projectAI ?? 0) <= 0 { $0.projectAI = 0.65 }
@@ -1092,15 +1137,15 @@ struct Editor: View {
             let model = project.requestedModel
             Text([model.status, model.note].filter { !$0.isEmpty }.joined(separator: "\n"))
                 .font(.footnote).foregroundStyle(.secondary)
-            if model != .off {
+            if model != .off || clips.contains(where: project.appliesAI) {
                 if !profile.allowsAI {
                     Button("Преобразовать в SDR и улучшить") { profile = .main10SDR }
-                    if profile.hdr { Button("Сохранить HDR без ИИ") { edit { $0.aiModel = .off } } }
+                    if profile.hdr { Button("Сохранить HDR без ИИ") { edit { $0.aiSkipIncompatible = true } } }
                 }
                 Toggle("Только выбранные клипы", isOn: Binding(get: { project.aiSelectedOnly == true },
                                                               set: { value in edit { $0.aiSelectedOnly = value } }))
                 ForEach(clips.filter { $0.kind == .video }) { clip in
-                    if project.aiSelectedOnly == true {
+                    if project.aiSelectedOnly == true && clip.aiModelOverride == nil {
                         Toggle(clip.name, isOn: Binding(get: { project.aiSelectedClips?.contains(clip.id) == true }, set: { value in
                             edit {
                                 var chosen = Set($0.aiSelectedClips ?? [])
@@ -1115,7 +1160,7 @@ struct Editor: View {
                 }
                 Toggle("Оставлять несовместимые клипы без ИИ", isOn: Binding(get: { project.aiSkipIncompatible == true },
                     set: { value in edit { $0.aiSkipIncompatible = value } }))
-                if model == .apple, #available(iOS 26.0, *) {
+                if clips.contains(where: { project.requestedModel(for: $0) == .apple }), #available(iOS 26.0, *) {
                     if preparingApple {
                         ProgressView("Подготовка модели Apple", value: appleProgress)
                     } else if modelSummary.values.contains(where: { $0.hasPrefix("Нужно загрузить") }) {
@@ -1149,14 +1194,14 @@ struct Editor: View {
     }
 
     @available(iOS 26.0, *)
-    private func prepareAppleModel() async {
+    private func prepareAppleModel(only clipID: UUID? = nil) async {
         #if !targetEnvironment(simulator)
         guard !preparingApple else { return }
         preparingApple = true
         appleProgress = 0
         defer { preparingApple = false }
         do {
-            let candidates = clips.filter { project.appliesAI(to: $0) }
+            let candidates = clips.filter { project.requestedModel(for: $0) == .apple && (clipID == nil || $0.id == clipID) }
             for (index, clip) in candidates.enumerated() {
                 let asset = AVURLAsset(url: library.media.appendingPathComponent(clip.file))
                 guard let track = try await asset.loadTracks(withMediaType: .video).first else { continue }

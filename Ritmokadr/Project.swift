@@ -168,6 +168,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var cleanAudioFile: String?
     var isReversed: Bool?
     var aiStrength: Double?
+    var aiModelOverride: UpscaleModel?
     var sourceFPS: Float?
     var isDialogue: Bool?
     var motion: [MotionKey]?
@@ -335,9 +336,15 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     var requestedModel: UpscaleModel { aiModel ?? ((projectAI ?? 0) > 0 ? .automatic : .off) }
 
+    func requestedModel(for clip: Clip) -> UpscaleModel {
+        guard clip.kind == .video else { return .off }
+        if let model = clip.aiModelOverride { return model }
+        if aiSelectedOnly == true && aiSelectedClips?.contains(clip.id) != true { return .off }
+        return requestedModel
+    }
+
     func appliesAI(to clip: Clip) -> Bool {
-        clip.kind == .video && requestedModel != .off
-            && (aiSelectedOnly != true || aiSelectedClips?.contains(clip.id) == true)
+        requestedModel(for: clip) != .off
     }
 
     var duration: Double {
