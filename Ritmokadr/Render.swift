@@ -70,9 +70,10 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let profile: OutputProfile
     let color: VideoColor
     let projectSize: CGSize
+    let backgroundSafe: Bool
 
     init(range: CMTimeRange, layers: [FrameLayer], captions: [Caption], offset: Double, comparison: Bool,
-         profile: OutputProfile, color: VideoColor, projectSize: CGSize) {
+         profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
@@ -81,15 +82,14 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.profile = profile
         self.color = color
         self.projectSize = projectSize
+        self.backgroundSafe = backgroundSafe
         requiredSourceTrackIDs = layers.compactMap { $0.track.map { NSNumber(value: $0) } }
     }
 }
 
 class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
-    private let context = CIContext(options: [
-        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
-        .workingFormat: NSNumber(value: CIFormat.RGBAh.rawValue)
-    ])
+    private lazy var context = makeContext(software: false)
+    private lazy var softwareContext = makeContext(software: true)
     private let queue = DispatchQueue(label: "Ritmokadr.frames")
     var pixelFormat: OSType { kCVPixelFormatType_32BGRA }
     var supportsHDRSourceFrames: Bool { false }
@@ -101,11 +101,19 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         [kCVPixelBufferPixelFormatTypeKey as String: [pixelFormat]]
     }
     private let titleCache = NSCache<NSString, CIImage>()
-    private lazy var superResolution = SuperResolution()
+    private var superResolution: SuperResolution?
     private let cancellationLock = NSLock()
     private var generation = 0
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+
+    private func makeContext(software: Bool) -> CIContext {
+        CIContext(options: [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
+            .workingFormat: NSNumber(value: CIFormat.RGBAh.rawValue),
+            .useSoftwareRenderer: software
+        ])
+    }
 
     func cancelAllPendingVideoCompositionRequests() {
         cancellationLock.lock()
@@ -156,7 +164,9 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let original = image.transformed(by: transform)
                     if layer.aiStrength > 0 {
                         do {
-                            image = try self.superResolution.apply(image, clip: clip.id, time: request.compositionTime.seconds,
+                            let processor = self.superResolution ?? SuperResolution(backgroundSafe: instruction.backgroundSafe)
+                            self.superResolution = processor
+                            image = try processor.apply(image, clip: clip.id, time: request.compositionTime.seconds,
                                                                    strength: layer.aiStrength) {
                                 started != self.currentGeneration()
                             }
@@ -201,7 +211,8 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, instruction.color.primaries as CFString, .shouldPropagate)
                 CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, instruction.color.transfer as CFString, .shouldPropagate)
                 CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, instruction.color.matrix as CFString, .shouldPropagate)
-                self.context.render(frame.cropped(to: outputBounds), to: output, bounds: outputBounds, colorSpace: instruction.color.space)
+                let context = instruction.backgroundSafe ? self.softwareContext : self.context
+                context.render(frame.cropped(to: outputBounds), to: output, bounds: outputBounds, colorSpace: instruction.color.space)
                 if started == self.currentGeneration() { request.finish(withComposedVideoFrame: output) }
                 else { request.finishCancelledRequest() }
             }
@@ -266,7 +277,8 @@ struct RenderPlan {
     }
 
     static func make(_ project: EditProject, media: URL, comparison: Bool = false,
-                     profile: OutputProfile = .compatible, preview: Bool = false) async throws -> RenderPlan {
+                     profile: OutputProfile = .compatible, preview: Bool = false,
+                     backgroundSafe: Bool = false) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
@@ -398,7 +410,7 @@ struct RenderPlan {
                 let range = CMTimeRange(start: timelineTime(start), end: timelineTime(stop))
                 instructions.append(FrameInstruction(range: range, layers: layers,
                     captions: project.captions.filter { $0.clipID == clip.id }, offset: offset, comparison: comparison,
-                    profile: profile, color: color, projectSize: project.canvas.size))
+                    profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe))
             }
             offset = end
         }

@@ -18,7 +18,8 @@ final class SuperResolution {
     private var loaded: [String: MLModel] = [:]
     private let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
     private let gray = CGColorSpace(name: CGColorSpace.linearGray)!
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let context: CIContext
+    private let backgroundSafe: Bool
     private let matchLuma = CIColorKernel(source: """
         kernel vec4 matchLuma(__sample original, __sample inferred, float strength) {
             vec3 weights = vec3(0.2126, 0.7152, 0.0722);
@@ -30,6 +31,11 @@ final class SuperResolution {
             return vec4(clamp(result, 0.0, 1.0), original.a);
         }
         """)
+
+    init(backgroundSafe: Bool) {
+        self.backgroundSafe = backgroundSafe
+        context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: backgroundSafe])
+    }
 
     func apply(_ image: CIImage, clip: UUID, time: Double, strength: Double,
                cancelled: () -> Bool) throws -> CIImage {
@@ -77,7 +83,7 @@ final class SuperResolution {
             throw EditError.message("Модель \(name) отсутствует в этой сборке.")
         }
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        config.computeUnits = backgroundSafe ? .cpuOnly : .all
         let model = try MLModel(contentsOf: url, configuration: config)
         loaded[name] = model
         return model

@@ -1,9 +1,150 @@
 import AVFoundation
+import BackgroundTasks
+import Combine
 import CoreImage
 import Photos
 import Speech
 import UniformTypeIdentifiers
 import VideoToolbox
+import UIKit
+
+@MainActor
+final class ExportSession: ObservableObject {
+    static let shared = ExportSession()
+    private static let identifier = (Bundle.main.bundleIdentifier ?? "com.dexsium.ritmokadr") + ".export"
+
+    @Published private(set) var progress = 0.0
+    @Published private(set) var running = false
+    @Published private(set) var result: URL?
+    @Published private(set) var projectID: UUID?
+    @Published private(set) var profile: OutputProfile = .compatible
+    @Published var error: String?
+    @Published var saved = false
+
+    private var work: Task<Void, Never>?
+    private var backgroundTask: BGTask?
+    private var lease = UIBackgroundTaskIdentifier.invalid
+    private var registered = false
+    private var requested = false
+
+    func register() {
+        guard #available(iOS 26.0, *), !registered else { return }
+        registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.identifier, using: .main) { task in
+            MainActor.assumeIsolated { self.attach(task) }
+        }
+    }
+
+    func start(project: EditProject, media: URL, profile: OutputProfile) {
+        guard !running else {
+            error = "Дождитесь завершения текущего экспорта."
+            return
+        }
+        result = nil
+        error = nil
+        saved = false
+        progress = 0
+        running = true
+        projectID = project.id
+        self.profile = profile
+        lease = UIApplication.shared.beginBackgroundTask(withName: "Ritmokadr video export") { [weak self] in
+            MainActor.assumeIsolated { self?.expireLease() }
+        }
+        if #available(iOS 26.0, *), registered {
+            let request = BGContinuedProcessingTaskRequest(identifier: Self.identifier, title: "Ритмокадр",
+                                                           subtitle: "Экспорт видео")
+            request.strategy = .fail
+            do {
+                try BGTaskScheduler.shared.submit(request)
+                requested = true
+            } catch {
+                // Keep the standard UIKit background allowance when the scheduler is busy.
+            }
+        }
+        work = Task {
+            let url = URL.temporaryDirectory.appendingPathComponent("Ritmokadr-\(UUID().uuidString).mp4")
+            var completed = false
+            defer {
+                if !completed { try? FileManager.default.removeItem(at: url) }
+                finish(success: completed)
+            }
+            do {
+                let plan = try await RenderPlan.make(project, media: media, profile: profile, backgroundSafe: true)
+                try await Exporter.write(plan, to: url) { fraction in
+                    Task { @MainActor in
+                        guard self.running else { return }
+                        self.updateProgress(fraction)
+                    }
+                }
+                try Task.checkCancellation()
+                updateProgress(1)
+                result = url
+                completed = true
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    func cancel() { work?.cancel() }
+
+    func clearResult() {
+        guard !running else { return }
+        result = nil
+    }
+
+    @available(iOS 26.0, *)
+    private func attach(_ task: BGTask) {
+        guard let continued = task as? BGContinuedProcessingTask, running, requested else {
+            task.setTaskCompleted(success: false)
+            return
+        }
+        backgroundTask = continued
+        requested = false
+        continued.progress.totalUnitCount = 1000
+        continued.expirationHandler = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.backgroundTask === continued else { return }
+                self.error = "iOS остановила фоновый экспорт. Запустите экспорт снова."
+                self.cancel()
+            }
+        }
+        updateProgress(progress)
+        endLease()
+    }
+
+    private func updateProgress(_ fraction: Double) {
+        progress = max(progress, min(1, fraction))
+        if #available(iOS 26.0, *), let task = backgroundTask as? BGContinuedProcessingTask {
+            task.progress.completedUnitCount = Int64(progress * 1000)
+        }
+    }
+
+    private func expireLease() {
+        if backgroundTask == nil {
+            error = "Время фонового экспорта истекло. Запустите экспорт снова."
+            cancel()
+        }
+        endLease()
+    }
+
+    private func finish(success: Bool) {
+        if requested {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.identifier)
+            requested = false
+        }
+        backgroundTask?.setTaskCompleted(success: success)
+        backgroundTask = nil
+        endLease()
+        work = nil
+        running = false
+    }
+
+    private func endLease() {
+        guard lease != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(lease)
+        lease = .invalid
+    }
+}
 
 enum Media {
     static func ingest(_ url: URL, into directory: URL) async throws -> Clip {
@@ -194,7 +335,11 @@ actor StillClock {
         var buffer: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
         guard let buffer else { throw EditError.message("Нет буфера кадра для фото.") }
-        CIContext().render(CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64)), to: buffer)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let address = CVPixelBufferGetBaseAddress(buffer) {
+            memset(address, 0, CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer))
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
         for frame in 0..<2 {
             while !input.isReadyForMoreMediaData {
                 guard writer.status == .writing else { throw writer.error ?? EditError.message("Не удалось подготовить фото.") }

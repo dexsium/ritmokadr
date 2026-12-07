@@ -29,16 +29,25 @@ struct PhotoAsset: Transferable {
 @main
 struct RitmokadrApp: App {
     @StateObject private var library = Library()
+    @UIApplicationDelegateAdaptor(RitmokadrDelegate.self) private var delegate
 
     var body: some Scene {
         WindowGroup {
             ProjectsView(library: library)
+                .environmentObject(ExportSession.shared)
                 .preferredColorScheme(.dark)
                 .tint(accent)
                 .alert("Хранилище проектов", isPresented: Binding(
                     get: { library.error != nil }, set: { if !$0 { library.error = nil } }
                 )) { Button("OK") {} } message: { Text(library.error ?? "") }
         }
+    }
+}
+
+final class RitmokadrDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        ExportSession.shared.register()
+        return true
     }
 }
 
@@ -185,12 +194,10 @@ struct Editor: View {
     @GestureState private var magnification = 1.0
     @State private var error: String?
     @State private var busy: String?
-    @State private var exportTask: Task<Void, Never>?
+    @EnvironmentObject private var exporter: ExportSession
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showingExport = false
     @State private var profile: OutputProfile = .compatible
-    @State private var progress = 0.0
-    @State private var exported: URL?
-    @State private var saved = false
     @State private var dragging: UUID?
     @State private var tool: EditingTool?
 
@@ -204,6 +211,8 @@ struct Editor: View {
     private var marker: Marker? { project.markers.first { $0.id == selectedMarker } }
     private var caption: Caption? { project.captions.first { $0.id == selectedCaption } }
     private var scale: Double { min(280, max(14, pointsPerSecond * magnification)) }
+    private var exporting: Bool { exporter.projectID == project.id && exporter.running }
+    private var exported: URL? { exporter.projectID == project.id ? exporter.result : nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -227,7 +236,7 @@ struct Editor: View {
             }
         }
         .sheet(isPresented: $showingExport) {
-            exportSheet.interactiveDismissDisabled(exportTask != nil)
+            exportSheet
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio], allowsMultipleSelection: replacing == nil) { result in
             let target = replacing
@@ -254,6 +263,13 @@ struct Editor: View {
         .task(id: project) { await refresh() }
         .onChange(of: compare) { _, _ in Task { await refresh() } }
         .onChange(of: profile) { _, _ in Task { await refresh() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { player.pause() } }
+        .onChange(of: exporter.error) { _, message in
+            if exporter.projectID == project.id, let message {
+                error = message
+                exporter.error = nil
+            }
+        }
         .onAppear {
             observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) {
                 if player.rate != 0 { time = $0.seconds }
@@ -262,7 +278,6 @@ struct Editor: View {
         .onDisappear {
             player.pause()
             if let observer { player.removeTimeObserver(observer); self.observer = nil }
-            exportTask?.cancel()
         }
         .alert("Ритмокадр", isPresented: Binding(get: { error != nil && !showingExport }, set: { if !$0 { error = nil } })) {
             Button("OK") {}
@@ -368,7 +383,7 @@ struct Editor: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    if exportTask != nil || exported != nil {
+                    if exporting || exported != nil {
                         exportProgress
                     } else {
                         Picker("Профиль видео", selection: $profile) {
@@ -387,9 +402,9 @@ struct Editor: View {
                         Button { export() } label: {
                             Label("Экспортировать проект", systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity, minHeight: 40)
-                        }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+                        }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(exporter.running)
                         if let active, active.kind == .video, profile != .compatible {
-                            Button("Экспортировать выбранный клип в 4K") { export(clip: active) }
+                            Button("Экспортировать выбранный клип в 4K") { export(clip: active) }.disabled(exporter.running)
                         }
                     }
                 }.frame(maxWidth: 520).padding(22).frame(maxWidth: .infinity)
@@ -397,7 +412,7 @@ struct Editor: View {
             .background(surface).navigationTitle("Экспорт видео").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Закрыть") { showingExport = false }.disabled(exportTask != nil)
+                    Button("Закрыть") { showingExport = false }
                 }
             }
             .alert("Экспорт", isPresented: Binding(get: { error != nil && showingExport }, set: { if !$0 { error = nil } })) {
@@ -407,7 +422,7 @@ struct Editor: View {
     }
 
     private var exportProgress: some View {
-        let fraction = exported == nil ? progress : 1
+        let fraction = exported == nil ? exporter.progress : 1
         return VStack(spacing: 21) {
             ZStack {
                 RoundedRectangle(cornerRadius: 28).stroke(accent.opacity(0.18), lineWidth: 6)
@@ -423,17 +438,17 @@ struct Editor: View {
                 }
             }.frame(width: 142, height: 142).padding(.top, 24)
             Text(exported == nil ? "Экспортируем видео" : "Видео готово").font(.title2.bold())
-            Text(profile.rawValue).font(.footnote).foregroundStyle(.secondary)
+            Text(exporter.profile.rawValue).font(.footnote).foregroundStyle(.secondary)
             if let exported {
-                Button(saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
-                    Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); saved = true } }
-                }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(saved || busy != nil)
+                Button(exporter.saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
+                    Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); exporter.saved = true } }
+                }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(exporter.saved || busy != nil)
                 HStack(spacing: 20) {
                     ShareLink(item: exported)
-                    Button("Настройки экспорта") { self.exported = nil }
+                    Button("Настройки экспорта") { exporter.clearResult() }
                 }
             } else {
-                Button("Отменить экспорт", role: .cancel) { exportTask?.cancel() }
+                Button("Отменить экспорт", role: .cancel) { exporter.cancel() }
             }
         }.frame(maxWidth: .infinity)
     }
@@ -478,14 +493,7 @@ struct Editor: View {
     private var timeline: some View {
         ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 4) {
-                Rectangle().fill(.white.opacity(0.10)).frame(height: 23)
-                    .overlay(alignment: .leading) {
-                        Text("Шкала · \(stamp(project.duration))").font(.caption2).padding(.leading, 5)
-                    }
-                    .gesture(DragGesture(minimumDistance: 0).onChanged {
-                        player.pause()
-                        seek($0.location.x / scale, snap: true)
-                    })
+                timeRuler
                 clipLane(project.primary, title: "Видео", color: .indigo, sequential: true)
                 if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
                 if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal) }
@@ -523,6 +531,30 @@ struct Editor: View {
             .simultaneousGesture(MagnifyGesture().updating($magnification) { value, state, _ in state = value.magnification }
                 .onEnded { pointsPerSecond = min(280, max(14, pointsPerSecond * $0.magnification)) })
         }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var timeRuler: some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.10))
+            Text(stamp(project.duration)).font(.caption2.monospacedDigit()).padding(.leading, 8)
+            Image(systemName: "arrowtriangle.down.fill")
+                .font(.system(size: 13, weight: .bold)).foregroundStyle(accent)
+                .offset(x: time * scale - 5)
+        }.frame(height: 36)
+            .contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 0)
+                .onChanged { drag in
+                    player.pause()
+                    seek(drag.location.x / scale)
+                }
+                .onEnded { drag in seek(drag.location.x / scale, snap: true) })
+            .accessibilityLabel("Курсор таймлайна")
+            .accessibilityValue(stamp(time))
+            .accessibilityAdjustableAction { direction in
+                let frame = 1 / Double(project.fps)
+                if direction == .increment { seek(time + frame) }
+                if direction == .decrement { seek(time - frame) }
+            }
     }
 
     private func clipLane(_ clips: [Clip], title: String, color: Color, sequential: Bool = false) -> some View {
@@ -959,27 +991,8 @@ struct Editor: View {
             snapshot.audio = []
             snapshot.captions = project.captions.filter { $0.clipID == clip.id }
         }
-        let directory = library.media
-        let mode = profile
-        progress = 0
-        saved = false
-        exported = nil
-        exportTask = Task {
-            defer { exportTask = nil }
-            let url = URL.temporaryDirectory.appendingPathComponent("Ritmokadr-\(UUID().uuidString).mp4")
-            do {
-                let plan = try await RenderPlan.make(snapshot, media: directory, profile: mode)
-                try await Exporter.write(plan, to: url) { fraction in
-                    Task { @MainActor in progress = fraction }
-                }
-                exported = url
-            } catch is CancellationError {
-                try? FileManager.default.removeItem(at: url)
-            } catch {
-                try? FileManager.default.removeItem(at: url)
-                self.error = error.localizedDescription
-            }
-        }
+        player.pause()
+        exporter.start(project: snapshot, media: library.media, profile: profile)
     }
 
     private func run(_ title: String, action: () async throws -> Void) async {
