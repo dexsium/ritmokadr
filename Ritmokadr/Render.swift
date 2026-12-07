@@ -233,11 +233,18 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let tracked = clip.correction(clip.tracking, at: sourceTime)
                     let scale = (instruction.profile.ultra ? min(horizontal, vertical) : max(horizontal, vertical))
                         * motion.zoom * (1 + 0.17 * stabilization + 0.24 * tracking)
-                    let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                    var transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                         tx: canvas.midX - bounds.midX * scale + motion.x * canvas.width
                             + (stable.x * stabilization + tracked.x * tracking) * bounds.width * scale,
                         ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height
                             + (stable.y * stabilization + tracked.y * tracking) * bounds.height * scale)
+                    if let angle = clip.freeRotation, angle != 0 {
+                        let center = CGPoint(x: bounds.midX, y: bounds.midY).applying(transform)
+                        transform = transform
+                            .concatenating(CGAffineTransform(translationX: -center.x, y: -center.y))
+                            .concatenating(CGAffineTransform(rotationAngle: angle * .pi / 180))
+                            .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+                    }
                     let original = image.transformed(by: transform)
                     if layer.aiStrength > 0, let model = layer.aiModel {
                         do {
@@ -327,8 +334,14 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                                 ?? (clip.elapsed(at: caption.end) - clip.elapsed(at: caption.start))
                             let motion = (caption.titleAnimation ?? .none).appearance(elapsed: age, duration: length)
                             let center = title.extent
-                            let moved = title.transformed(by: CGAffineTransform(a: motion.scale, b: 0, c: 0, d: motion.scale,
-                                tx: center.midX * (1 - motion.scale), ty: center.midY * (1 - motion.scale) + motion.offset * canvas.height))
+                            let scale = motion.scale * (caption.canvasScale ?? 1)
+                            let angle = -(caption.canvasRotation ?? 0) * .pi / 180
+                            let transform = CGAffineTransform(translationX: -center.midX, y: -center.midY)
+                                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                                .concatenating(CGAffineTransform(rotationAngle: angle))
+                                .concatenating(CGAffineTransform(translationX: center.midX,
+                                                                 y: center.midY + motion.offset * canvas.height))
+                            let moved = title.transformed(by: transform).cropped(to: canvas)
                             let alpha = motion.opacity * (caption.titleOpacity ?? 1)
                             frame = moved.applyingFilter("CIColorMatrix", parameters: [
                                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
@@ -432,11 +445,12 @@ enum TitleArtwork {
     }()
 
     static func image(_ caption: Caption, canvas: CGSize) -> UIImage {
-        let key = String(reflecting: [caption.text, String(caption.size), String(caption.outline),
-            String(caption.serif), caption.typeface?.rawValue ?? "", caption.weight?.rawValue ?? "",
-            caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
-            caption.alignment?.rawValue ?? "", String(caption.backdrop == true),
-            String(canvas.width), String(canvas.height)]) as NSString
+        let content: [String] = [caption.text, String(caption.size), String(caption.outline), String(caption.serif)]
+        let styleNames: [String] = [caption.typeface?.rawValue ?? "", caption.weight?.rawValue ?? "",
+                                    caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
+                                    caption.alignment?.rawValue ?? ""]
+        let layout: [String] = [String(caption.backdrop == true), String(canvas.width), String(canvas.height)]
+        let key = String(reflecting: content + styleNames + layout) as NSString
         if let bitmap = cache.object(forKey: key) { return bitmap }
         let style = NSMutableParagraphStyle()
         switch caption.alignment ?? .center {
@@ -801,7 +815,7 @@ struct RenderPlan {
             let clip = layer.clip
             guard clip.kind == .video, let id = layer.track, let track = composition.track(withTrackID: id),
                   layer.aiModel == nil, project.crossfade(after: index) == 0,
-                  clip.fade == 0, clip.enhancement == 0, clip.rotation == 0,
+                  clip.fade == 0, clip.enhancement == 0, clip.rotation == 0, (clip.freeRotation ?? 0) == 0,
                   clip.zoom == 1, clip.x == 0, clip.y == 0, clip.opacity == 1, clip.motion?.isEmpty != false,
                   (clip.stabilizationStrength ?? 0) == 0, (clip.trackingStrength ?? 0) == 0,
                   clip.mask == nil, clip.chromaColor == nil, clip.isolatePerson != true,

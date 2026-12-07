@@ -980,9 +980,13 @@ enum ExportSmoke {
             basic.captions[0].palette = .lime
             basic.captions[0].size = 100
             basic.captions[0].canvasPosition = TitleCanvasPosition(x: 0.78, y: 0.25)
+            basic.captions[0].canvasScale = 1.2
+            basic.captions[0].canvasRotation = 180
+            basic.primary[0].zoom = 0.5
+            basic.primary[0].freeRotation = 90
             let reopened = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(basic))
-            try require(reopened.captions[0].canvasPosition == basic.captions[0].canvasPosition
-                        && reopened.captions[1].canvasPosition == nil, "Project reload lost title coordinates")
+            try require(reopened.captions == basic.captions && reopened.primary == basic.primary,
+                        "Project reload lost canvas transformations")
             let titledPlan = try await RenderPlan.make(reopened, media: folder, profile: .compact)
             let titledURL = folder.appendingPathComponent("positioned-title.mp4")
             try await Exporter.write(titledPlan, to: titledURL) { _ in }
@@ -995,7 +999,14 @@ enum ExportSmoke {
                 throw EditError.message("Could not read the exported title region")
             }
             try require(pixel(titleRegion)[1] > pixel(otherRegion)[1] + 10, "MP4 did not place the title at the saved coordinates")
-            let result = "PASS: reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position in MP4."
+            guard let vertical = titledFrame.cropping(to: CGRect(x: extent.width * 0.49, y: extent.height * 0.16,
+                                                                   width: extent.width * 0.02, height: extent.height * 0.02)),
+                  let outside = titledFrame.cropping(to: CGRect(x: extent.width * 0.68, y: extent.height * 0.49,
+                                                               width: extent.width * 0.02, height: extent.height * 0.02)) else {
+                throw EditError.message("Could not read the exported clip region")
+            }
+            try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
+            let result = "PASS: reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)

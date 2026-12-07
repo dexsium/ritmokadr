@@ -149,6 +149,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var x = 0.0
     var y = 0.0
     var rotation = 0.0
+    var freeRotation: Double?
     var opacity = 1.0
     var enhancement = 0.0
     var exposure: Double?
@@ -249,6 +250,8 @@ struct Caption: Identifiable, Codable, Equatable {
     var titleOpacity: Double?
     var placement: TitlePlacement?
     var canvasPosition: TitleCanvasPosition?
+    var canvasScale: Double?
+    var canvasRotation: Double?
 }
 
 struct TitleCanvasPosition: Codable, Equatable {

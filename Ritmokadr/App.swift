@@ -264,6 +264,24 @@ private struct InspectorRoute: Identifiable {
     var mode: InspectorMode = .full
 }
 
+private struct CanvasGestureChange {
+    typealias Recognizer = SimultaneousGesture<DragGesture, SimultaneousGesture<MagnifyGesture, RotateGesture>>
+    let translation: CGSize
+    let magnification: CGFloat
+    let degrees: Double
+
+    init(_ value: Recognizer.Value) {
+        translation = value.first?.translation ?? .zero
+        magnification = value.second?.first?.magnification ?? 1
+        degrees = value.second?.second?.rotation.degrees ?? 0
+    }
+
+    static func recognize(distance: CGFloat) -> Recognizer {
+        SimultaneousGesture(DragGesture(minimumDistance: distance, coordinateSpace: .global),
+                            SimultaneousGesture(MagnifyGesture(), RotateGesture()))
+    }
+}
+
 struct Editor: View {
     @State private var project: EditProject
     @ObservedObject private var library: Library
@@ -314,8 +332,8 @@ struct Editor: View {
     @State private var timelineHeight = 178.0
     @GestureState private var timelineResize = 0.0
     @GestureState private var draggedTitle: UUID?
-    @GestureState private var titleTranslation: CGSize = .zero
-    @GestureState private var canvasDrag: CGSize?
+    @GestureState private var titleGesture: CanvasGestureChange?
+    @GestureState private var clipCanvasGesture: CanvasGestureChange?
     @GestureState private var titleTrim: TitleTrim?
 
     init(project: EditProject, library: Library) {
@@ -1347,15 +1365,20 @@ struct Editor: View {
             let actualWidth = profile.ultra && project.canvas == .square ? height : width
             let clip = positionedClip
             let base = clip.map { $0.motion(at: cursorSourceTime($0)) }
-            let target = canvasDrag.map { dragPosition($0, base: base, width: actualWidth, height: height) }
             let position = base ?? MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
+            let target = clipCanvasGesture.map { dragPosition($0.translation, base: base, width: actualWidth, height: height) }
+            let pickedClip = clip != nil && selected == clip?.id
+            let zoomRatio = clipCanvasGesture.map { clipZoom(position.zoom * $0.magnification) / position.zoom } ?? 1
+            let pivot = UnitPoint(x: 0.5 + position.x * actualWidth / width, y: 0.5 - position.y)
             ZStack {
                 ZStack {
                     Color.black
                     PlayerSurface(player: player)
+                        .scaleEffect(zoomRatio, anchor: pivot)
+                        .rotationEffect(.degrees(clipCanvasGesture?.degrees ?? 0), anchor: pivot)
                         .offset(x: (target.map { $0.x - position.x } ?? 0) * actualWidth,
                                 y: -(target.map { $0.y - position.y } ?? 0) * height)
-                    if let target {
+                    if let target, clipCanvasGesture?.translation != .zero {
                         Rectangle().fill(abs(target.x) < 0.001 ? accent : .white.opacity(0.65))
                             .frame(width: 1, height: height)
                         Rectangle().fill(abs(target.y) < 0.001 ? accent : .white.opacity(0.65))
@@ -1364,15 +1387,7 @@ struct Editor: View {
                 }.frame(width: width, height: height)
                     .clipped()
                     .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 5)
-                        .updating($canvasDrag) { value, state, _ in
-                            if clip != nil { state = value.translation }
-                        }
-                        .onChanged { _ in player.pause() }
-                        .onEnded { value in
-                            guard let clip else { return }
-                            updateCanvasPosition(clip, point: dragPosition(value.translation, base: base, width: actualWidth, height: height))
-                        })
+                    .gesture(clipTransformGesture(clip, base: position, width: actualWidth, height: height))
                 let canvas = CGRect(x: (width - actualWidth) / 2, y: 0, width: actualWidth, height: height)
                 let titleTime = min(time, max(0, project.duration - 1 / Double(max(1, project.fps))))
                 let front = project.primary.last { item in
@@ -1389,9 +1404,13 @@ struct Editor: View {
             }
                 .frame(width: width, height: height)
                 .clipped()
-                .overlay { Rectangle().strokeBorder(.white.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
+                .overlay {
+                    Rectangle().strokeBorder(pickedClip ? accent : .white.opacity(0.18), lineWidth: pickedClip ? 2 : 1)
+                        .frame(width: min(width, proxy.size.width), height: min(height, proxy.size.height))
+                        .allowsHitTesting(false)
+                }
         }
     }
 
@@ -1400,41 +1419,63 @@ struct Editor: View {
         let ratio = canvas.width / project.canvas.size.width
         let size = CGSize(width: artwork.size.width * ratio, height: artwork.size.height * ratio)
         let base = TitleArtwork.frame(line, artwork: size, canvas: canvas.size)
-        let moving = draggedTitle == line.id
-        let position = moving ? titlePosition(base, translation: titleTranslation, canvas: canvas.size) : nil
+        let change = draggedTitle == line.id ? titleGesture : nil
+        let position = change.map { titlePosition(base, translation: $0.translation, canvas: canvas.size) }
+        let scale = titleScale((line.canvasScale ?? 1) * (change?.magnification ?? 1))
+        let rotation = (line.canvasRotation ?? 0) + (change?.degrees ?? 0)
         let rect = TitleArtwork.frame(line, artwork: size, canvas: canvas.size, position: position)
         let motion = (line.titleAnimation ?? .none).appearance(elapsed: elapsed, duration: duration)
         let selected = selectedCaption == line.id
+        let motionOffset = change == nil ? motion.offset * canvas.height : 0
         return Image(uiImage: artwork)
             .resizable()
-            .frame(width: rect.width, height: rect.height)
-            .opacity((moving ? 1 : motion.opacity) * (line.titleOpacity ?? 1))
-            .scaleEffect(moving ? 1 : motion.scale)
+            .frame(width: rect.width * scale, height: rect.height * scale)
+            .opacity((change == nil ? motion.opacity : 1) * (line.titleOpacity ?? 1))
+            .scaleEffect(change == nil ? motion.scale : 1)
             .overlay {
                 if selected { RoundedRectangle(cornerRadius: 4).strokeBorder(accent, lineWidth: 1) }
             }
             .padding(8)
             .contentShape(Rectangle())
+            .rotationEffect(.degrees(rotation))
             .onTapGesture {
                 if selected { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
                 else { selectPreviewTitle(line) }
             }
-            .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
-                .updating($draggedTitle) { _, state, _ in state = line.id }
-                .updating($titleTranslation) { value, state, _ in state = value.translation }
-                .onChanged { _ in
-                    if player.rate != 0 { player.pause() }
-                    if selectedCaption != line.id { selectPreviewTitle(line) }
-                }
-                .onEnded { value in
-                    let position = titlePosition(base, translation: value.translation, canvas: canvas.size)
-                    captionEdit(line.id, \.canvasPosition, Optional(position))
-                })
+            .gesture(titleTransformGesture(line, base: base, canvas: canvas.size))
             .accessibilityLabel(line.text)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityAction(named: "Редактировать текст") { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
             .position(x: canvas.minX + rect.midX,
-                      y: canvas.minY + rect.midY - (moving ? 0 : motion.offset * canvas.height))
+                      y: canvas.minY + rect.midY - motionOffset)
+    }
+
+    private func titleScale(_ value: Double) -> Double { min(4, max(0.25, value)) }
+
+    private func titleTransformGesture(_ line: Caption, base: CGRect, canvas: CGSize) -> some Gesture {
+        CanvasGestureChange.recognize(distance: 4)
+            .updating($draggedTitle) { _, state, _ in state = line.id }
+            .updating($titleGesture) { value, state, _ in state = CanvasGestureChange(value) }
+            .onChanged { _ in
+                if player.rate != 0 { player.pause() }
+                if selectedCaption != line.id { selectPreviewTitle(line) }
+            }
+            .onEnded { value in
+                let change = CanvasGestureChange(value)
+                edit { draft in
+                    guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
+                    if change.translation != .zero {
+                        draft.captions[index].canvasPosition = titlePosition(base, translation: change.translation, canvas: canvas)
+                    }
+                    if change.magnification != 1 {
+                        draft.captions[index].canvasScale = titleScale((line.canvasScale ?? 1) * change.magnification)
+                    }
+                    if change.degrees != 0 {
+                        draft.captions[index].canvasRotation = ((line.canvasRotation ?? 0) + change.degrees)
+                            .truncatingRemainder(dividingBy: 360)
+                    }
+                }
+            }
     }
 
     private func titlePosition(_ base: CGRect, translation: CGSize, canvas: CGSize) -> TitleCanvasPosition {
@@ -1452,11 +1493,45 @@ struct Editor: View {
     }
 
     private var positionedClip: Clip? {
-        if let active, active.kind != .audio { return active }
+        if let active, active.kind != .audio {
+            let start = project.offset(of: active.id) ?? active.position
+            if time >= start && time < start + active.length { return active }
+        }
         return project.primary.last { clip in
             let start = project.offset(of: clip.id) ?? 0
             return time >= start && time < start + clip.length
         } ?? project.primary.last
+    }
+
+    private func clipZoom(_ value: Double) -> Double { min(3, max(0.4, value)) }
+
+    private func clipTransformGesture(_ clip: Clip?, base: MotionKey, width: CGFloat, height: CGFloat) -> some Gesture {
+        CanvasGestureChange.recognize(distance: 5)
+        .updating($clipCanvasGesture) { value, state, _ in
+            if clip != nil { state = CanvasGestureChange(value) }
+        }
+        .onChanged { _ in
+            guard let clip else { return }
+            if player.rate != 0 { player.pause() }
+            if selected != clip.id { selectCanvasClip(clip) }
+        }
+        .onEnded { value in
+            guard let clip else { return }
+            let change = CanvasGestureChange(value)
+            let point = change.translation == .zero ? CGPoint(x: base.x, y: base.y)
+                : dragPosition(change.translation, base: base, width: width, height: height)
+            let zoom = clipZoom(base.zoom * change.magnification)
+            updateCanvasTransform(clip, point: point, zoom: zoom, rotation: change.degrees)
+        }
+    }
+
+    private func selectCanvasClip(_ clip: Clip) {
+        selected = clip.id
+        selectedCaption = nil
+        selectedMarker = nil
+        if tool == nil || tool == .text || clip.kind == .audio {
+            tool = clip.kind == .audio ? .audio : .edit
+        }
     }
 
     private func dragPosition(_ drag: CGSize, base: MotionKey?, width: CGFloat, height: CGFloat) -> CGPoint {
@@ -1465,19 +1540,24 @@ struct Editor: View {
                        y: snap((base?.y ?? 0) - drag.height / max(1, height)))
     }
 
-    private func updateCanvasPosition(_ clip: Clip, point: CGPoint) {
+    private func updateCanvasTransform(_ clip: Clip, point: CGPoint, zoom: Double, rotation: Double) {
         let sourceTime = cursorSourceTime(clip)
         func update(_ clip: inout Clip) {
+            if rotation != 0 {
+                clip.freeRotation = ((clip.freeRotation ?? 0) - rotation).truncatingRemainder(dividingBy: 360)
+            }
             if let motion = clip.motion, !motion.isEmpty {
                 var key = clip.motion(at: sourceTime)
                 key.sourceTime = sourceTime
                 key.x = point.x
                 key.y = point.y
+                key.zoom = zoom
                 clip.motion = (motion.filter { abs($0.sourceTime - sourceTime) >= 0.004 } + [key])
                     .sorted { $0.sourceTime < $1.sourceTime }
             } else {
                 clip.x = point.x
                 clip.y = point.y
+                clip.zoom = zoom
             }
         }
         edit { draft in
@@ -1588,10 +1668,10 @@ struct Editor: View {
                         titleStudio = TitleStudioRequest(caption: span.caption, tab: .style)
                         return
                     }
-                    selectedCaption = span.caption.id
-                    selectedMarker = nil
-                    selected = nil
-                    tool = .text
+                    selectPreviewTitle(span.caption)
+                    if time < range.lowerBound || time >= range.upperBound {
+                        seek(range.lowerBound + min((range.upperBound - range.lowerBound) / 2, 1 / Double(max(1, project.fps))))
+                    }
                 } label: {
                     Text(span.caption.text).font(.caption2.weight(.semibold)).lineLimit(1)
                         .padding(.horizontal, on ? 10 : 4)
@@ -1697,9 +1777,10 @@ struct Editor: View {
                 if position < project.duration {
                     let width = max(4, min(clip.length, project.duration - position) * scale)
                     Button {
-                        selected = clip.id; selectedCaption = nil; selectedMarker = nil
-                        if tool == nil || clip.kind == .audio {
-                            tool = clip.kind == .audio ? .audio : .edit
+                        selectCanvasClip(clip)
+                        if clip.kind != .audio, time < position || time >= position + clip.length {
+                            player.pause()
+                            seek(position + min(clip.length / 2, 1 / Double(max(1, project.fps))))
                         }
                     } label: {
                         ZStack(alignment: .leading) {
@@ -1856,7 +1937,10 @@ struct Editor: View {
             control("Масштаб", motion.zoom, 0.4...3) { changeMotion(clip, \.zoom, \.zoom, $0) }
             control("Положение X", motion.x, -1...1) { changeMotion(clip, \.x, \.x, $0) }
             control("Положение Y", motion.y, -1...1) { changeMotion(clip, \.y, \.y, $0) }
-            control("Поворот", clip.rotation, -180...180) { set(clip.id, \.rotation, $0) }
+            let rotation = (clip.rotation + (clip.freeRotation ?? 0)).remainder(dividingBy: 360)
+            control("Поворот", rotation, -180...180) {
+                set(clip.id, \.freeRotation, Optional($0 - clip.rotation))
+            }
             control("Прозрачность", motion.opacity, 0...1) { changeMotion(clip, \.opacity, \.opacity, $0) }
             HStack {
                 Button("Ключевой кадр") { storeMotion(clip, motion) }
