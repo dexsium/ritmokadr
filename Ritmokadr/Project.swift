@@ -243,8 +243,29 @@ struct Caption: Identifiable, Codable, Equatable {
     var backdrop: Bool?
     var alignment: CaptionAlignment?
     var typeface: CaptionTypeface?
+    var titleEffect: CaptionEffect?
+    var titleAnimation: CaptionAnimation?
+    var titleOpacity: Double?
 }
 
+enum CaptionEffect: String, Codable, CaseIterable {
+    case none = "Без эффекта", shadow = "Тень", glow = "Свечение", outline = "Контур"
+}
+
+enum CaptionAnimation: String, Codable, CaseIterable {
+    case none = "Без анимации", fade = "Проявление", rise = "Подъём", pop = "Масштаб"
+
+    func appearance(elapsed: Double, duration: Double) -> (opacity: Double, offset: Double, scale: Double) {
+        let progress = min(1, max(0, elapsed / max(0.01, min(0.32, duration / 2))))
+        let eased = 1 - pow(1 - progress, 3)
+        switch self {
+        case .none: return (1, 0, 1)
+        case .fade: return (eased, 0, 1)
+        case .rise: return (eased, -(1 - eased) * 0.045, 1)
+        case .pop: return (eased, 0, 0.78 + 0.22 * eased)
+        }
+    }
+}
 enum CaptionTypeface: String, Codable, CaseIterable {
     case system = "Системный", serif = "С засечками", rounded = "Скруглённый", mono = "Моноширинный"
 }

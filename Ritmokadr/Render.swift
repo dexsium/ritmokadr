@@ -312,7 +312,16 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let captions = instruction.captions.filter { $0.start <= sourceTime && sourceTime < $0.end }
                     for caption in captions {
                         if let title = self.title(caption, canvas: canvas) {
-                            frame = title.composited(over: frame)
+                            let age = clip.elapsed(at: sourceTime) - clip.elapsed(at: caption.start)
+                            let length = clip.elapsed(at: caption.end) - clip.elapsed(at: caption.start)
+                            let motion = (caption.titleAnimation ?? .none).appearance(elapsed: age, duration: length)
+                            let center = title.extent
+                            let moved = title.transformed(by: CGAffineTransform(a: motion.scale, b: 0, c: 0, d: motion.scale,
+                                tx: center.midX * (1 - motion.scale), ty: center.midY * (1 - motion.scale) + motion.offset * canvas.height))
+                            let alpha = motion.opacity * (caption.titleOpacity ?? 1)
+                            frame = moved.applyingFilter("CIColorMatrix", parameters: [
+                                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
+                            ]).composited(over: frame)
                         }
                     }
                 }
@@ -435,15 +444,28 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         case .pink: color = .systemPink
         case .blue: color = .systemCyan
         }
-        let attributes: [NSAttributedString.Key: Any] = [
+        var attributes: [NSAttributedString.Key: Any] = [
             .font: font, .foregroundColor: color, .strokeColor: UIColor.black,
             .strokeWidth: -caption.outline, .paragraphStyle: style
         ]
+        switch caption.titleEffect ?? .none {
+        case .none: break
+        case .outline:
+            attributes[.strokeColor] = color
+            attributes[.strokeWidth] = max(2, caption.outline)
+        case .shadow, .glow:
+            let shadow = NSShadow()
+            let glow = caption.titleEffect == .glow
+            shadow.shadowColor = glow ? color : UIColor.black.withAlphaComponent(0.9)
+            shadow.shadowBlurRadius = size * (glow ? 0.21 : 0.15)
+            shadow.shadowOffset = glow ? .zero : CGSize(width: size * 0.06, height: size * 0.08)
+            attributes[.shadow] = shadow
+        }
         let text = NSAttributedString(string: caption.text, attributes: attributes)
         let width = canvas.width * 0.9
         let height = min(canvas.height * 0.55,
                          ceil(text.boundingRect(with: CGSize(width: width, height: canvas.height),
-                                               options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height) + 12)
+                                               options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height) + max(12, size * 0.32))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { _ in

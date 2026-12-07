@@ -254,6 +254,15 @@ private enum EditingTool: String {
     }
 }
 
+private enum InspectorMode { case full, trim, speed, format, transform }
+
+private struct InspectorRoute: Identifiable {
+    let id = UUID()
+    let tool: EditingTool
+    let title: String
+    var mode: InspectorMode = .full
+}
+
 struct Editor: View {
     @State private var project: EditProject
     @ObservedObject private var library: Library
@@ -291,6 +300,9 @@ struct Editor: View {
     @State private var trackingTarget: Clip?
     @State private var analysisTask: Task<Void, Never>?
     @State private var subtitleExport: URL?
+    @State private var titleStudio: TitleStudioRequest?
+    @State private var showingTitleTiming = false
+    @State private var inspector: InspectorRoute?
     @State private var showingMaterials = false
     @State private var speechStrength = 0.65
     @State private var mediaTask: Task<Void, Never>?
@@ -327,9 +339,11 @@ struct Editor: View {
                 ScrollView(.vertical) { timeline }
                     .frame(height: min(250, max(106, timelineHeight - timelineResize)))
             }
-            if let tool { settingsPanel(tool) }
             statusPanel
-            toolShelf
+            if let tool {
+                if tool == .text { textShelf }
+                else { contextShelf(tool) }
+            } else { toolShelf }
         }
         .background(Color(red: 0.06, green: 0.07, blue: 0.09))
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
@@ -360,6 +374,34 @@ struct Editor: View {
             }
         }
         .sheet(isPresented: $showingMaterials) { materialLibrary }
+        .sheet(item: $titleStudio) { request in
+            TitleStudio(request: request, clip: project.primary.first(where: { $0.id == request.caption.clipID }),
+                        directory: library.media) { line in
+                saveTitle(line)
+                titleStudio = nil
+            }
+        }
+        .sheet(item: $inspector) { route in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        toolOptions(route.tool, mode: route.mode)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                }
+                .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { inspector = nil } } }
+            }.presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showingTitleTiming) {
+            NavigationStack {
+                ScrollView {
+                    if let caption { VStack(alignment: .leading, spacing: 16) { captionInspector(caption) }.padding(18) }
+                }.navigationTitle("Субтитры и тайминг").navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Готово") { showingTitleTiming = false } }
+                    }
+            }.presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $coverOpen) { coverPanel }
         .confirmationDialog("Применить ИИ-обрезку?", isPresented: Binding(
             get: { trimProposal != nil }, set: { if !$0 { trimProposal = nil } }
@@ -448,6 +490,128 @@ struct Editor: View {
             }
         }.padding(.horizontal, 8).padding(.vertical, 7)
         }.scrollIndicators(.hidden).background(surface)
+    }
+
+    private var textShelf: some View {
+        HStack(spacing: 0) {
+            shelfBack
+            ScrollView(.horizontal) {
+                HStack(spacing: 7) {
+                    textAction("Добавить текст", icon: "text.badge.plus") { startTitle(tab: .style) }
+                        .disabled(project.primary.isEmpty)
+                    textAction("Автосубтитры", icon: "captions.bubble") {
+                        if let clip = titleTarget(videoOnly: true) { transcribe(clip) }
+                    }.disabled(busy != nil || titleTarget(videoOnly: true) == nil)
+                    textAction("Шаблоны текста", icon: "rectangle.grid.2x2") { startTitle(tab: .templates) }
+                        .disabled(project.primary.isEmpty)
+                    if let caption {
+                        textAction("Редактировать", icon: "character.cursor.ibeam") {
+                            titleStudio = TitleStudioRequest(caption: caption, tab: .style)
+                        }
+                        textAction("Тайминг", icon: "clock") { showingTitleTiming = true }
+                    }
+                    if !project.captions.isEmpty {
+                        if let subtitleExport {
+                            ShareLink(item: subtitleExport) { toolLabel("Поделиться SRT", icon: "square.and.arrow.up", selected: false) }
+                        } else {
+                            textAction("Подготовить SRT", icon: "doc.badge.plus", action: prepareSubtitles)
+                        }
+                    }
+                }.padding(.horizontal, 6)
+            }.scrollIndicators(.hidden)
+        }.padding(.vertical, 7).background(surface)
+    }
+
+    private var shelfBack: some View {
+        Button { tool = nil } label: {
+            Image(systemName: "chevron.left").font(.body.weight(.semibold))
+                .frame(width: 40, height: 46)
+        }.buttonStyle(.plain)
+            .padding(.leading, 8)
+            .accessibilityLabel("Вернуться к инструментам")
+    }
+
+    private func contextShelf(_ tool: EditingTool) -> some View {
+        HStack(spacing: 0) {
+            shelfBack
+            ScrollView(.horizontal) {
+                HStack(spacing: 7) { contextActions(tool) }
+                    .padding(.horizontal, 6)
+            }.scrollIndicators(.hidden)
+        }.padding(.vertical, 7).background(surface)
+    }
+
+    @ViewBuilder private func contextActions(_ tool: EditingTool) -> some View {
+        switch tool {
+        case .edit:
+            if let active, project.offset(of: active.id) != nil {
+                textAction("Разрезать", icon: "scissors") { edit { $0.split(active.id, at: time) } }
+            }
+            inspectorAction("Обрезка", icon: "arrow.left.and.right", tool: tool, mode: .trim)
+            inspectorAction("Скорость", icon: "speedometer", tool: tool, mode: .speed)
+            inspectorAction("Другие действия", icon: "ellipsis", tool: tool)
+        case .audio:
+            textAction("Добавить аудио", icon: "music.note") {
+                lane = .audio
+                replacing = nil
+                importing = true
+            }.disabled(busy != nil)
+            inspectorAction("Звук клипа", icon: "waveform", tool: tool)
+            if let active, active.kind == .audio {
+                textAction("Найти биты", icon: "metronome") { detectBeats(active) }.disabled(busy != nil)
+            }
+        case .effects:
+            inspectorAction("Эффект и сила", icon: "sparkles", tool: tool)
+            textAction("Каталог", icon: "rectangle.grid.2x2") { showingMaterials = true }
+        case .mask:
+            inspectorAction("Маска и хромакей", icon: "circle.dashed", tool: tool)
+        case .motion:
+            if let active, active.kind == .video {
+                textAction("Стабилизировать", icon: "camera.filters") { analyze(active, region: nil) }.disabled(busy != nil)
+                textAction("Трекинг", icon: "viewfinder") { trackingTarget = active }.disabled(busy != nil)
+            }
+            inspectorAction("Сила обработки", icon: "slider.horizontal.3", tool: tool)
+        case .frame:
+            inspectorAction("Формат", icon: "aspectratio", tool: tool, mode: .format)
+            inspectorAction("Трансформация", icon: "crop.rotate", tool: tool, mode: .transform)
+        case .color:
+            inspectorAction("Цветокоррекция", icon: "slider.horizontal.3", tool: tool)
+        case .quality:
+            inspectorAction("Улучшение", icon: "wand.and.stars", tool: tool)
+            textAction("Экспорт", icon: "square.and.arrow.up") { showingExportSettings = true }
+        case .templates:
+            textAction("Каталог", icon: "rectangle.grid.2x2") { showingMaterials = true }
+            textAction("Мой шаблон", icon: "bookmark") { library.storeTemplate(of: project) }.disabled(project.primary.isEmpty)
+        case .text:
+            EmptyView()
+        }
+    }
+
+    private func inspectorAction(_ title: String, icon: String, tool: EditingTool, mode: InspectorMode = .full) -> some View {
+        textAction(title, icon: icon) { inspector = InspectorRoute(tool: tool, title: title, mode: mode) }
+    }
+
+    private func textAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+                Text(title).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            }.padding(.horizontal, 8).frame(minWidth: 68, minHeight: 46)
+        }.buttonStyle(.plain)
+    }
+
+    private func titleTarget(videoOnly: Bool = false) -> Clip? {
+        let candidates = project.primary.filter { !videoOnly || $0.kind == .video }
+        if let active, candidates.contains(where: { $0.id == active.id }) { return active }
+        return candidates.last { clip in
+            let start = project.offset(of: clip.id) ?? 0
+            return time >= start && time <= start + clip.length
+        } ?? candidates.first
+    }
+
+    private func startTitle(tab: TitleStudioTab) {
+        guard let clip = titleTarget() else { return }
+        addTitle(to: clip, tab: tab)
     }
 
     private var timelineShortcuts: some View {
@@ -574,31 +738,11 @@ struct Editor: View {
             .background(selected ? accent : .clear, in: RoundedRectangle(cornerRadius: 11))
     }
 
-    private func settingsPanel(_ tool: EditingTool) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(tool.rawValue).font(.subheadline.bold())
-                if let active {
-                    Text(active.name).font(.caption).lineLimit(1).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button { self.tool = nil } label: {
-                    Image(systemName: "chevron.down").frame(width: 42, height: 36)
-                }.accessibilityLabel("Свернуть инструменты")
-            }.padding(.leading, 14)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    toolOptions(tool)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            }.frame(height: 126)
-        }.background(surface, in: RoundedRectangle(cornerRadius: 14)).padding(.horizontal, 8).padding(.bottom, 6)
-    }
-
-    @ViewBuilder private func toolOptions(_ tool: EditingTool) -> some View {
+    @ViewBuilder private func toolOptions(_ tool: EditingTool, mode: InspectorMode = .full) -> some View {
         switch tool {
         case .edit:
             if let marker { markerInspector(marker) }
-            else if let active { clipInspector(active, tool: tool) }
+            else if let active { clipInspector(active, tool: tool, mode: mode) }
             else { Text("Выберите клип или метку на таймлайне.").foregroundStyle(.secondary) }
         case .audio:
             fileAction("Добавить аудиофайл", .audio)
@@ -609,21 +753,18 @@ struct Editor: View {
                 ))
             }
         case .text:
-            if let caption { captionInspector(caption) }
-            else if let active, project.offset(of: active.id) != nil { clipInspector(active, tool: tool) }
-            else { Text("Выберите клип для титров или коснитесь строки субтитров.").foregroundStyle(.secondary) }
-            if !project.captions.isEmpty {
-                Button("Подготовить SRT", action: prepareSubtitles)
-                if let subtitleExport { ShareLink(item: subtitleExport) { Label("Поделиться SRT", systemImage: "square.and.arrow.up") } }
-            }
+            EmptyView()
         case .frame:
+            if mode != .transform {
             Picker("Формат", selection: Binding(get: { project.canvas }, set: { value in edit { $0.canvas = value } })) {
                 ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
             Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit { $0.fps = value } })) {
                 ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
             }
-            if let active { clipInspector(active, tool: tool) }
+            }
+            if mode != .format, let active { clipInspector(active, tool: tool) }
+            else if mode == .transform { Text("Выберите клип на таймлайне.").foregroundStyle(.secondary) }
         case .quality:
             if SuperResolution.available && !project.primary.isEmpty {
                 if !profile.allowsAI {
@@ -1429,8 +1570,9 @@ struct Editor: View {
             .accessibilityHidden(true)
     }
 
-    @ViewBuilder private func clipInspector(_ clip: Clip, tool: EditingTool) -> some View {
+    @ViewBuilder private func clipInspector(_ clip: Clip, tool: EditingTool, mode: InspectorMode = .full) -> some View {
         let isMain = project.offset(of: clip.id) != nil
+        if mode == .full {
         ScrollView(.horizontal) {
             HStack {
                 if isMain && tool == .edit {
@@ -1472,7 +1614,8 @@ struct Editor: View {
                 }
             }.buttonStyle(.bordered)
         }
-        if tool == .edit {
+        }
+        if tool == .edit && mode != .speed {
             control("Начало источника", clip.sourceStart, 0...max(0.001, clip.sourceEnd - 0.04)) { set(clip.id, \.sourceStart, $0) }
             control("Конец источника", clip.sourceEnd, (clip.sourceStart + 0.04)...max(clip.sourceStart + 0.041, clip.sourceLength)) { set(clip.id, \.sourceEnd, $0) }
             if !isMain && project.duration > 0 {
@@ -1480,6 +1623,8 @@ struct Editor: View {
                     set(clip.id, \.position, min(max(0, project.duration - 0.04), snapped($0, includeCursor: true)))
                 }
             }
+        }
+        if tool == .edit && mode != .trim {
             control("Скорость", clip.speed, 0.25...4) { set(clip.id, \.speed, $0) }
             if clip.kind != .image { speedOptions(clip) }
         }
@@ -1492,10 +1637,10 @@ struct Editor: View {
                 Button("Вернуть исходный звук") { set(clip.id, \.cleanAudioFile, nil) }
             }
         }
-        if tool == .edit || (tool == .audio && clip.kind == .audio) {
+        if (tool == .edit && mode == .full) || (tool == .audio && clip.kind == .audio) {
             control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
         }
-        if tool == .edit, let index = project.primary.firstIndex(where: { $0.id == clip.id }),
+        if tool == .edit, mode == .full, let index = project.primary.firstIndex(where: { $0.id == clip.id }),
            project.primary.indices.contains(index + 1) {
             control("Наплыв к следующему клипу, с", project.crossfade(after: index),
                     0...max(0.001, min(2, clip.length / 2, project.primary[index + 1].length / 2))) {
@@ -1551,10 +1696,19 @@ struct Editor: View {
         }
     }
 
-    private func addTitle(to clip: Clip) {
+    private func addTitle(to clip: Clip, tab: TitleStudioTab = .style) {
         let start = max(clip.sourceStart, min(clip.sourceEnd - 0.04, cursorSourceTime(clip)))
-        let line = Caption(clipID: clip.id, text: "Новый титр", start: start, end: min(start + 2, clip.sourceEnd))
-        edit { $0.captions.append(line) }
+        let line = Caption(clipID: clip.id, text: "", start: start, end: min(start + 2, clip.sourceEnd))
+        titleStudio = TitleStudioRequest(caption: line, tab: tab)
+        tool = .text
+    }
+
+    private func saveTitle(_ line: Caption) {
+        edit { draft in
+            guard draft.primary.contains(where: { $0.id == line.clipID }) else { return }
+            if let index = draft.captions.firstIndex(where: { $0.id == line.id }) { draft.captions[index] = line }
+            else { draft.captions.append(line) }
+        }
         selected = nil
         selectedMarker = nil
         selectedCaption = line.id
@@ -1736,37 +1890,9 @@ struct Editor: View {
 
     @ViewBuilder private func captionInspector(_ line: Caption) -> some View {
         if let clip = project.primary.first(where: { $0.id == line.clipID }) {
-            TextField("Текст", text: Binding(get: { caption?.text ?? line.text }, set: { captionEdit(line.id, \.text, $0) }))
-                .textFieldStyle(.roundedBorder)
+            Text(line.text).font(.headline).lineLimit(3)
             control("Начало в источнике", line.start, clip.sourceStart...max(clip.sourceStart + 0.001, line.end - 0.04)) { captionEdit(line.id, \.start, $0) }
             control("Конец в источнике", line.end, (line.start + 0.04)...max(line.start + 0.041, clip.sourceEnd)) { captionEdit(line.id, \.end, $0) }
-            control("Размер", line.size, 24...110) { captionEdit(line.id, \.size, $0) }
-            control("Обводка", line.outline, 0...10) { captionEdit(line.id, \.outline, $0) }
-            control("Высота", line.height, 0.02...0.9) { captionEdit(line.id, \.height, $0) }
-            Picker("Шрифт", selection: Binding(get: { line.typeface ?? (line.serif ? .serif : .system) },
-                                               set: { captionEdit(line.id, \.typeface, Optional($0)) })) {
-                ForEach(CaptionTypeface.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            Menu("Стили титров") {
-                ForEach(CaptionPreset.allCases, id: \.self) { preset in
-                    Button(preset.rawValue) {
-                        edit { draft in
-                            guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
-                            preset.apply(to: &draft.captions[index])
-                        }
-                    }
-                }
-            }
-            Picker("Цвет текста", selection: Binding(get: { line.palette ?? .white }, set: { captionEdit(line.id, \.palette, Optional($0)) })) {
-                ForEach(CaptionColor.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            Picker("Начертание", selection: Binding(get: { line.weight ?? .semibold }, set: { captionEdit(line.id, \.weight, Optional($0)) })) {
-                ForEach(CaptionWeight.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            Picker("Выравнивание", selection: Binding(get: { line.alignment ?? .center }, set: { captionEdit(line.id, \.alignment, Optional($0)) })) {
-                ForEach(CaptionAlignment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            Toggle("Фон под текстом", isOn: Binding(get: { line.backdrop == true }, set: { captionEdit(line.id, \.backdrop, Optional($0)) }))
             Button("Озвучить текст") { voiceover(line, clip: clip) }
                 .disabled(busy != nil || line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             HStack {
@@ -1775,6 +1901,7 @@ struct Editor: View {
                 Button("Удалить", role: .destructive) {
                     edit { $0.captions.removeAll { $0.id == line.id } }
                     selectedCaption = nil
+                    showingTitleTiming = false
                 }
             }.buttonStyle(.bordered).font(.caption)
         }
@@ -2127,6 +2254,240 @@ private struct CenteredTimeline<Tracks: View>: View {
         }
         .onChange(of: scale) { _, scale in
             if !tracking { scroll.scrollTo(x: time * scale) }
+        }
+    }
+}
+
+private enum TitleStudioTab: String, CaseIterable {
+    case templates = "Шаблоны", fonts = "Шрифты", style = "Стили", effects = "Эффекты", animation = "Анимации"
+}
+
+private struct TitleStudioRequest: Identifiable {
+    let id = UUID()
+    let caption: Caption
+    let tab: TitleStudioTab
+}
+
+private struct TitleStudio: View {
+    let clip: Clip?
+    let directory: URL
+    let save: (Caption) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: Caption
+    @State private var tab: TitleStudioTab
+    @State private var lastPreset: CaptionPreset?
+    @FocusState private var typing: Bool
+
+    init(request: TitleStudioRequest, clip: Clip?, directory: URL, save: @escaping (Caption) -> Void) {
+        self.clip = clip
+        self.directory = directory
+        self.save = save
+        _draft = State(initialValue: request.caption)
+        _tab = State(initialValue: request.tab)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            entry.padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 10)
+            sample.padding(.horizontal, 12).padding(.bottom, 6)
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(TitleStudioTab.allCases, id: \.self) { item in
+                        Button {
+                            typing = false
+                            tab = item
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(tab == item ? .black : .secondary)
+                                .padding(.horizontal, 12).padding(.vertical, 9)
+                                .background(tab == item ? accent : .clear, in: Capsule())
+                        }.buttonStyle(.plain)
+                            .accessibilityAddTraits(tab == item ? .isSelected : [])
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 8)
+            }.scrollIndicators(.hidden)
+            Divider()
+            ScrollView {
+                tabContent.padding(14)
+            }.scrollDismissesKeyboard(.interactively)
+        }.background(surface)
+            .presentationDetents([.fraction(0.62), .large])
+            .presentationDragIndicator(.visible)
+    }
+
+    private var entry: some View {
+        HStack(spacing: 9) {
+            Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 38, height: 42) }
+                .buttonStyle(.plain).accessibilityLabel("Отменить правки текста")
+            TextField("Введите текст", text: $draft.text, axis: .vertical)
+                .lineLimit(1...4).focused($typing)
+                .padding(10).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            Button {
+                typing = false
+                save(draft)
+            } label: { Image(systemName: "checkmark").font(.body.bold()).frame(width: 42, height: 42) }
+                .buttonStyle(.borderedProminent).tint(accent).foregroundStyle(.black)
+                .disabled(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Сохранить текст")
+        }
+    }
+
+    private var sample: some View {
+        ZStack {
+            Thumbnail(clip: clip, directory: directory)
+            Color.black.opacity(0.52)
+            TimelineView(.animation(paused: tab != .animation)) { context in
+                let age = tab == .animation ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) : 1
+                let motion = (draft.titleAnimation ?? .none).appearance(elapsed: age, duration: 1.6)
+                styledSample(draft, label: draft.text.isEmpty ? "Текст на видео" : draft.text, size: min(45, draft.size * 0.54))
+                    .scaleEffect(motion.scale)
+                    .offset(y: -motion.offset * 100)
+                    .opacity(motion.opacity * (draft.titleOpacity ?? 1))
+            }.padding(.horizontal, 12)
+        }.frame(height: 110).clipShape(RoundedRectangle(cornerRadius: 14))
+            .accessibilityLabel("Предпросмотр текста")
+    }
+
+    @ViewBuilder private var tabContent: some View {
+        switch tab {
+        case .templates:
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
+                ForEach(CaptionPreset.allCases, id: \.self) { preset in
+                    let preview = presetPreview(preset)
+                    card(preset.rawValue, selected: lastPreset == preset) {
+                        preset.apply(to: &draft)
+                        lastPreset = preset
+                    } preview: { styledSample(preview, label: "Аа", size: 31) }
+                }
+            }
+        case .fonts:
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
+                ForEach(CaptionTypeface.allCases, id: \.self) { face in
+                    card(face.rawValue, selected: face == (draft.typeface ?? (draft.serif ? .serif : .system))) {
+                        draft.typeface = face
+                    } preview: { Text("Аа").font(font(face, weight: .semibold, size: 31)) }
+                }
+            }
+        case .style:
+            styleControls
+        case .effects:
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
+                ForEach(CaptionEffect.allCases, id: \.self) { effect in
+                    card(effect.rawValue, selected: effect == (draft.titleEffect ?? .none)) {
+                        draft.titleEffect = effect
+                    } preview: { styledSample(effectPreview(effect), label: "Аа", size: 30) }
+                }
+            }
+        case .animation:
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
+                ForEach(CaptionAnimation.allCases, id: \.self) { animation in
+                    card(animation.rawValue, selected: animation == (draft.titleAnimation ?? .none)) {
+                        draft.titleAnimation = animation
+                    } preview: {
+                        Image(systemName: animation == .none ? "minus.circle" : animation == .rise ? "arrow.up" :
+                                animation == .pop ? "arrow.up.left.and.arrow.down.right" : "circle.lefthalf.filled")
+                            .font(.title2)
+                    }
+                }
+            }
+        }
+    }
+
+    private var styleControls: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 12) {
+                    ForEach(CaptionColor.allCases, id: \.self) { choice in
+                        Button { draft.palette = choice } label: {
+                            Circle().fill(color(choice)).frame(width: 29, height: 29)
+                                .padding(3).overlay {
+                                    Circle().strokeBorder((draft.palette ?? .white) == choice ? accent : .clear, lineWidth: 2)
+                                }
+                        }.buttonStyle(.plain).accessibilityLabel(choice.rawValue)
+                    }
+                }.padding(3)
+            }.scrollIndicators(.hidden)
+            studioSlider("Размер", value: $draft.size, range: 24...110)
+            studioSlider("Обводка", value: $draft.outline, range: 0...10)
+            studioSlider("Прозрачность", value: Binding(get: { draft.titleOpacity ?? 1 }, set: { draft.titleOpacity = $0 }), range: 0.1...1)
+            studioSlider("Высота", value: $draft.height, range: 0.02...0.9)
+            Picker("Начертание", selection: Binding(get: { draft.weight ?? .semibold }, set: { draft.weight = $0 })) {
+                ForEach(CaptionWeight.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Picker("Выравнивание", selection: Binding(get: { draft.alignment ?? .center }, set: { draft.alignment = $0 })) {
+                ForEach(CaptionAlignment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Toggle("Фон под текстом", isOn: Binding(get: { draft.backdrop == true }, set: { draft.backdrop = $0 }))
+        }
+    }
+
+    private func studioSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        LabeledContent(label) {
+            Slider(value: value, in: range).frame(maxWidth: 245).accessibilityLabel(label)
+        }
+    }
+
+    private func card<Preview: View>(_ title: String, selected: Bool, action: @escaping () -> Void,
+                                     @ViewBuilder preview: () -> Preview) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                preview().frame(height: 40)
+                Text(title).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            }.frame(maxWidth: .infinity, minHeight: 75)
+                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? accent : .white.opacity(0.08), lineWidth: 1.5) }
+        }.buttonStyle(.plain).accessibilityLabel(title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func presetPreview(_ preset: CaptionPreset) -> Caption {
+        var result = draft
+        preset.apply(to: &result)
+        return result
+    }
+
+    private func effectPreview(_ effect: CaptionEffect) -> Caption {
+        var result = draft
+        result.titleEffect = effect
+        return result
+    }
+
+    private func styledSample(_ caption: Caption, label: String, size: Double) -> some View {
+        let ink = color(caption.palette ?? .white)
+        let face = caption.typeface ?? (caption.serif ? .serif : .system)
+        let effect = caption.titleEffect ?? .none
+        return Text(label)
+            .font(font(face, weight: caption.weight ?? .semibold, size: size))
+            .lineLimit(2)
+            .multilineTextAlignment(caption.alignment == .left ? .leading : caption.alignment == .right ? .trailing : .center)
+            .minimumScaleFactor(0.5)
+            .foregroundStyle(effect == .outline ? ink.opacity(0.65) : ink)
+            .shadow(color: effect == .glow ? ink : .black.opacity(effect == .shadow ? 0.95 : 0.8),
+                    radius: effect == .glow ? 9 : max(1, caption.outline * 0.35),
+                    x: effect == .shadow ? 3 : 0, y: effect == .shadow ? 3 : 0)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(caption.backdrop == true ? .black.opacity(0.65) : .clear, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func font(_ type: CaptionTypeface, weight: CaptionWeight, size: Double) -> Font {
+        let design: Font.Design
+        switch type {
+        case .system: design = .default
+        case .serif: design = .serif
+        case .rounded: design = .rounded
+        case .mono: design = .monospaced
+        }
+        return .system(size: size, weight: weight == .regular ? .regular : weight == .bold ? .bold : .semibold, design: design)
+    }
+
+    private func color(_ choice: CaptionColor) -> Color {
+        switch choice {
+        case .white: .white
+        case .yellow: .yellow
+        case .lime: accent
+        case .pink: .pink
+        case .blue: .cyan
         }
     }
 }
