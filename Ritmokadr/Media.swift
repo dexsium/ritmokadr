@@ -1406,6 +1406,10 @@ enum ExportSmoke {
     }
 
     private static func verifyAutomaticUpscalePolicy() throws {
+        try require(SuperResolution.fastInputScale(for: CGSize(width: 1280, height: 720)) == 1
+                    && SuperResolution.fastInputScale(for: CGSize(width: 3840, height: 2160)) == 1.0 / 3
+                    && SuperResolution.fastInputScale(for: CGSize(width: 2160, height: 3840)) == 1.0 / 3,
+                    "Fast AI processing changed 720p or chose the wrong scale for 4K")
         let clean = UpscaleSourceQuality(artifacts: 0.08, softness: 0.20, noise: 0.10, motion: 0.20)
         let compressed = UpscaleSourceQuality(artifacts: 0.6, softness: 0.55, noise: 0.26, motion: 0.19)
         let soft = UpscaleSourceQuality(artifacts: 0.1, softness: 0.8, noise: 0.16, motion: 0.2)

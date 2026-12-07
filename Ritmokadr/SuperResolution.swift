@@ -334,13 +334,52 @@ final class SuperResolution {
             return vec4(clamp(result, 0.0, 1.0), original.a);
         }
         """)
+    private let mergeDetail = CIColorKernel(source: """
+        kernel vec4 mergeDetail(__sample original, __sample base, __sample enhanced) {
+            return vec4(clamp(original.rgb + enhanced.rgb - base.rgb, 0.0, 1.0), original.a);
+        }
+        """)
 
     init(backgroundSafe: Bool) {
         self.backgroundSafe = backgroundSafe
         context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: backgroundSafe])
     }
 
+    static func fastInputScale(for size: CGSize) -> CGFloat {
+        let shortEdge = min(size.width, size.height)
+        let longEdge = max(size.width, size.height)
+        guard shortEdge > 0 else { return 1 }
+        return min(1, 720 / shortEdge, 1280 / longEdge)
+    }
+
     func apply(_ image: CIImage, model selected: UpscaleModel, clip: UUID, time: Double, strength: Double,
+               fast: Bool,
+               cancelled: () -> Bool) throws -> CIImage {
+        let scale = fast && selected != .apple ? Self.fastInputScale(for: image.extent.size) : 1
+        guard scale < 1 else {
+            return try infer(image, model: selected, clip: clip, time: time, strength: strength, cancelled: cancelled)
+        }
+        let bounds = image.extent
+        let inputBounds = CGRect(x: 0, y: 0, width: max(1, floor(bounds.width * scale)),
+                                 height: max(1, floor(bounds.height * scale)))
+        let sx = inputBounds.width / bounds.width
+        let sy = inputBounds.height / bounds.height
+        let input = image.transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: sy, kCIInputAspectRatioKey: sx / sy])
+            .clampedToExtent().cropped(to: inputBounds)
+        let enhanced = try infer(input, model: selected, clip: clip, time: time, strength: strength, cancelled: cancelled)
+        let restore = CGAffineTransform(scaleX: 1 / sx, y: 1 / sy)
+            .concatenating(CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
+        guard let output = mergeDetail?.apply(extent: bounds, arguments: [
+            image, input.clampedToExtent().transformed(by: restore),
+            enhanced.clampedToExtent().transformed(by: restore)
+        ]) else {
+            throw EditError.message("Не удалось совместить ИИ-улучшение с исходным кадром.")
+        }
+        return output
+    }
+
+    private func infer(_ image: CIImage, model selected: UpscaleModel, clip: UUID, time: Double, strength: Double,
                cancelled: () -> Bool) throws -> CIImage {
         let extent = image.extent.integral
         guard extent.width > 0, extent.height > 0 else { return image }

@@ -485,6 +485,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var aiModel: UpscaleModel?
     var aiSelectedClips: [UUID]?
     var aiSkipIncompatible: Bool?
+    var aiFastProcessing: Bool?
     var aiSelectedOnly: Bool?
     var duckMusic: Bool?
     var subtitleLanguage: SubtitleLanguage?

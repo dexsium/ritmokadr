@@ -122,6 +122,7 @@ struct FrameLayer {
     let primary: Bool
     var aiStrength: Double = 0
     var aiModel: UpscaleModel?
+    var aiFastProcessing = false
     var position = 0.0
     var dissolve = 0.0
     var transitionIn: CutTransition = .dissolve
@@ -301,7 +302,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         do {
                             let processor = needsCPU ? self.softwareResolution : self.acceleratedResolution
                             image = try processor.apply(image, model: model, clip: clip.id, time: request.compositionTime.seconds,
-                                                                   strength: layer.aiStrength) {
+                                                                   strength: layer.aiStrength, fast: layer.aiFastProcessing) {
                                 started != self.currentGeneration() || instruction.cancellation?.isCancelled == true
                             }
                         } catch is CancellationError {
@@ -914,7 +915,8 @@ struct RenderPlan {
             }
             let strength = model == nil ? 0 : (clip.aiStrength ?? project.projectAI ?? 0.65)
             return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
-                              aiStrength: strength, aiModel: model, position: position, dissolve: fadeIn, naturalSize: naturalSize, flow: flow)
+                              aiStrength: strength, aiModel: model, aiFastProcessing: project.aiFastProcessing != false,
+                              position: position, dissolve: fadeIn, naturalSize: naturalSize, flow: flow)
         }
         var overlays: [(FrameLayer, Double, Double)] = []
         for clip in project.overlays where clip.position < project.duration {
