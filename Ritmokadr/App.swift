@@ -1024,6 +1024,13 @@ struct Editor: View {
         if tool == .edit || (tool == .audio && clip.kind == .audio) {
             control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
         }
+        if tool == .edit, let index = project.primary.firstIndex(where: { $0.id == clip.id }),
+           project.primary.indices.contains(index + 1) {
+            control("Наплыв к следующему клипу, с", project.crossfade(after: index),
+                    0...max(0.001, min(2, clip.length / 2, project.primary[index + 1].length / 2))) {
+                set(clip.id, \.transition, Optional($0))
+            }
+        }
         if clip.kind != .audio && tool == .frame {
             let sourceTime = cursorSourceTime(clip)
             let motion = clip.motion(at: sourceTime)
@@ -1095,6 +1102,26 @@ struct Editor: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func voiceover(_ caption: Caption, clip: Clip) {
+        guard let offset = project.offset(of: clip.id) else { return }
+        let position = offset + (max(caption.start, clip.sourceStart) - clip.sourceStart) / clip.speed
+        Task {
+            await run("Синтез речи") {
+                let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
+                defer { try? FileManager.default.removeItem(at: url) }
+                try await Media.voiceover(caption.text, to: url)
+                var speech = try await Media.ingest(url, into: library.media)
+                speech.name = String(caption.text.prefix(42))
+                speech.position = position
+                speech.isDialogue = true
+                edit { $0.audio.append(speech) }
+                selected = speech.id
+                selectedCaption = nil
+                tool = .audio
+            }
+        }
+    }
+
     private func freezeFrame(_ clip: Clip) {
         guard let offset = project.offset(of: clip.id) else { return }
         let sourceTime = min(clip.sourceEnd - 0.02, cursorSourceTime(clip))
@@ -1102,7 +1129,7 @@ struct Editor: View {
         let source = library.media.appendingPathComponent(clip.file)
         Task {
             await run("Создание стоп-кадра") {
-                let frame = try await MotionAnalysis.image(clip, url: source, at: sourceTime)
+                let frame = try await MotionAnalysis.image(clip, url: source, at: sourceTime, fullResolution: true)
                 guard let png = UIImage(cgImage: frame).pngData() else { throw EditError.message("Не удалось сохранить кадр.") }
                 let name = UUID().uuidString + ".png"
                 try png.write(to: library.media.appendingPathComponent(name), options: .atomic)
@@ -1154,6 +1181,8 @@ struct Editor: View {
                 ForEach(CaptionAlignment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             Toggle("Фон под текстом", isOn: Binding(get: { line.backdrop == true }, set: { captionEdit(line.id, \.backdrop, Optional($0)) }))
+            Button("Озвучить текст") { voiceover(line, clip: clip) }
+                .disabled(busy != nil || line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             HStack {
                 Button("Разделить") { splitCaption(line) }
                 Button("Объединить со следующим") { mergeCaption(line) }

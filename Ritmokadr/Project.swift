@@ -101,6 +101,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var speed = 1.0
     var gain = 1.0
     var fade = 0.0
+    var transition: Double?
     var zoom = 1.0
     var x = 0.0
     var y = 0.0
@@ -204,11 +205,18 @@ struct EditProject: Identifiable, Codable, Equatable {
     var captions: [Caption] = []
     var markers: [Marker] = []
 
-    var duration: Double { primary.reduce(0) { $0 + $1.length } }
+    var duration: Double {
+        primary.indices.reduce(0) { $0 + primary[$1].length - crossfade(after: $1) }
+    }
+
+    func crossfade(after index: Int) -> Double {
+        guard primary.indices.contains(index), primary.indices.contains(index + 1) else { return 0 }
+        return min(primary[index].transition ?? 0, primary[index].length / 2, primary[index + 1].length / 2)
+    }
 
     func offset(of id: UUID) -> Double? {
         guard let index = primary.firstIndex(where: { $0.id == id }) else { return nil }
-        return primary.prefix(index).reduce(0) { $0 + $1.length }
+        return primary.indices.prefix(index).reduce(0) { $0 + primary[$1].length - crossfade(after: $1) }
     }
 
     func subtitleFile() -> String {
@@ -239,6 +247,7 @@ struct EditProject: Identifiable, Codable, Equatable {
         right.id = UUID()
         right.sourceStart = cut
         primary[i].sourceEnd = cut
+        primary[i].transition = nil
         primary.insert(right, at: i + 1)
         let matching = captions.filter { $0.clipID == id }
         captions.removeAll { $0.clipID == id }

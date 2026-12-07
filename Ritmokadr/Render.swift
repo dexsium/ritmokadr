@@ -91,6 +91,8 @@ struct FrameLayer {
     let transform: CGAffineTransform
     let primary: Bool
     var aiStrength: Double = 0
+    var position = 0.0
+    var dissolve = 0.0
 }
 
 final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @unchecked Sendable {
@@ -189,13 +191,14 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 let height = instruction.projectSize.height * fit
                 let canvas = CGRect(x: (outputBounds.width - width) / 2, y: (outputBounds.height - height) / 2,
                                     width: width, height: height)
-                let localTime = request.compositionTime.seconds - instruction.offset
+                let compositionTime = request.compositionTime.seconds
+                let localTime = compositionTime - instruction.offset
                 var frame = CIImage(color: .black).cropped(to: outputBounds)
                 for layer in instruction.layers {
                     let source = layer.still ?? layer.track.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
                     guard var image = source else { continue }
                     let clip = layer.clip
-                    let elapsed = layer.primary ? localTime : request.compositionTime.seconds - clip.position
+                    let elapsed = compositionTime - layer.position
                     let sourceTime = clip.sourceStart + elapsed * clip.speed
                     let motion = clip.motion(at: sourceTime)
                     image = image.transformed(by: layer.transform)
@@ -273,6 +276,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     if clip.fade > 0 {
                         alpha *= max(0, min(1, min(elapsed, clip.length - elapsed) / clip.fade))
                     }
+                    if layer.dissolve > 0 { alpha *= min(1, max(0, elapsed / layer.dissolve)) }
                     image = image.applyingFilter("CIColorMatrix", parameters: [
                         "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
                     ])
@@ -284,7 +288,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     case .overlay: frame = visible.applyingFilter("CIOverlayBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     }
                 }
-                if let clip = instruction.layers.first?.clip {
+                if let clip = instruction.layers.last(where: \.primary)?.clip {
                     let sourceTime = clip.sourceStart + localTime * clip.speed
                     let captions = instruction.captions.filter { $0.start <= sourceTime && sourceTime < $0.end }
                     for caption in captions {
@@ -499,7 +503,8 @@ struct RenderPlan {
             return (offset + (max(line.start, clip.sourceStart) - clip.sourceStart) / clip.speed,
                     offset + (min(line.end, clip.sourceEnd) - clip.sourceStart) / clip.speed)
         } : []
-        func insert(_ clip: Clip, at position: Double, length: Double, primary: Bool) async throws -> FrameLayer {
+        func insert(_ clip: Clip, at position: Double, length: Double, primary: Bool,
+                    fadeIn: Double = 0, fadeOut: Double = 0) async throws -> FrameLayer {
             let url = media.appendingPathComponent(clip.file)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw EditError.message("Не найден исходник «\(clip.name)». Укажите его повторно.")
@@ -508,7 +513,7 @@ struct RenderPlan {
                 guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
                     throw EditError.message("Изображение «\(clip.name)» не читается.")
                 }
-                guard primary else { return FrameLayer(track: nil, still: image, clip: clip, transform: .identity, primary: false) }
+                guard primary else { return FrameLayer(track: nil, still: image, clip: clip, transform: .identity, primary: false, position: position) }
                 let clockURL = try await StillClock.shared.url()
                 let clock = AVURLAsset(url: clockURL)
                 guard let input = try await clock.loadTracks(withMediaType: .video).first,
@@ -519,7 +524,8 @@ struct RenderPlan {
                 let start = timelineTime(position)
                 try track.insertTimeRange(clockRange, of: input, at: start)
                 track.scaleTimeRange(CMTimeRange(start: start, duration: clockRange.duration), toDuration: timelineTime(length))
-                return FrameLayer(track: track.trackID, still: image, clip: clip, transform: .identity, primary: true)
+                return FrameLayer(track: track.trackID, still: image, clip: clip, transform: .identity, primary: true,
+                                  position: position, dissolve: fadeIn)
             }
             let source = AVURLAsset(url: url)
             let start = timelineTime(position)
@@ -555,7 +561,8 @@ struct RenderPlan {
                     } : []
                     let points = windows.flatMap { [$0.0 - 0.18, $0.0, $0.1, $0.1 + 0.18] }
                     let tail = position + length
-                    let envelope = Set([position, position + fade, tail - fade, tail]
+                    let envelope = Set([position, position + fade, tail - fade, tail,
+                                        position + fadeIn, tail - fadeOut]
                                        + points.filter { $0 > position && $0 < tail }).sorted()
                     func volumeAt(_ time: Double) -> Float {
                         let edge = fade > 0 ? max(0, min(1, min(time - position, tail - time) / fade)) : 1
@@ -563,7 +570,9 @@ struct RenderPlan {
                             let distance = max(0, max(bounds.0 - time, time - bounds.1))
                             return min(1, 0.30 + 0.70 * distance / 0.18)
                         }.min() ?? 1
-                        return volume * Float(edge * duck)
+                        let incoming = fadeIn > 0 ? min(1, max(0, (time - position) / fadeIn)) : 1
+                        let outgoing = fadeOut > 0 ? min(1, max(0, (tail - time) / fadeOut)) : 1
+                        return volume * Float(edge * duck * incoming * outgoing)
                     }
                     mix.setVolume(volumeAt(position), at: start)
                     for (left, right) in zip(envelope, envelope.dropFirst()) where timelineTime(right) > timelineTime(left) {
@@ -575,7 +584,8 @@ struct RenderPlan {
             }
             let strength = clip.kind == .video && profile == .main10SDR && SuperResolution.available
                 ? (clip.aiStrength ?? project.projectAI ?? 0) : 0
-            return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary, aiStrength: strength)
+            return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
+                              aiStrength: strength, position: position, dissolve: fadeIn)
         }
         var overlays: [(FrameLayer, Double, Double)] = []
         for clip in project.overlays where clip.position < project.duration {
@@ -585,21 +595,29 @@ struct RenderPlan {
         for clip in project.audio where clip.position < project.duration {
             _ = try await insert(clip, at: clip.position, length: min(clip.length, project.duration - clip.position), primary: false)
         }
-        var instructions: [FrameInstruction] = []
+        var mainClips: [(FrameLayer, Double, Double)] = []
         var offset = 0.0
-        for clip in project.primary {
+        for (index, clip) in project.primary.enumerated() {
             try Task.checkCancellation()
-            let main = try await insert(clip, at: offset, length: clip.length, primary: true)
+            let transition = project.crossfade(after: index)
+            let main = try await insert(clip, at: offset, length: clip.length, primary: true,
+                                        fadeIn: project.crossfade(after: index - 1), fadeOut: transition)
             let end = offset + clip.length
-            let cuts = Set([offset, end] + overlays.flatMap { [$0.1, $0.2] }.filter { $0 > offset && $0 < end }).sorted()
-            for (start, stop) in zip(cuts, cuts.dropFirst()) {
-                let layers = [main] + overlays.filter { $0.1 <= start && $0.2 > start }.map { $0.0 }
-                let range = CMTimeRange(start: timelineTime(start), end: timelineTime(stop))
-                instructions.append(FrameInstruction(range: range, layers: layers,
-                    captions: project.captions.filter { $0.clipID == clip.id }, offset: offset, comparison: comparison,
-                    profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe))
-            }
-            offset = end
+            mainClips.append((main, offset, end))
+            offset = end - transition
+        }
+        var instructions: [FrameInstruction] = []
+        let boundaries = Set((mainClips + overlays).flatMap { [timelineTime($0.1).value, timelineTime($0.2).value] }).sorted()
+        for (start, stop) in zip(boundaries, boundaries.dropFirst()) {
+            let startTime = CMTime(value: start, timescale: timelineScale)
+            let endTime = CMTime(value: stop, timescale: timelineScale)
+            let midpoint = (startTime.seconds + endTime.seconds) / 2
+            let visible = mainClips.filter { $0.1 <= midpoint && $0.2 > midpoint }
+            guard let front = visible.last else { continue }
+            let layers = visible.map { $0.0 } + overlays.filter { $0.1 <= midpoint && $0.2 > midpoint }.map { $0.0 }
+            instructions.append(FrameInstruction(range: CMTimeRange(start: startTime, end: endTime), layers: layers,
+                captions: project.captions.filter { $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
+                profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe))
         }
         let wanted = timelineTime(project.duration)
         if asset.duration < wanted {

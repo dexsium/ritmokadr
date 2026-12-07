@@ -148,8 +148,9 @@ final class ExportSession: ObservableObject {
 }
 
 enum MotionAnalysis {
-    static func image(_ clip: Clip, url: URL, at time: Double) async throws -> CGImage {
+    static func image(_ clip: Clip, url: URL, at time: Double, fullResolution: Bool = false) async throws -> CGImage {
         let reader = generator(url: url)
+        if fullResolution { reader.maximumSize = .zero }
         return try await reader.image(at: timelineTime(time)).image
     }
 
@@ -224,6 +225,48 @@ enum MotionAnalysis {
 }
 
 enum Media {
+    @MainActor
+    static func voiceover(_ text: String, to url: URL) async throws {
+        let utterance = AVSpeechUtterance(string: text)
+        let cyrillic = text.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+        guard let voice = AVSpeechSynthesisVoice(language: cyrillic ? "ru-RU" : "en-US") else {
+            throw EditError.message("Установите нужный язык системного голоса в настройках iOS.")
+        }
+        utterance.voice = voice
+        let synthesizer = AVSpeechSynthesizer()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var file: AVAudioFile?
+            var finished = false
+            var wroteAudio = false
+            synthesizer.write(utterance) { buffer in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !finished, let pcm = buffer as? AVAudioPCMBuffer else { return }
+                if pcm.frameLength == 0 {
+                    finished = true
+                    file = nil
+                    if wroteAudio { continuation.resume() }
+                    else { continuation.resume(throwing: EditError.message("Системный голос не вернул аудио.")) }
+                    return
+                }
+                do {
+                    if file == nil {
+                        file = try AVAudioFile(forWriting: url, settings: pcm.format.settings,
+                                               commonFormat: pcm.format.commonFormat, interleaved: pcm.format.isInterleaved)
+                    }
+                    try file?.write(from: pcm)
+                    wroteAudio = true
+                } catch {
+                    finished = true
+                    file = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        _ = synthesizer.isSpeaking
+    }
+
     static func ingest(_ url: URL, into directory: URL) async throws -> Clip {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
