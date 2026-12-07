@@ -362,8 +362,8 @@ enum Exporter {
     static func write(_ plan: RenderPlan, to output: URL, progress: @escaping (Double) -> Void) async throws {
         let reader = try AVAssetReader(asset: plan.asset)
         let size = plan.video.renderSize
-        let pixelFormat = plan.profile == .compatible
-            ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let pixelFormat = plan.profile.main10
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         let video = AVAssetReaderVideoCompositionOutput(videoTracks: plan.asset.tracks(withMediaType: .video),
             videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat])
         video.videoComposition = plan.video
@@ -372,7 +372,7 @@ enum Exporter {
         reader.add(video)
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
         var videoSettings: [String: Any] = [
-            AVVideoCodecKey: plan.profile == .compatible ? AVVideoCodecType.h264 : AVVideoCodecType.hevc,
+            AVVideoCodecKey: plan.profile.main10 ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
             AVVideoColorPropertiesKey: [
                 AVVideoColorPrimariesKey: plan.color.primaries,
@@ -380,12 +380,9 @@ enum Exporter {
                 AVVideoYCbCrMatrixKey: plan.color.matrix
             ]
         ]
-        if plan.profile != .compatible {
-            videoSettings[AVVideoCompressionPropertiesKey] = [
-                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
-                AVVideoAverageBitRateKey: 40_000_000
-            ]
-        }
+        var compression: [String: Any] = [AVVideoAverageBitRateKey: plan.bitrate]
+        if plan.profile.main10 { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String }
+        videoSettings[AVVideoCompressionPropertiesKey] = compression
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         guard writer.canAdd(videoInput) else { throw EditError.message("Кодировщик выбранного профиля недоступен.") }
         writer.add(videoInput)
@@ -436,7 +433,7 @@ enum Exporter {
                     ended.insert(index)
                     continue
                 }
-                if index == 0, plan.profile != .compatible,
+                if index == 0, plan.profile.main10,
                    sample.imageBuffer.map(CVPixelBufferGetPixelFormatType) != pixelFormat {
                     throw EditError.message("Система не предоставила 10-битный кадр для экспорта Main10.")
                 }

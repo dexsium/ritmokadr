@@ -246,6 +246,8 @@ struct Editor: View {
     @EnvironmentObject private var exporter: ExportSession
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingExport = false
+    @State private var showingExportSettings = false
+    @State private var storedCursor = 0.0
     @State private var profile: OutputProfile = .compatible
     @State private var dragging: UUID?
     @State private var tool: EditingTool?
@@ -253,6 +255,9 @@ struct Editor: View {
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
+        _profile = State(initialValue: project.exportProfile ?? .compatible)
+        _time = State(initialValue: min(project.duration, max(0, project.resumeTime ?? 0)))
+        _storedCursor = State(initialValue: project.resumeTime ?? 0)
         self.library = library
     }
 
@@ -280,22 +285,23 @@ struct Editor: View {
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Picker("Качество экспорта", selection: $profile) {
-                        ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                } label: {
-                    Label(profile == .compatible ? "1080p" : (profile == .main10HDR ? "4K HDR" : "4K SDR"),
-                          systemImage: "chevron.down")
+                Button { showingExportSettings = true } label: {
+                    Label(profile.shortLabel, systemImage: "chevron.down")
                         .font(.subheadline.weight(.semibold))
+                }.accessibilityLabel("Настройки экспорта")
+                Button(exporting ? "Прогресс" : "Экспорт") {
+                    if !exporting { export() }
+                    showingExport = true
                 }
-                Button("Экспорт") { showingExport = true }
                     .buttonStyle(.borderedProminent).foregroundStyle(.black)
-                    .disabled(project.primary.isEmpty)
+                    .disabled(project.primary.isEmpty || (exporter.running && !exporting))
             }
         }
         .sheet(isPresented: $showingExport) {
             exportSheet
+        }
+        .sheet(isPresented: $showingExportSettings) {
+            exportSettings
         }
         .fullScreenCover(isPresented: $fullscreenPreview) {
             ZStack(alignment: .topTrailing) {
@@ -329,8 +335,11 @@ struct Editor: View {
         }
         .task(id: project) { await refresh() }
         .onChange(of: compare) { _, _ in Task { await refresh() } }
-        .onChange(of: profile) { _, _ in Task { await refresh() } }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { player.pause() } }
+        .onChange(of: profile) { _, value in edit { $0.exportProfile = value } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { player.pause() }
+            if phase == .background { persistCursor() }
+        }
         .onChange(of: exporter.error) { _, message in
             if exporter.projectID == project.id, let message {
                 error = message
@@ -344,6 +353,7 @@ struct Editor: View {
         }
         .onDisappear {
             player.pause()
+            persistCursor()
             if let observer { player.removeTimeObserver(observer); self.observer = nil }
         }
         .alert("Ритмокадр", isPresented: Binding(get: { error != nil && !showingExport }, set: { if !$0 { error = nil } })) {
@@ -477,26 +487,10 @@ struct Editor: View {
                     if exporting || exported != nil {
                         exportProgress
                     } else {
-                        Picker("Профиль видео", selection: $profile) {
-                            ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.inline)
-                        if profile == .main10HDR && SuperResolution.available {
-                            Text("В профиле HDR сохраняется цветовой диапазон источника. Для локального ИИ выберите 4K SDR.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if profile != .compatible {
-                            Toggle("Частота первого видеоклипа", isOn: Binding(
-                                get: { project.preserveSourceFPS != false },
-                                set: { value in edit { $0.preserveSourceFPS = value } }
-                            ))
-                        }
                         Button { export() } label: {
-                            Label("Экспортировать проект", systemImage: "square.and.arrow.up")
+                            Label("Запустить экспорт снова", systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity, minHeight: 40)
                         }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(exporter.running)
-                        if let active, active.kind == .video, profile != .compatible {
-                            Button("Экспортировать выбранный клип в 4K") { export(clip: active) }.disabled(exporter.running)
-                        }
                     }
                 }.frame(maxWidth: 520).padding(22).frame(maxWidth: .infinity)
             }
@@ -510,6 +504,66 @@ struct Editor: View {
                 Button("OK") {}
             } message: { Text(error ?? "") }
         }
+    }
+
+    private var exportSettings: some View {
+        NavigationStack {
+            Form {
+                if SuperResolution.available {
+                    Section("Локальное ИИ-улучшение") {
+                        Toggle("Улучшить до 4K", isOn: Binding(
+                            get: { profile == .main10SDR && (project.projectAI ?? 0) > 0 },
+                            set: { enabled in
+                                if enabled { profile = .main10SDR }
+                                edit { $0.projectAI = enabled ? max($0.projectAI ?? 0, 0.5) : 0 }
+                            }
+                        ))
+                        if profile == .main10SDR && (project.projectAI ?? 0) > 0 {
+                            control("Сила ИИ", project.projectAI ?? 0.5, 0...1) { value in edit { $0.projectAI = value } }
+                            Toggle("Сравнение «До / После»", isOn: $compare)
+                        }
+                    }
+                }
+                Section("Видео") {
+                    Picker("Разрешение и формат", selection: $profile) {
+                        ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Частота кадров", selection: Binding(
+                        get: { (project.preserveSourceFPS ?? profile.main10) ? 0 : project.fps },
+                        set: { fps in edit {
+                            $0.preserveSourceFPS = fps == 0
+                            if fps != 0 { $0.fps = fps }
+                        } }
+                    )) {
+                        Text("Как в первом клипе").tag(0)
+                        ForEach([24, 25, 30, 50, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
+                    }
+                    control("Битрейт, Мбит/с", project.exportBitrate ?? profile.suggestedBitrate, 3...100) {
+                        value in edit { $0.exportBitrate = value }
+                    }
+                    if project.exportBitrate != nil {
+                        Button("Рекомендованный битрейт") { edit { $0.exportBitrate = nil } }
+                    }
+                    let size = project.duration * ((project.exportBitrate ?? profile.suggestedBitrate) + 0.192) / 8
+                    Text("Примерный размер: \(size.formatted(.number.precision(.fractionLength(1)))) МБ")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if profile == .main10HDR {
+                        Text("Сохраняет HDR из источника. Для ИИ выберите 4K SDR.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if let active, active.kind == .video, profile.main10 {
+                    Button("Экспорт выбранного клипа в 4K") {
+                        export(clip: active)
+                        showingExportSettings = false
+                    }.disabled(exporter.running)
+                }
+            }
+            .navigationTitle("Качество экспорта").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { showingExportSettings = false } } }
+        }
+        .presentationDetents([.medium, .large])
+        .onDisappear { if exporting { showingExport = true } }
     }
 
     private var exportProgress: some View {
@@ -536,7 +590,7 @@ struct Editor: View {
                 }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(exporter.saved || busy != nil)
                 HStack(spacing: 20) {
                     ShareLink(item: exported)
-                    Button("Настройки экспорта") { exporter.clearResult() }
+                    Button("Готово") { showingExport = false }
                 }
             } else {
                 Button("Отменить экспорт", role: .cancel) { exporter.cancel() }
@@ -966,11 +1020,21 @@ struct Editor: View {
     private func edit(_ modify: (inout EditProject) -> Void) {
         var update = project
         modify(&update)
-        guard update != project, library.save(update) else { return }
+        guard update != project else { return }
+        update.resumeTime = time
+        guard library.save(update) else { return }
+        storedCursor = time
         undo.append(project)
         if undo.count > 70 { undo.removeFirst() }
         redo.removeAll()
         project = update
+    }
+
+    private func persistCursor() {
+        guard abs(storedCursor - time) > 0.005 else { return }
+        var savedProject = project
+        savedProject.resumeTime = time
+        if library.save(savedProject) { storedCursor = time }
     }
 
     private func undoEdit() {
@@ -978,6 +1042,7 @@ struct Editor: View {
         undo.removeLast()
         redo.append(project)
         project = last
+        profile = last.exportProfile ?? .compatible
     }
 
     private func redoEdit() {
@@ -985,6 +1050,7 @@ struct Editor: View {
         redo.removeLast()
         undo.append(project)
         project = last
+        profile = last.exportProfile ?? .compatible
     }
 
     private func set<T>(_ id: UUID, _ key: WritableKeyPath<Clip, T>, _ value: T) {
@@ -1242,6 +1308,7 @@ private struct CenteredTimeline<Tracks: View>: View {
             }.foregroundStyle(accent)
         }
         .scrollPosition($scroll)
+        .onAppear { scroll.scrollTo(x: time * scale) }
         .onScrollPhaseChange { _, phase in
             let wasTracking = tracking
             tracking = phase == .tracking || phase == .interacting || phase == .decelerating

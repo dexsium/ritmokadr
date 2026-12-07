@@ -3,10 +3,46 @@ import CoreImage
 import Photos
 import UIKit
 
-enum OutputProfile: String, CaseIterable {
+enum OutputProfile: String, Codable, CaseIterable {
+    case compact = "480p H.264 · SDR"
+    case hd = "720p H.264 · SDR"
     case compatible = "1080p H.264 · SDR"
+    case qhd = "2K H.264 · SDR"
     case main10SDR = "4K HEVC Main10 · SDR"
     case main10HDR = "4K HEVC Main10 · HDR источника"
+
+    var main10: Bool { self == .main10SDR || self == .main10HDR }
+
+    var shortLabel: String {
+        switch self {
+        case .compact: "480p"
+        case .hd: "720p"
+        case .compatible: "1080p"
+        case .qhd: "2K"
+        case .main10SDR: "4K SDR"
+        case .main10HDR: "4K HDR"
+        }
+    }
+
+    var scale: Double {
+        switch self {
+        case .compact: 4.0 / 9
+        case .hd: 2.0 / 3
+        case .compatible: 1
+        case .qhd: 4.0 / 3
+        case .main10SDR, .main10HDR: 2
+        }
+    }
+
+    var suggestedBitrate: Double {
+        switch self {
+        case .compact: 3
+        case .hd: 6
+        case .compatible: 10
+        case .qhd: 20
+        case .main10SDR, .main10HDR: 40
+        }
+    }
 }
 
 enum VideoColor {
@@ -157,7 +193,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     guard bounds.width > 0, bounds.height > 0 else { continue }
                     let horizontal = canvas.width / bounds.width
                     let vertical = canvas.height / bounds.height
-                    let scale = (instruction.profile == .compatible ? max(horizontal, vertical) : min(horizontal, vertical)) * motion.zoom
+                    let scale = (instruction.profile.main10 ? min(horizontal, vertical) : max(horizontal, vertical)) * motion.zoom
                     let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                         tx: canvas.midX - bounds.midX * scale + motion.x * canvas.width,
                         ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height)
@@ -301,6 +337,7 @@ struct RenderPlan {
     let audio: AVMutableAudioMix
     let profile: OutputProfile
     let color: VideoColor
+    let bitrate: Int
 
     func playerItem() -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
@@ -327,13 +364,19 @@ struct RenderPlan {
             guard color != .sdr else { throw EditError.message("В проекте нет видео с тегами HLG или PQ. Выберите 4K SDR.") }
         }
         switch profile {
-        case .compatible: video.customVideoCompositorClass = FrameCompositor.self
+        case .compact, .hd, .compatible, .qhd: video.customVideoCompositorClass = FrameCompositor.self
         case .main10SDR: video.customVideoCompositorClass = Main10Compositor.self
         case .main10HDR: video.customVideoCompositorClass = HDRCompositor.self
         }
         let envelope = project.canvas == .portrait ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
-        video.renderSize = profile == .compatible ? project.canvas.size
-            : preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
+        if profile.main10 {
+            video.renderSize = preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
+        } else {
+            let size = project.canvas.size
+            let factor = preview ? min(1, profile.scale) : profile.scale
+            video.renderSize = CGSize(width: (size.width * factor / 2).rounded() * 2,
+                                      height: (size.height * factor / 2).rounded() * 2)
+        }
         video.frameDuration = frameDuration(project, profile: profile)
         video.colorPrimaries = color.primaries
         video.colorTransferFunction = color.transfer
@@ -453,11 +496,12 @@ struct RenderPlan {
         }
         video.instructions = instructions
         audio.inputParameters = mixes
-        return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color)
+        let bitrate = Int((project.exportBitrate ?? profile.suggestedBitrate) * 1_000_000)
+        return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color, bitrate: bitrate)
     }
 
     private static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {
-        if profile != .compatible, project.preserveSourceFPS != false,
+        if (project.preserveSourceFPS ?? profile.main10),
            let fps = project.primary.compactMap(\.sourceFPS).first(where: { $0.isFinite && $0 >= 10 && $0 <= 120 }) {
             for nominal in [24, 30, 60, 120] where abs(Double(fps) - Double(nominal) * 1000 / 1001) < 0.015 {
                 return CMTime(value: 1001, timescale: CMTimeScale(nominal * 1000))

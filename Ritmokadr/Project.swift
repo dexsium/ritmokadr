@@ -115,6 +115,9 @@ struct EditProject: Identifiable, Codable, Equatable {
     var canvas: Canvas = .portrait
     var fps = 30
     var preserveSourceFPS: Bool?
+    var exportProfile: OutputProfile?
+    var exportBitrate: Double?
+    var resumeTime: Double?
     var projectAI: Double?
     var duckMusic: Bool?
     var primary: [Clip] = []
