@@ -801,7 +801,10 @@ enum Exporter {
                 AVVideoYCbCrMatrixKey: plan.color.matrix
             ]
         ]
-        var compression: [String: Any] = [AVVideoAverageBitRateKey: plan.bitrate]
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: plan.bitrate,
+            AVVideoExpectedSourceFrameRateKey: 1 / plan.video.frameDuration.seconds
+        ]
         if plan.profile.main10 { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String }
         videoSettings[AVVideoCompressionPropertiesKey] = compression
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -945,7 +948,23 @@ enum ExportSmoke {
             let frame = try await MotionAnalysis.image(clip, url: output, at: 0.15)
             let gray = pixel(frame)
             try require(gray.max()! - gray.min()! < 18 && gray.max()! > 5, "Effect preset was not rendered into the MP4")
-            let result = "PASS: reverse frame order, speech filtering, speed mapping and duration, catalog effect, edited cover frame, MP4 video and audio."
+            var basic = EditProject()
+            basic.canvas = .landscape
+            let raw = Clip(file: "source.mov", name: "Native export", kind: .video, sourceLength: 1, sourceEnd: 0.25)
+            basic.primary = [raw]
+            let fast = try await RenderPlan.make(basic, media: folder, profile: .ultraH264)
+            try require(fast.video.customVideoCompositorClass == nil && fast.video.renderSize == CGSize(width: 3840, height: 2160),
+                        "A simple 4K clip did not use the native compositor")
+            let ultra = folder.appendingPathComponent("4k.mp4")
+            let started = Date()
+            try await Exporter.write(fast, to: ultra) { _ in }
+            let seconds = Date().timeIntervalSince(started)
+            let check = AVURLAsset(url: ultra)
+            let settings = try await check.loadTracks(withMediaType: .video)
+            guard let video = settings.first else { throw EditError.message("Native 4K export lacks a video track") }
+            let size = try await video.load(.naturalSize)
+            try require(size == CGSize(width: 3840, height: 2160), "Native export is not 4K")
+            let result = "PASS: reverse frame order, speech filtering, speed mapping and duration, catalog effect, edited cover frame, MP4 video and audio, native 4K H.264 (0.25 s source in \(seconds) s)."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)

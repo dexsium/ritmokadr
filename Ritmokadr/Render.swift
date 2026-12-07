@@ -107,6 +107,7 @@ struct FrameLayer {
     var aiModel: UpscaleModel?
     var position = 0.0
     var dissolve = 0.0
+    var naturalSize: CGSize = .zero
 }
 
 final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @unchecked Sendable {
@@ -636,6 +637,7 @@ struct RenderPlan {
             }
             var videoID: CMPersistentTrackID?
             var transform = CGAffineTransform.identity
+            var naturalSize = CGSize.zero
             var model: UpscaleModel?
             if clip.kind == .video {
                 guard let input = try await source.loadTracks(withMediaType: .video).first,
@@ -645,6 +647,7 @@ struct RenderPlan {
                 guard try await place(input, in: track) else { throw EditError.message("Выбранный отрезок видео недоступен.") }
                 videoID = track.trackID
                 transform = try await input.load(.preferredTransform)
+                naturalSize = try await input.load(.naturalSize)
                 if project.appliesAI(to: clip), !preview || comparison {
                     let decision = upscaleDecision(project, clip: clip, profile: profile,
                                                    size: try await sourceSize(input, rotation: clip.rotation))
@@ -690,7 +693,7 @@ struct RenderPlan {
             }
             let strength = model == nil ? 0 : (clip.aiStrength ?? project.projectAI ?? 0.65)
             return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
-                              aiStrength: strength, aiModel: model, position: position, dissolve: fadeIn)
+                              aiStrength: strength, aiModel: model, position: position, dissolve: fadeIn, naturalSize: naturalSize)
         }
         var overlays: [(FrameLayer, Double, Double)] = []
         for clip in project.overlays where clip.position < project.duration {
@@ -729,11 +732,50 @@ struct RenderPlan {
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
         }
-        video.instructions = instructions
+        if !preview && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty,
+           let native = nativeInstructions(mainClips, project: project, composition: asset, size: video.renderSize) {
+            video.customVideoCompositorClass = nil
+            video.instructions = native
+        } else {
+            video.instructions = instructions
+        }
         audio.inputParameters = mixes
         let bitrate = Int((project.exportBitrate ?? profile.suggestedBitrate) * 1_000_000)
         return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color, bitrate: bitrate,
                           cancellation: cancellation)
+    }
+
+    private static func nativeInstructions(_ layers: [(FrameLayer, Double, Double)], project: EditProject,
+                                           composition: AVMutableComposition, size: CGSize) -> [AVMutableVideoCompositionInstruction]? {
+        guard !layers.isEmpty else { return nil }
+        var result: [AVMutableVideoCompositionInstruction] = []
+        for (index, item) in layers.enumerated() {
+            let (layer, start, end) = item
+            let clip = layer.clip
+            guard clip.kind == .video, let id = layer.track, let track = composition.track(withTrackID: id),
+                  layer.aiModel == nil, project.crossfade(after: index) == 0,
+                  clip.fade == 0, clip.enhancement == 0, clip.rotation == 0,
+                  clip.zoom == 1, clip.x == 0, clip.y == 0, clip.opacity == 1, clip.motion?.isEmpty != false,
+                  (clip.stabilizationStrength ?? 0) == 0, (clip.trackingStrength ?? 0) == 0,
+                  clip.mask == nil, clip.chromaColor == nil, clip.isolatePerson != true,
+                  (clip.look ?? .original) == .original, (clip.blend ?? .normal) == .normal,
+                  (clip.exposure ?? 0) == 0, (clip.saturation ?? 1) == 1, (clip.contrast ?? 1) == 1 else { return nil }
+            let oriented = CGRect(origin: .zero, size: layer.naturalSize).applying(layer.transform)
+            guard oriented.width > 0, oriented.height > 0 else { return nil }
+            let projectScale = min(size.width / project.canvas.size.width, size.height / project.canvas.size.height)
+            let extent = CGSize(width: project.canvas.size.width * projectScale, height: project.canvas.size.height * projectScale)
+            let fit = min(extent.width / oriented.width, extent.height / oriented.height)
+            let transform = layer.transform.concatenating(CGAffineTransform(scaleX: fit, y: fit))
+                .concatenating(CGAffineTransform(translationX: size.width / 2 - oriented.midX * fit,
+                                                 y: size.height / 2 - oriented.midY * fit))
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: timelineTime(start), end: timelineTime(end))
+            let videoLayer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+            videoLayer.setTransform(transform, at: timelineTime(start))
+            instruction.layerInstructions = [videoLayer]
+            result.append(instruction)
+        }
+        return result
     }
 
     private static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {

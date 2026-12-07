@@ -7,7 +7,7 @@ fi
 
 destination="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
 mkdir -p "$destination"
-for model in RealESRGAN_x2plus realesr_general_x4v3 PiperSR_2x; do
+for model in RealESRGAN_x2plus realesr_general_x4v3 PiperSR_2x PiperSR_2x_video_720p; do
     input="$SRCROOT/Models/$model.mlpackage"
     if [[ ! -d "$input" ]]; then
         echo "error: Missing Core ML package: $input"

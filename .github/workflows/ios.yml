@@ -121,6 +121,7 @@ jobs:
           test -s "$app/RealESRGAN_x2plus.mlmodelc/weights/weight.bin"
           test -s "$app/realesr_general_x4v3.mlmodelc/weights/weight.bin"
           test -d "$app/PiperSR_2x.mlmodelc"
+          test -d "$app/PiperSR_2x_video_720p.mlmodelc"
           python3 - "$RUNNER_TEMP/ExportOptions.plist" <<'PY'
           import os, plistlib, sys
           with open(sys.argv[1], "wb") as file:
