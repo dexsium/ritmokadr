@@ -205,6 +205,27 @@ struct Clip: Identifiable, Codable, Equatable {
         return sourceEnd
     }
 
+    func trimming(leading: Bool, by delta: Double, position: Double, sequential: Bool) -> (clip: Clip, range: ClosedRange<Double>) {
+        var source = self
+        source.sourceStart = 0
+        source.sourceEnd = sourceLength
+        let start = source.elapsed(at: sourceStart)
+        let end = source.elapsed(at: sourceEnd)
+        let minimum = min(0.04, end - start)
+        var updated = self
+        if leading {
+            let lower = sequential ? 0 : max(0, start - position)
+            let next = min(end - minimum, max(lower, start + delta))
+            updated.sourceStart = source.sourceTime(at: next)
+            let offset = source.elapsed(at: updated.sourceStart) - start
+            if !sequential { updated.position = max(0, position + offset) }
+            return (updated, max(0, position + offset)...(position + length))
+        }
+        let next = min(source.length, max(start + minimum, end + delta))
+        updated.sourceEnd = source.sourceTime(at: next)
+        return (updated, position...(position + updated.length))
+    }
+
     func correction(_ samples: [MotionSample]?, at time: Double) -> CGPoint {
         guard let samples, let first = samples.first, let last = samples.last else { return .zero }
         if time <= first.time { return CGPoint(x: first.x, y: first.y) }
@@ -364,6 +385,10 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     var duration: Double {
         primary.indices.reduce(0) { $0 + primary[$1].length - crossfade(after: $1) }
+    }
+
+    var timelineDuration: Double {
+        primary.isEmpty ? (audio.map { $0.position + $0.length }.max() ?? 0) : duration
     }
 
     func crossfade(after index: Int) -> Double {

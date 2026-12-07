@@ -282,12 +282,52 @@ private struct CanvasGestureChange {
     }
 }
 
+private struct TimelineSegmentOutline: ViewModifier {
+    let selected: Bool
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if selected {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 5).strokeBorder(accent, lineWidth: 1)
+                    HStack {
+                        Capsule().fill(accent).frame(width: 4, height: 16)
+                        Spacer(minLength: 0)
+                        Capsule().fill(accent).frame(width: 4, height: 16)
+                    }.padding(.horizontal, 4)
+                }.allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+private struct PreviewRequest: Equatable {
+    let project: EditProject
+    let comparison: Bool
+    let profile: OutputProfile
+}
+
+private struct ClipPreviewProjection {
+    let base: MotionKey
+    let point: CGPoint
+    let zoomRatio: CGFloat
+    let degrees: Double
+}
+
+private struct PreparedPreview {
+    let player: AVPlayer
+    let request: PreviewRequest
+    let time: Double
+}
+
 struct Editor: View {
     @State private var project: EditProject
     @ObservedObject private var library: Library
     @State private var player = AVPlayer()
     @State private var time = 0.0
     @State private var observer: Any?
+    @State private var preparedPreview: PreparedPreview?
+    @State private var heldClipProjection: ClipPreviewProjection?
     @State private var selected: UUID?
     @State private var selectedCaption: UUID?
     @State private var selectedMarker: UUID?
@@ -334,14 +374,14 @@ struct Editor: View {
     @GestureState private var draggedTitle: UUID?
     @GestureState private var titleGesture: CanvasGestureChange?
     @GestureState private var clipCanvasGesture: CanvasGestureChange?
-    @GestureState private var titleTrim: TitleTrim?
-    @State private var titleTrimTravel = 0.0
+    @GestureState private var timelineTrim: TimelineTrim?
+    @State private var timelineTrimTravel = 0.0
     @State private var timelineBounds = CGRect.zero
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
         _profile = State(initialValue: project.exportProfile ?? .compatible)
-        _time = State(initialValue: min(project.duration, max(0, project.resumeTime ?? 0)))
+        _time = State(initialValue: min(project.timelineDuration, max(0, project.resumeTime ?? 0)))
         _storedCursor = State(initialValue: project.resumeTime ?? 0)
         self.library = library
     }
@@ -358,7 +398,7 @@ struct Editor: View {
         VStack(spacing: 0) {
             preview
             transport.padding(.horizontal, 14).padding(.vertical, 5)
-            if !project.primary.isEmpty {
+            if project.timelineDuration > 0 {
                 previewDivider
                 timelineShortcuts
                 timelineViewport
@@ -394,7 +434,7 @@ struct Editor: View {
         return ScrollView(.vertical) { timeline }
             .frame(height: height)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
-            .task(id: titleTrim != nil) { await autoscrollTitleTrim() }
+            .task(id: timelineTrim != nil) { await autoscrollTimelineTrim() }
     }
 
     var body: some View {
@@ -471,10 +511,11 @@ struct Editor: View {
                 }.accessibilityLabel("Закрыть полноэкранный просмотр")
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio], allowsMultipleSelection: replacing == nil) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: importContentTypes, allowsMultipleSelection: replacing == nil) { result in
             let target = replacing
+            let destination = lane
             replacing = nil
-            Task { await run("Импорт") { try await importFiles(result.get(), lane: lane, replacing: target) } }
+            Task { await run("Импорт") { try await importFiles(result.get(), lane: destination, replacing: target) } }
         }
         .photosPicker(isPresented: $selectingPhotos, selection: $photos, maxSelectionCount: 20,
                       matching: .any(of: [.videos, .images]))
@@ -493,8 +534,7 @@ struct Editor: View {
                 photos = []
             }
         }
-        .task(id: project) { await refresh() }
-        .onChange(of: compare) { _, _ in Task { await refresh() } }
+        .task(id: previewRequest) { await refresh(previewRequest) }
         .onChange(of: profile) { _, value in edit { $0.exportProfile = value } }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { player.pause() }
@@ -507,14 +547,14 @@ struct Editor: View {
             }
         }
         .onAppear {
-            observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) {
-                if player.rate != 0 { time = $0.seconds }
-            }
+            observePlayback(player)
         }
         .onDisappear {
             player.pause()
             persistCursor()
             if let observer { player.removeTimeObserver(observer); self.observer = nil }
+            preparedPreview = nil
+            heldClipProjection = nil
         }
         .alert("Ритмокадр", isPresented: Binding(get: { error != nil && !showingExport }, set: { if !$0 { error = nil } })) {
             Button("OK") {}
@@ -1381,16 +1421,17 @@ struct Editor: View {
                 clipPosition(for: $0, base: position, width: actualWidth, height: height)
             }
             let pickedClip = clip != nil && selected == clip?.id
-            let zoomRatio = clipCanvasGesture.map { clipZoom(position.zoom * $0.magnification) / position.zoom } ?? 1
-            let pivot = UnitPoint(x: 0.5 + position.x * actualWidth / max(1, width), y: 0.5 - position.y)
+            let projection = clipCanvasGesture.flatMap { change in
+                target.map { point in
+                    ClipPreviewProjection(base: position, point: point,
+                                          zoomRatio: clipZoom(position.zoom * change.magnification) / position.zoom,
+                                          degrees: change.degrees)
+                }
+            } ?? heldClipProjection
             ZStack {
                 ZStack {
                     Color.black
-                    PlayerSurface(player: player)
-                        .scaleEffect(zoomRatio, anchor: pivot)
-                        .rotationEffect(.degrees(clipCanvasGesture?.degrees ?? 0), anchor: pivot)
-                        .offset(x: (target.map { $0.x - position.x } ?? 0) * actualWidth,
-                                y: -(target.map { $0.y - position.y } ?? 0) * height)
+                    previewPlayers(projection: projection, width: width, canvasWidth: actualWidth, height: height)
                 }.frame(width: width, height: height)
                     .clipped()
                     .contentShape(Rectangle())
@@ -1424,6 +1465,24 @@ struct Editor: View {
         }
     }
 
+    private func previewPlayers(projection: ClipPreviewProjection?, width: CGFloat,
+                                canvasWidth: CGFloat, height: CGFloat) -> some View {
+        let players = [player] + [preparedPreview?.player].compactMap { $0 }
+        let baseX = projection?.base.x ?? 0
+        let baseY = projection?.base.y ?? 0
+        let pivot = UnitPoint(x: 0.5 + baseX * canvasWidth / max(1, width), y: 0.5 - baseY)
+        return ForEach(players, id: \.self) { source in
+            let current = source === player
+            PlayerSurface(player: source, ready: { activatePreview(source) })
+                .scaleEffect(current ? (projection?.zoomRatio ?? 1) : 1, anchor: pivot)
+                .rotationEffect(.degrees(current ? (projection?.degrees ?? 0) : 0), anchor: pivot)
+                .offset(x: current ? ((projection?.point.x ?? baseX) - baseX) * canvasWidth : 0,
+                        y: current ? (baseY - (projection?.point.y ?? baseY)) * height : 0)
+                .opacity(current ? 1 : 0.001)
+                .allowsHitTesting(false)
+        }
+    }
+
     private func centerGuides(canvas: CGRect, x: CGFloat, y: CGFloat) -> some View {
         let centeredX = abs(x - 0.5) * canvas.width < 1
         let centeredY = abs(y - 0.5) * canvas.height < 1
@@ -1450,12 +1509,12 @@ struct Editor: View {
         let rect = TitleArtwork.frame(line, artwork: size, canvas: canvas.size, position: position)
         let motion = (line.titleAnimation ?? .none).appearance(elapsed: elapsed, duration: duration)
         let selected = selectedCaption == line.id
-        let motionOffset = change == nil ? motion.offset * canvas.height : 0
+        let motionOffset = motion.offset * canvas.height
         let image = Image(uiImage: artwork)
             .resizable()
             .frame(width: rect.width * scale, height: rect.height * scale)
-            .opacity((change == nil ? motion.opacity : 1) * (line.titleOpacity ?? 1))
-            .scaleEffect(change == nil ? motion.scale : 1)
+            .opacity(motion.opacity * (line.titleOpacity ?? 1))
+            .scaleEffect(motion.scale)
             .overlay {
                 if selected { RoundedRectangle(cornerRadius: 4).strokeBorder(accent, lineWidth: 1) }
             }
@@ -1476,7 +1535,7 @@ struct Editor: View {
             image
             if change != nil {
                 centerGuides(canvas: canvas, x: rect.midX / max(1, canvas.width),
-                             y: rect.midY / max(1, canvas.height))
+                             y: (rect.midY - motionOffset) / max(1, canvas.height))
             }
         }
     }
@@ -1541,19 +1600,24 @@ struct Editor: View {
     private func clipTransformGesture(_ clip: Clip?, base: MotionKey, width: CGFloat, height: CGFloat) -> some Gesture {
         CanvasGestureChange.recognize(distance: 5)
         .updating($clipCanvasGesture) { value, state, _ in
-            if clip != nil { state = CanvasGestureChange(value) }
+            if clip != nil && heldClipProjection == nil { state = CanvasGestureChange(value) }
         }
         .onChanged { _ in
-            guard let clip else { return }
+            guard let clip, heldClipProjection == nil else { return }
             if player.rate != 0 { player.pause() }
             if selected != clip.id { selectCanvasClip(clip) }
         }
         .onEnded { value in
-            guard let clip else { return }
+            guard let clip, heldClipProjection == nil else { return }
             let change = CanvasGestureChange(value)
             let point = clipPosition(for: change, base: base, width: width, height: height)
             let zoom = clipZoom(base.zoom * change.magnification)
+            let before = project
             updateCanvasTransform(clip, point: point, zoom: zoom, rotation: change.degrees)
+            if before != project {
+                heldClipProjection = ClipPreviewProjection(base: base, point: point, zoomRatio: zoom / base.zoom,
+                                                          degrees: change.degrees)
+            }
         }
     }
 
@@ -1607,13 +1671,13 @@ struct Editor: View {
         ZStack {
             Button {
                 if player.rate != 0 { player.pause() }
-                else { if time >= project.duration - 0.02 { seek(0) }; player.play() }
+                else { if time >= project.timelineDuration - 0.02 { seek(0) }; player.play() }
             } label: { Image(systemName: player.rate == 0 ? "play.fill" : "pause.fill") }
             .accessibilityLabel("Воспроизведение")
             HStack(spacing: 13) {
             Button { fullscreenPreview = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                 .disabled(project.primary.isEmpty).accessibilityLabel("Полноэкранный просмотр")
-            Text("\(stamp(time)) / \(stamp(project.duration))").font(.caption.monospacedDigit())
+            Text("\(stamp(time)) / \(stamp(project.timelineDuration))").font(.caption.monospacedDigit())
             Spacer()
             Button {
                 let marker = Marker(time: time)
@@ -1632,7 +1696,7 @@ struct Editor: View {
     private var timeline: some View {
         Group {
             if #available(iOS 18.0, *) {
-                CenteredTimeline(time: time, duration: project.duration, scale: scale, trimmingTitle: titleTrim != nil) { position, finished in
+                CenteredTimeline(time: time, duration: project.timelineDuration, scale: scale, trimming: timelineTrim != nil) { position, finished in
                     player.pause()
                     seek(position, snap: finished)
                 } content: {
@@ -1650,7 +1714,7 @@ struct Editor: View {
     private func timelineTracks(centered: Bool) -> some View {
             VStack(alignment: .leading, spacing: 4) {
                 timeRuler(centered: centered)
-                clipLane(project.primary, title: "Видео", color: .indigo, sequential: true)
+                if !project.primary.isEmpty { clipLane(project.primary, title: "Видео", color: .indigo, sequential: true) }
                 if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
                 if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal) }
                 else {
@@ -1680,7 +1744,7 @@ struct Editor: View {
                     }
                 }.frame(height: 16)
             }
-            .frame(width: max(110, project.duration * scale + 14))
+            .frame(width: max(110, project.timelineDuration * scale + 14))
             .overlay(alignment: .leading) {
                 if !centered {
                     Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
@@ -1688,7 +1752,7 @@ struct Editor: View {
             }
     }
 
-    private struct TitleTrim {
+    private struct TimelineTrim {
         let id: UUID
         let leading: Bool
         let translation: CGFloat
@@ -1697,112 +1761,122 @@ struct Editor: View {
 
     private func titleLane(_ spans: [EditProject.TitleSpan]) -> some View {
         ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.055))
+            RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.055)).allowsHitTesting(false)
             ForEach(spans, id: \.caption.id) { span in
-                let range = titleRangeWhileDragging(span)
-                let on = selectedCaption == span.caption.id
-                Button {
-                    if selectedCaption == span.caption.id {
+                let selected = selectedCaption == span.caption.id
+                let select = {
+                    if selected {
                         titleStudio = TitleStudioRequest(caption: span.caption, tab: .style)
-                        return
+                    } else {
+                        selectPreviewTitle(span.caption)
+                        seekInside(span.range)
                     }
-                    selectPreviewTitle(span.caption)
-                    if time < range.lowerBound || time >= range.upperBound {
-                        seek(range.lowerBound + min((range.upperBound - range.lowerBound) / 2, 1 / Double(max(1, project.fps))))
-                    }
-                } label: {
+                }
+                let range = titleRangeWhileDragging(span)
+                let width = segmentWidth(range, selected: selected)
+                let color = Color(red: 0.39, green: 0.25, blue: 0.55)
+                Button(action: select) {
                     Text(span.caption.text).font(.caption2.weight(.semibold)).lineLimit(1)
-                        .padding(.horizontal, on ? 10 : 4)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                }.buttonStyle(.plain)
-                    .frame(width: max(on ? 20 : 6, (range.upperBound - range.lowerBound) * scale), height: 30)
-                    .background(Color(red: 0.39, green: 0.25, blue: 0.55), in: RoundedRectangle(cornerRadius: 5))
-                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(on ? accent : .clear, lineWidth: 1) }
-                    .overlay(alignment: .leading) {
-                        if on { titleHandleMark }
+                        .padding(.horizontal, selected ? 13 : 4)
+                        .frame(width: width, height: 30, alignment: .leading)
+                        .background(color, in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .modifier(TimelineSegmentOutline(selected: selected))
+                .offset(x: range.lowerBound * scale)
+                .zIndex(selected ? 1 : 0)
+                if selected {
+                    timelineHandles(id: span.caption.id, range: span.range, height: 30,
+                                    label: "текста", tap: select) { leading, delta in
+                        var boundary = (leading ? span.range.lowerBound : span.range.upperBound) + delta
+                        if abs(boundary - project.duration) < 8 / scale { boundary = project.duration }
+                        if abs(boundary) < 8 / scale { boundary = 0 }
+                        edit { $0.trimTitle(span.caption.id, leading: leading, to: boundary) }
                     }
-                    .overlay(alignment: .trailing) {
-                        if on { titleHandleMark }
-                    }
-                    .offset(x: range.lowerBound * scale)
-                    .zIndex(on ? 1 : 0)
-                if on {
-                    let hitWidth = max(20, (span.range.upperBound - span.range.lowerBound) * scale)
-                    let handleWidth = min(24, hitWidth / 2)
-                    HStack(spacing: 0) {
-                        titleHandle(span, leading: true, width: handleWidth)
-                        Spacer(minLength: 0)
-                        titleHandle(span, leading: false, width: handleWidth)
-                    }
-                    .frame(width: hitWidth, height: 30)
-                    .offset(x: span.range.lowerBound * scale)
-                    .zIndex(2)
                 }
             }
         }.frame(height: 30)
     }
 
-    private var titleHandleMark: some View {
-        Capsule().fill(accent).frame(width: 4, height: 16)
-            .frame(width: 12, height: 30).allowsHitTesting(false)
+    private func seekInside(_ range: ClosedRange<Double>) {
+        if time < range.lowerBound || time >= range.upperBound {
+            player.pause()
+            let step = min((range.upperBound - range.lowerBound) / 2, 1 / Double(max(1, project.fps)))
+            seek(range.lowerBound + step)
+        }
+    }
+
+    private func segmentWidth(_ range: ClosedRange<Double>, selected: Bool) -> CGFloat {
+        max(selected ? 24 : 6, (range.upperBound - range.lowerBound) * scale)
     }
 
     private func titleRangeWhileDragging(_ span: EditProject.TitleSpan) -> ClosedRange<Double> {
-        guard let trim = titleTrim, trim.id == span.caption.id else { return span.range }
-        let boundary = titleTrimBoundary(span, leading: trim.leading, translation: trim.translation)
+        guard let trim = timelineTrim, trim.id == span.caption.id else { return span.range }
+        let edge = trim.leading ? span.range.lowerBound : span.range.upperBound
+        var boundary = edge + trim.translation / scale + timelineTrimTravel
+        if abs(boundary - project.duration) < 8 / scale { boundary = project.duration }
+        if abs(boundary) < 8 / scale { boundary = 0 }
         return project.constrainedTitleRange(span.range, leading: trim.leading, to: boundary)
     }
 
-    private func titleTrimBoundary(_ span: EditProject.TitleSpan, leading: Bool, translation: CGFloat) -> Double {
-        let edge = leading ? span.range.lowerBound : span.range.upperBound
-        let boundary = edge + translation / scale + titleTrimTravel
-        let threshold = 8 / scale
-        if abs(boundary - project.duration) < threshold { return project.duration }
-        if abs(boundary) < threshold { return 0 }
-        return boundary
+    private func timelineHandles(id: UUID, range: ClosedRange<Double>, height: CGFloat, label: String,
+                                 tap: @escaping () -> Void,
+                                 trim: @escaping (Bool, Double) -> Void) -> some View {
+        let width = segmentWidth(range, selected: true)
+        let handleWidth = min(22, (width - 8) / 2)
+        return ZStack(alignment: .leading) {
+            timelineHandle(id: id, width: handleWidth, height: height, leading: true,
+                           label: "Начало " + label, tap: tap, trim: trim)
+            timelineHandle(id: id, width: handleWidth, height: height, leading: false,
+                           label: "Конец " + label, tap: tap, trim: trim)
+                .offset(x: width - handleWidth)
+        }
+        .offset(x: range.lowerBound * scale)
+        .zIndex(2)
     }
 
-    private func titleHandle(_ span: EditProject.TitleSpan, leading: Bool, width: CGFloat) -> some View {
-        Color.clear.frame(width: width, height: 30).contentShape(Rectangle())
-            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .updating($titleTrim) { value, state, _ in
-                    state = TitleTrim(id: span.caption.id, leading: leading,
-                                      translation: value.translation.width, fingerX: value.location.x)
-                }
-                .onChanged { _ in
-                    if player.rate != 0 { player.pause() }
-                }
-                .onEnded { value in
-                    let boundary = titleTrimBoundary(span, leading: leading, translation: value.translation.width)
-                    edit { $0.trimTitle(span.caption.id, leading: leading, to: boundary) }
-                })
-            .accessibilityLabel(leading ? "Начало титра" : "Конец титра")
+    private func timelineHandle(id: UUID, width: CGFloat, height: CGFloat, leading: Bool, label: String,
+                                tap: @escaping () -> Void,
+                                trim: @escaping (Bool, Double) -> Void) -> some View {
+        let drag = DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .updating($timelineTrim) { value, state, _ in
+                state = TimelineTrim(id: id, leading: leading, translation: value.translation.width, fingerX: value.location.x)
+            }
+            .onChanged { _ in
+                if player.rate != 0 { player.pause() }
+            }
+            .onEnded { value in trim(leading, value.translation.width / scale + timelineTrimTravel) }
+        return Rectangle().fill(.white.opacity(0.001))
+            .frame(width: width, height: height)
+            .contentShape(Rectangle())
+            .highPriorityGesture(drag.exclusively(before: TapGesture().onEnded { _ in tap() }))
+            .accessibilityLabel(label)
             .accessibilityAdjustableAction { direction in
-                let edge = leading ? span.range.lowerBound : span.range.upperBound
-                let step = 1 / Double(project.fps)
-                if direction == .increment { edit { $0.trimTitle(span.caption.id, leading: leading, to: edge + step) } }
-                if direction == .decrement { edit { $0.trimTitle(span.caption.id, leading: leading, to: edge - step) } }
+                let step = 1 / Double(max(1, project.fps))
+                if direction == .increment { trim(leading, step) }
+                if direction == .decrement { trim(leading, -step) }
             }
     }
 
-    @MainActor private func autoscrollTitleTrim() async {
-        if titleTrim == nil {
-            titleTrimTravel = 0
+    @MainActor private func autoscrollTimelineTrim() async {
+        if timelineTrim == nil {
+            timelineTrimTravel = 0
             return
         }
         guard #available(iOS 18.0, *) else { return }
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(32))
-            guard !Task.isCancelled, let trim = titleTrim else { return }
+            guard !Task.isCancelled, let trim = timelineTrim else { return }
             let margin = min(58, timelineBounds.width / 4)
             guard margin > 0 else { continue }
             let left = max(0, timelineBounds.minX + margin - trim.fingerX)
             let right = max(0, trim.fingerX - (timelineBounds.maxX - margin))
             let velocity = min(1, max(-1, (right - left) / margin))
             guard velocity != 0 else { continue }
-            let next = min(project.duration, max(0, time + velocity * 14 / scale))
+            let next = min(project.timelineDuration, max(0, time + velocity * 14 / scale))
             guard next != time else { continue }
-            titleTrimTravel += next - time
+            timelineTrimTravel += next - time
             seek(next)
         }
     }
@@ -1819,7 +1893,7 @@ struct Editor: View {
         let step = max(1, Int((62 / scale).rounded(.up)))
         return ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.10))
-            ForEach(0...(Int(project.duration) / step), id: \.self) { mark in
+            ForEach(0...(Int(project.timelineDuration) / step), id: \.self) { mark in
                 let seconds = mark * step
                 VStack(alignment: .leading, spacing: 3) {
                     Text(String(format: "%02d:%02d", seconds / 60, seconds % 60))
@@ -1854,29 +1928,17 @@ struct Editor: View {
             Color.clear
             ForEach(clips) { clip in
                 let position = sequential ? project.offset(of: clip.id) ?? 0 : clip.position
-                if position < project.duration {
-                    let width = max(4, min(clip.length, project.duration - position) * scale)
-                    Button {
+                if position < project.timelineDuration {
+                    let visibleRange = position...min(project.timelineDuration, position + clip.length)
+                    let selected = self.selected == clip.id
+                    let range = mediaRangeWhileDragging(clip, range: visibleRange, position: position, sequential: sequential)
+                    let width = segmentWidth(range, selected: selected)
+                    let select = {
                         selectCanvasClip(clip)
-                        if clip.kind != .audio, time < position || time >= position + clip.length {
-                            player.pause()
-                            seek(position + min(clip.length / 2, 1 / Double(max(1, project.fps))))
-                        }
-                    } label: {
-                        ZStack(alignment: .leading) {
-                            color.opacity(0.55)
-                            if clip.kind != .audio {
-                                Filmstrip(clip: clip, directory: library.media, width: max(3, width - 2))
-                            }
-                            else { Waveform(clip: clip, directory: library.media).opacity(0.65) }
-                            Text(clip.name).font(.caption2.bold()).lineLimit(1)
-                                .padding(.horizontal, 5).padding(.vertical, 2)
-                                .background(.black.opacity(0.65), in: Capsule())
-                                .frame(maxHeight: .infinity, alignment: .bottomLeading)
-                                .padding(3)
-                        }.frame(width: max(3, width - 2), height: 45)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(selected == clip.id ? accent : .clear, lineWidth: 2) }
+                        if clip.kind != .audio { seekInside(visibleRange) }
+                    }
+                    Button(action: select) {
+                        mediaSegment(clip, width: width, color: color)
                     }.buttonStyle(.plain)
                         .onDrag { dragging = clip.id; return NSItemProvider(object: clip.id.uuidString as NSString) }
                         .onDrop(of: [.text], isTargeted: nil) { _ in
@@ -1890,17 +1952,20 @@ struct Editor: View {
                             }
                             return true
                         }
-                        .overlay(alignment: .leading) {
-                            if selected == clip.id && width > 34 {
-                                trimHandle(clip, leading: true)
+                        .modifier(TimelineSegmentOutline(selected: selected))
+                        .offset(x: range.lowerBound * scale)
+                        .zIndex(selected ? 1 : 0)
+                    if selected {
+                        timelineHandles(id: clip.id, range: visibleRange, height: 45,
+                                        label: clip.kind == .audio ? "звука" : "клипа", tap: select) { leading, delta in
+                            let updated = clip.trimming(leading: leading, by: delta, position: position, sequential: sequential).clip
+                            edit { draft in
+                                for index in draft.primary.indices where draft.primary[index].id == clip.id { draft.primary[index] = updated }
+                                for index in draft.overlays.indices where draft.overlays[index].id == clip.id { draft.overlays[index] = updated }
+                                for index in draft.audio.indices where draft.audio[index].id == clip.id { draft.audio[index] = updated }
                             }
                         }
-                        .overlay(alignment: .trailing) {
-                            if selected == clip.id && width > 34 {
-                                trimHandle(clip, leading: false)
-                            }
-                        }
-                        .offset(x: position * scale)
+                    }
                 }
             }
         }.frame(height: 45)
@@ -1917,21 +1982,35 @@ struct Editor: View {
             .accessibilityLabel(title)
     }
 
-    private func trimHandle(_ clip: Clip, leading: Bool) -> some View {
-        Image(systemName: "line.3.horizontal")
-            .rotationEffect(.degrees(90))
-            .font(.system(size: 7, weight: .bold)).foregroundStyle(.black)
-            .frame(width: 14, height: 45)
-            .background(accent, in: RoundedRectangle(cornerRadius: 4))
-            .contentShape(Rectangle())
-            .highPriorityGesture(DragGesture(minimumDistance: 4).onEnded { drag in
-                let delta = drag.translation.width / scale * clip.speed
-                let edge = leading ? clip.sourceStart : clip.sourceEnd
-                let lower = leading ? 0 : clip.sourceStart + 0.04
-                let upper = leading ? clip.sourceEnd - 0.04 : clip.sourceLength
-                set(clip.id, leading ? \.sourceStart : \.sourceEnd, min(max(lower, upper), max(lower, edge + delta)))
-            })
-            .accessibilityHidden(true)
+    private func mediaSegment(_ clip: Clip, width: CGFloat, color: Color) -> some View {
+        ZStack(alignment: .leading) {
+            color.opacity(0.55)
+            if clip.kind == .audio {
+                Waveform(clip: clip, directory: library.media).opacity(0.65)
+            } else {
+                Filmstrip(clip: clip, directory: library.media, width: width)
+            }
+            Text(clip.name).font(.caption2.bold()).lineLimit(1)
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(.black.opacity(0.65), in: Capsule())
+                .frame(maxHeight: .infinity, alignment: .bottomLeading)
+                .padding(3)
+        }
+        .frame(width: width, height: 45)
+        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .contentShape(Rectangle())
+    }
+
+    private func mediaRangeWhileDragging(_ clip: Clip, range: ClosedRange<Double>,
+                                         position: Double, sequential: Bool) -> ClosedRange<Double> {
+        guard let trim = timelineTrim, trim.id == clip.id else { return range }
+        let preview = clip.trimming(leading: trim.leading, by: trim.translation / scale + timelineTrimTravel,
+                                    position: position, sequential: sequential)
+        if sequential && trim.leading {
+            return preview.range.lowerBound...(preview.range.lowerBound + preview.clip.length)
+        }
+        let end = sequential || project.primary.isEmpty ? preview.range.upperBound : min(project.duration, preview.range.upperBound)
+        return min(preview.range.lowerBound, end)...end
     }
 
     @ViewBuilder private func clipInspector(_ clip: Clip, tool: EditingTool, mode: InspectorMode = .full) -> some View {
@@ -2299,7 +2378,7 @@ struct Editor: View {
     }
 
     private func seek(_ value: Double, snap: Bool = false) {
-        time = min(project.duration, max(0, snap ? snapped(value) : value))
+        time = min(project.timelineDuration, max(0, snap ? snapped(value) : value))
         player.seek(to: timelineTime(time), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -2312,22 +2391,66 @@ struct Editor: View {
         return value
     }
 
-    private func refresh() async {
-        let snapshot = project
-        guard !snapshot.primary.isEmpty else { player.replaceCurrentItem(with: nil); return }
-        do {
-            let comparison = compare
-            let mode = profile
-            let plan = try await RenderPlan.make(snapshot, media: library.media, comparison: comparison, profile: mode, preview: true, interactiveTitles: true)
-            guard !Task.isCancelled, snapshot == project, comparison == compare, mode == profile else { return }
-            let playing = player.rate != 0
-            let position = time
-            player.replaceCurrentItem(with: plan.playerItem())
-            seek(position)
-            if playing { player.play() }
-        } catch {
-            if !Task.isCancelled && snapshot == project { self.error = error.localizedDescription }
+    private var previewRequest: PreviewRequest {
+        var video = project
+        video.captions = []
+        video.markers = []
+        video.resumeTime = nil
+        video.coverFile = nil
+        video.exportBitrate = nil
+        return PreviewRequest(project: video, comparison: compare, profile: profile)
+    }
+
+    private func observePlayback(_ source: AVPlayer) {
+        observer = source.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { value in
+            if source.rate != 0 { time = value.seconds }
         }
+    }
+
+    private func refresh(_ request: PreviewRequest) async {
+        preparedPreview = nil
+        guard request.project.timelineDuration > 0 else {
+            player.replaceCurrentItem(with: nil)
+            heldClipProjection = nil
+            return
+        }
+        do {
+            let plan = try await RenderPlan.make(request.project, media: library.media, comparison: request.comparison,
+                                                 profile: request.profile, preview: true, interactiveTitles: true)
+            guard !Task.isCancelled, request == previewRequest else { return }
+            let candidate = AVPlayer(playerItem: plan.playerItem())
+            let frame = plan.video.frameDuration.seconds
+            let requestedTime = time
+            let position = min(requestedTime, max(0, request.project.timelineDuration - frame))
+            let reached = await candidate.seek(to: timelineTime(position), toleranceBefore: .zero, toleranceAfter: .zero)
+            guard !Task.isCancelled, request == previewRequest else { return }
+            if reached {
+                preparedPreview = PreparedPreview(player: candidate, request: request, time: requestedTime)
+                if request.project.primary.isEmpty { activatePreview(candidate) }
+            } else {
+                heldClipProjection = nil
+                self.error = "Не удалось обновить кадр предпросмотра."
+            }
+        } catch {
+            if !Task.isCancelled && request == previewRequest {
+                heldClipProjection = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func activatePreview(_ source: AVPlayer) {
+        guard let preparedPreview, preparedPreview.player === source, preparedPreview.request == previewRequest else { return }
+        let playing = player.rate != 0
+        player.pause()
+        if let observer { player.removeTimeObserver(observer) }
+        player = source
+        observePlayback(source)
+        heldClipProjection = nil
+        self.preparedPreview = nil
+        if abs(time - preparedPreview.time) > 0.001 { seek(time) }
+        else { time = min(time, project.timelineDuration) }
+        if playing { source.play() }
     }
 
     private func edit(_ modify: (inout EditProject) -> Void) {
@@ -2478,12 +2601,22 @@ struct Editor: View {
         selected = nil
     }
 
+    private var importContentTypes: [UTType] {
+        let kind = replacing.flatMap { id in clips.first(where: { $0.id == id })?.kind }
+        if kind == .audio || (kind == nil && lane == .audio) { return [.audio, .movie, .mpeg4Movie] }
+        if kind == .image { return [.image] }
+        if kind == .video { return [.movie, .mpeg4Movie] }
+        return lane == .overlay ? [.movie, .image] : [.movie, .image, .audio]
+    }
+
     private func importFiles(_ urls: [URL], lane: Lane, replacing target: UUID?) async throws {
         var firstError: Error?
         for url in urls {
             do {
-                let clip = try await Media.ingest(url, into: library.media)
-                if let target, let old = clips.first(where: { $0.id == target }) {
+                let old = target.flatMap { id in clips.first(where: { $0.id == id }) }
+                let audioOnly = old.map { $0.kind == .audio } ?? (lane == .audio)
+                let clip = try await Media.ingest(url, into: library.media, audioOnly: audioOnly)
+                if let target, let old {
                     guard clip.kind == old.kind, clip.sourceLength >= old.sourceEnd else {
                         try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
                         throw EditError.message("Выберите исходник того же типа и достаточной длительности.")
@@ -2491,7 +2624,12 @@ struct Editor: View {
                     set(target, \.file, clip.file)
                 } else {
                     var placed = clip
-                    if lane == .overlay { placed.position = min(time, max(0, project.duration - 0.04)); placed.zoom = 0.55 }
+                    if clip.kind == .audio {
+                        placed.position = time < project.timelineDuration - 0.04 ? time : 0
+                    } else if lane == .overlay {
+                        placed.position = min(time, max(0, project.duration - 0.04))
+                        placed.zoom = 0.55
+                    }
                     if (lane == .audio && clip.kind != .audio) || (lane == .overlay && clip.kind == .audio) {
                         try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
                         throw EditError.message("Тип файла не подходит выбранной дорожке.")
@@ -2501,9 +2639,14 @@ struct Editor: View {
                         else if lane == .overlay { $0.overlays.append(placed) }
                         else { $0.primary.append(placed) }
                     }
-                    selected = placed.id
-                    selectedMarker = nil
-                    selectedCaption = nil
+                    if clip.kind == .audio {
+                        selectCanvasClip(placed)
+                        if time != placed.position { seek(placed.position) }
+                    } else {
+                        selected = placed.id
+                        selectedMarker = nil
+                        selectedCaption = nil
+                    }
                 }
             } catch {
                 if firstError == nil { firstError = error }
@@ -2605,7 +2748,7 @@ private struct CenteredTimeline<Tracks: View>: View {
     let time: Double
     let duration: Double
     let scale: Double
-    let trimmingTitle: Bool
+    let trimming: Bool
     let seek: (Double, Bool) -> Void
     @ViewBuilder let content: () -> Tracks
     @State private var scroll = ScrollPosition(x: 0)
@@ -2640,19 +2783,19 @@ private struct CenteredTimeline<Tracks: View>: View {
         .onAppear { scroll.scrollTo(x: time * scale) }
         .onScrollPhaseChange { _, phase in
             let wasTracking = tracking
-            tracking = !trimmingTitle && (phase == .interacting || phase == .decelerating)
-            if wasTracking && !tracking && !trimmingTitle { seek(time, true) }
+            tracking = !trimming && (phase == .interacting || phase == .decelerating)
+            if wasTracking && !tracking && !trimming { seek(time, true) }
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.x + geometry.contentInsets.leading
         } action: { _, offset in
-            if tracking && !trimmingTitle { seek(offset / scale, false) }
+            if tracking && !trimming { seek(offset / scale, false) }
         }
         .onChange(of: time) { _, time in
-            if !tracking || trimmingTitle { scroll.scrollTo(x: time * scale) }
+            if !tracking || trimming { scroll.scrollTo(x: time * scale) }
         }
         .onChange(of: scale) { _, scale in
-            if !tracking || trimmingTitle { scroll.scrollTo(x: time * scale) }
+            if !tracking || trimming { scroll.scrollTo(x: time * scale) }
         }
     }
 }
@@ -3020,6 +3163,13 @@ private struct TrackingPicker: View {
 
 private struct PlayerSurface: UIViewRepresentable {
     let player: AVPlayer
+    var ready: (() -> Void)? = nil
+
+    final class Coordinator {
+        var observation: NSKeyValueObservation?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Surface: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
@@ -3030,6 +3180,11 @@ private struct PlayerSurface: UIViewRepresentable {
         let layer = view.layer as? AVPlayerLayer
         layer?.player = player
         layer?.videoGravity = .resizeAspect
+        if let ready, let layer {
+            context.coordinator.observation = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
+                if layer.isReadyForDisplay { DispatchQueue.main.async { ready() } }
+            }
+        }
         return view
     }
 

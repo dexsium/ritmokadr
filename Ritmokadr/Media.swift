@@ -562,30 +562,42 @@ enum Media {
         _ = synthesizer.isSpeaking
     }
 
-    static func ingest(_ url: URL, into directory: URL) async throws -> Clip {
+    static func ingest(_ url: URL, into directory: URL, audioOnly: Bool = false) async throws -> Clip {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let file = UUID().uuidString + "." + url.pathExtension
         let local = directory.appendingPathComponent(file)
-        try FileManager.default.copyItem(at: url, to: local)
         do {
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+            var coordinationError: NSError?
+            var copyError: Error?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { source in
+                do { try FileManager.default.copyItem(at: source, to: local) }
+                catch { copyError = error }
+            }
+            if let coordinationError { throw coordinationError }
+            if let copyError { throw copyError }
+            if !audioOnly, UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
                 guard CIImage(contentsOf: local) != nil else { throw EditError.message("Формат изображения не поддерживается.") }
                 return Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
                             kind: .image, sourceLength: 3, sourceEnd: 3)
             }
             let asset = AVURLAsset(url: local)
-            let hasVideo = !(try await asset.loadTracks(withMediaType: .video)).isEmpty
-            let hasAudio = !(try await asset.loadTracks(withMediaType: .audio)).isEmpty
-            let length = try await asset.load(.duration).seconds
-            guard (hasVideo || hasAudio), length.isFinite, length >= 0.04 else {
-                throw EditError.message("Файл не содержит читаемого видео или звука.")
+            let video = audioOnly ? nil : try await asset.loadTracks(withMediaType: .video).first
+            let audio = try await asset.loadTracks(withMediaType: .audio).first
+            let length: Double
+            if video == nil, let audio {
+                let range = try await audio.load(.timeRange)
+                length = range.end.seconds
+            } else {
+                length = try await asset.load(.duration).seconds
+            }
+            guard (video != nil || audio != nil), length.isFinite, length >= 0.04 else {
+                throw EditError.message(audioOnly ? "В выбранном файле нет читаемой аудиодорожки."
+                                                  : "Файл не содержит читаемого видео или звука.")
             }
             var clip = Clip(file: file, name: url.deletingPathExtension().lastPathComponent,
-                            kind: hasVideo ? .video : .audio, sourceLength: length, sourceEnd: length)
-            if hasVideo, let video = try await asset.loadTracks(withMediaType: .video).first {
-                clip.sourceFPS = try await video.load(.nominalFrameRate)
-            }
+                            kind: video != nil ? .video : .audio, sourceLength: length, sourceEnd: length)
+            if let video { clip.sourceFPS = try await video.load(.nominalFrameRate) }
             return clip
         } catch {
             try? FileManager.default.removeItem(at: local)
@@ -911,6 +923,16 @@ enum ExportSmoke {
 
             let audio = folder.appendingPathComponent("original.caf")
             try fixtureAudio(to: audio)
+            let imported = try await Media.ingest(audio, into: folder, audioOnly: true)
+            try require(imported.kind == .audio && imported.length >= 0.9, "Audio import did not produce an editable clip")
+            var audioOnly = EditProject()
+            audioOnly.audio = [imported]
+            let audioPreview = try await RenderPlan.make(audioOnly, media: folder, preview: true, interactiveTitles: true)
+            try require(audioOnly.timelineDuration == imported.length && !audioPreview.asset.tracks(withMediaType: .audio).isEmpty,
+                        "Imported sound is missing from an empty project's preview")
+            let soundTrim = imported.trimming(leading: true, by: 0.25, position: 0, sequential: false).clip
+            try require(abs(soundTrim.sourceStart - 0.25) < 0.001 && abs(soundTrim.position - 0.25) < 0.001,
+                        "Leading sound trim did not preserve sync")
             let cleaned = folder.appendingPathComponent("clean.caf")
             try await Media.cleanSpeech(from: audio, to: cleaned, strength: 1)
             let dry = try rms(audio)
@@ -924,8 +946,12 @@ enum ExportSmoke {
             ramped.speedCurve = .ramp
             let time = ramped.elapsed(at: 0.43)
             try require(abs(ramped.sourceTime(at: time) - 0.43) < 0.001, "Speed-curve round trip failed")
+            let shorter = ramped.trimming(leading: false, by: -0.2, position: 0, sequential: true).clip
+            let restored = shorter.trimming(leading: false, by: 0.2, position: 0, sequential: true).clip
+            try require(abs(shorter.length - (ramped.length - 0.2)) < 0.001 && abs(restored.length - ramped.length) < 0.001,
+                        "Video handles did not trim and restore a speed-ramped source")
             project.primary = [ramped]
-            var sound = Clip(file: "original.caf", name: "Synthetic speech", kind: .audio, sourceLength: 1, sourceEnd: 1)
+            var sound = imported
             sound.cleanAudioFile = "clean.caf"
             project.audio = [sound]
             SavedTemplate(id: UUID(), name: "Mono", canvas: .landscape, look: .mono,
@@ -1015,7 +1041,7 @@ enum ExportSmoke {
                 throw EditError.message("Could not read the exported clip region")
             }
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
-            let result = "PASS: reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4."
+            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)

@@ -604,7 +604,7 @@ struct RenderPlan {
 
     func playerItem() -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
-        item.videoComposition = video
+        if !video.instructions.isEmpty { item.videoComposition = video }
         item.audioMix = audio
         return item
     }
@@ -761,8 +761,9 @@ struct RenderPlan {
             let end = min(project.duration, clip.position + clip.length)
             overlays.append((try await insert(clip, at: clip.position, length: end - clip.position, primary: false), clip.position, end))
         }
-        for clip in project.audio where clip.position < project.duration {
-            _ = try await insert(clip, at: clip.position, length: min(clip.length, project.duration - clip.position), primary: false)
+        let duration = preview ? project.timelineDuration : project.duration
+        for clip in project.audio where clip.position < duration {
+            _ = try await insert(clip, at: clip.position, length: min(clip.length, duration - clip.position), primary: false)
         }
         var mainClips: [(FrameLayer, Double, Double)] = []
         var offset = 0.0
@@ -789,7 +790,7 @@ struct RenderPlan {
                 profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
                 cancellation: cancellation))
         }
-        let wanted = timelineTime(project.duration)
+        let wanted = timelineTime(duration)
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
         }
