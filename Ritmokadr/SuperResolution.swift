@@ -1,12 +1,152 @@
 import CoreImage
 import CoreML
 import Foundation
+import VideoToolbox
+
+enum UpscaleModel: String, Codable, CaseIterable {
+    case off = "Выключено"
+    case automatic = "Авто"
+    case apple = "Apple VideoToolbox"
+    case piper = "PiperSR ×2"
+    case esr2 = "RealESRGAN x2plus"
+    case esr4 = "realesr-general-x4v3"
+
+    var fileName: String? {
+        switch self {
+        case .piper: "PiperSR_2x"
+        case .esr2: "RealESRGAN_x2plus"
+        case .esr4: "realesr_general_x4v3"
+        default: nil
+        }
+    }
+
+    var note: String {
+        switch self {
+        case .off: "Обычное масштабирование."
+        case .automatic: "Пока использует короткую сторону кадра: ×4 для 720p, ×2 для 1080p."
+        case .apple: "Системный видеоскейлер ×2. Требует совместимого устройства и подготовленных системных весов."
+        case .piper: "Лёгкая ×2. Видео 720p сначала увеличивается до 1440p."
+        case .esr2: "×2 для 1080p. Для 720p после модели применяется обычное масштабирование."
+        case .esr4: "×4 для 720p и сжатого материала. Результат приводится к размеру экспорта."
+        }
+    }
+
+    var isBundled: Bool {
+        guard let fileName else { return false }
+        return Bundle.main.url(forResource: fileName, withExtension: "mlmodelc") != nil
+    }
+
+    func resolve(shortEdge: Double) -> UpscaleModel? {
+        switch self {
+        case .off, .apple: return nil
+        case .automatic:
+            let candidates: [Self] = shortEdge <= 800 ? [.esr4, .esr2] : [.esr2, .piper, .esr4]
+            return candidates.first(where: \.isBundled)
+        default: return isBundled ? self : nil
+        }
+    }
+
+    var status: String {
+        switch self {
+        case .off, .automatic: return ""
+        case .apple:
+            if #available(iOS 26.0, *), VTSuperResolutionScalerConfiguration.isSupported,
+               VTSuperResolutionScalerConfiguration.supportedScaleFactors.contains(2) {
+                return "Совместимость и состояние загрузки проверяются по клипам"
+            }
+            return "Недоступна · iOS или устройство не поддерживает ×2"
+        default: return isBundled ? "Готова · локальные веса" : "Недоступна · веса не входят в сборку"
+        }
+    }
+}
+
+@available(iOS 26.0, *)
+final class AppleVideoUpscale {
+    static func configuration(width: Int, height: Int) -> VTSuperResolutionScalerConfiguration? {
+        guard VTSuperResolutionScalerConfiguration.isSupported,
+              VTSuperResolutionScalerConfiguration.supportedScaleFactors.contains(2) else { return nil }
+        return VTSuperResolutionScalerConfiguration(frameWidth: width, frameHeight: height, scaleFactor: 2,
+            inputType: .video, usePrecomputedFlow: false, qualityPrioritization: .normal,
+            revision: VTSuperResolutionScalerConfiguration.defaultRevision)
+    }
+
+    private let processor = VTFrameProcessor()
+    private let configuration: VTSuperResolutionScalerConfiguration
+    private let context = CIContext()
+    private let color = CGColorSpace(name: CGColorSpace.itur_709)
+    private var previous: (UUID, Double, VTFrameProcessorFrame, VTFrameProcessorFrame)?
+
+    init(width: Int, height: Int) throws {
+        guard let configuration = Self.configuration(width: width, height: height),
+              configuration.configurationModelStatus == .ready else {
+            throw EditError.message("Системная модель недоступна на этих размерах или ещё не загружена.")
+        }
+        self.configuration = configuration
+        try processor.startSession(configuration: configuration)
+    }
+
+    deinit { processor.endSession() }
+
+    func apply(_ image: CIImage, clip: UUID, time: Double, strength: Double,
+               cancelled: () -> Bool) throws -> CIImage {
+        let extent = image.extent.integral
+        let width = Int(extent.width)
+        let height = Int(extent.height)
+        let input = try buffer(configuration.sourcePixelBufferAttributes, width: width, height: height)
+        let output = try buffer(configuration.destinationPixelBufferAttributes, width: width * 2, height: height * 2)
+        let translated = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+        context.render(translated, to: input, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: color)
+        let timestamp = timelineTime(time)
+        let preceding = previous.flatMap { $0.0 == clip && time > $0.1 && time - $0.1 < 0.25 ? $0 : nil }
+        guard let source = VTFrameProcessorFrame(buffer: input, presentationTimeStamp: timestamp),
+              let destination = VTFrameProcessorFrame(buffer: output, presentationTimeStamp: timestamp),
+              let parameters = VTSuperResolutionScalerParameters(sourceFrame: source, previousFrame: preceding?.2,
+                    previousOutputFrame: preceding?.3, opticalFlow: nil,
+                    submissionMode: preceding == nil ? .random : .sequential, destinationFrame: destination) else {
+            throw EditError.message("Системный скейлер отклонил формат кадра.")
+        }
+        let complete = DispatchSemaphore(value: 0)
+        let result = ProcessingResult()
+        processor.process(parameters: parameters) { _, error in
+            result.error = error
+            complete.signal()
+        }
+        while complete.wait(timeout: .now() + 0.15) == .timedOut {
+            if cancelled() { processor.endSession(); throw CancellationError() }
+        }
+        if let error = result.error { throw error }
+        previous = (clip, time, source, destination)
+        let enhanced = CIImage(cvPixelBuffer: output).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+        if strength >= 0.999 { return enhanced }
+        return image.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: enhanced, kCIInputTimeKey: strength])
+            .cropped(to: extent)
+    }
+
+    private func buffer(_ raw: [String: any Sendable], width: Int, height: Int) throws -> CVPixelBuffer {
+        var attributes: [String: Any] = raw.mapValues { $0 as Any }
+        let key = kCVPixelBufferPixelFormatTypeKey as String
+        let format = (attributes[key] as? NSNumber)?.uint32Value
+            ?? (attributes[key] as? [NSNumber])?.first?.uint32Value
+            ?? configuration.supportedPixelFormats.first
+            ?? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        attributes.removeValue(forKey: key)
+        attributes.removeValue(forKey: kCVPixelBufferWidthKey as String)
+        attributes.removeValue(forKey: kCVPixelBufferHeightKey as String)
+        attributes[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: String]()
+        var output: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, attributes as CFDictionary, &output) == kCVReturnSuccess,
+              let output else { throw EditError.message("Не удалось выделить буфер системного скейлера.") }
+        return output
+    }
+
+    private final class ProcessingResult: @unchecked Sendable { var error: Error? }
+}
 
 // Each render owns its model and smoothing state. Models use RGB SDR image I/O.
 final class SuperResolution {
-    static let models = ["RealESRGAN_x2plus", "realesr_general_x4v3"]
     static var available: Bool {
-        models.allSatisfy { Bundle.main.url(forResource: $0, withExtension: "mlmodelc") != nil }
+        [UpscaleModel.esr2, .esr4, .piper].contains(where: \.isBundled)
     }
 
     private struct Statistics {
@@ -16,6 +156,8 @@ final class SuperResolution {
     }
     private var statistics: [UUID: Statistics] = [:]
     private var loaded: [String: MLModel] = [:]
+    private var appleProcessing: AnyObject?
+    private var appleSize = CGSize.zero
     private let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
     private let gray = CGColorSpace(name: CGColorSpace.linearGray)!
     private let context: CIContext
@@ -37,16 +179,30 @@ final class SuperResolution {
         context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: backgroundSafe])
     }
 
-    func apply(_ image: CIImage, clip: UUID, time: Double, strength: Double,
+    func apply(_ image: CIImage, model selected: UpscaleModel, clip: UUID, time: Double, strength: Double,
                cancelled: () -> Bool) throws -> CIImage {
         let extent = image.extent.integral
         guard extent.width > 0, extent.height > 0 else { return image }
-        let shortEdge = min(extent.width, extent.height)
-        let modelName = shortEdge <= 800 ? Self.models[1] : Self.models[0]
-        let factor = shortEdge <= 800 ? 4 : 2
+        if selected == .apple, #available(iOS 26.0, *) {
+            guard !backgroundSafe else {
+                throw EditError.message("Для системной модели оставьте приложение открытым.")
+            }
+            if appleSize != extent.size || appleProcessing == nil {
+                appleProcessing = try AppleVideoUpscale(width: Int(extent.width), height: Int(extent.height))
+                appleSize = extent.size
+            }
+            guard let processor = appleProcessing as? AppleVideoUpscale else {
+                throw EditError.message("Системную модель не удалось запустить.")
+            }
+            return try processor.apply(image, clip: clip, time: time, strength: strength, cancelled: cancelled)
+        }
+        guard let modelName = selected.fileName else { return image }
+        let factor = selected == .esr4 ? 4 : 2
         let magnification = Double(factor)
         let model = try load(modelName)
-        let tile = model.modelDescription.inputDescriptionsByName["input"]?.imageConstraint?.pixelsWide ?? 128
+        let inputName = selected == .piper ? "input_image" : "input"
+        let outputName = selected == .piper ? "output_image" : "output"
+        let tile = model.modelDescription.inputDescriptionsByName[inputName]?.imageConstraint?.pixelsWide ?? 128
         let halo = tile > 128 ? 32 : 24
         let step = tile - 2 * halo
         let scene = adaptiveStrength(image, clip: clip, time: time)
@@ -62,7 +218,8 @@ final class SuperResolution {
                 if cancelled() { throw CancellationError() }
                 let area = CGRect(x: x, y: y, width: min(step, Int(extent.width) - x), height: min(step, Int(extent.height) - y))
                 let tileImage = try autoreleasepool {
-                    try predict(model, source: source, x: x - halo, y: y - halo, size: tile, factor: factor)
+                    try predict(model, source: source, x: x - halo, y: y - halo, size: tile, factor: factor,
+                                inputName: inputName, outputName: outputName)
                 }
                 let keep = area.applying(CGAffineTransform(scaleX: magnification, y: magnification))
                 let cropped = tileImage.cropped(to: keep)
@@ -83,13 +240,14 @@ final class SuperResolution {
             throw EditError.message("Модель \(name) отсутствует в этой сборке.")
         }
         let config = MLModelConfiguration()
-        config.computeUnits = backgroundSafe ? .cpuOnly : .all
+        config.computeUnits = backgroundSafe ? .cpuOnly : (name == UpscaleModel.piper.fileName ? .cpuAndNeuralEngine : .all)
         let model = try MLModel(contentsOf: url, configuration: config)
         loaded[name] = model
         return model
     }
 
-    private func predict(_ model: MLModel, source: CIImage, x: Int, y: Int, size: Int, factor: Int) throws -> CIImage {
+    private func predict(_ model: MLModel, source: CIImage, x: Int, y: Int, size: Int, factor: Int,
+                         inputName: String, outputName: String) throws -> CIImage {
         let region = CGRect(x: 0, y: 0, width: size, height: size)
         var input: CVPixelBuffer?
         let status = CVPixelBufferCreate(kCFAllocatorDefault, size, size, kCVPixelFormatType_32BGRA,
@@ -97,9 +255,9 @@ final class SuperResolution {
         guard status == kCVReturnSuccess, let input else { throw EditError.message("Не удалось выделить буфер модели.") }
         let tile = source.transformed(by: CGAffineTransform(translationX: -Double(x), y: -Double(y))).cropped(to: region)
         context.render(tile, to: input, bounds: region, colorSpace: rgb)
-        let features = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(pixelBuffer: input)])
+        let features = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: input)])
         let response = try model.prediction(from: features)
-        guard let output = response.featureValue(for: "output")?.imageBufferValue,
+        guard let output = response.featureValue(for: outputName)?.imageBufferValue,
               CVPixelBufferGetWidth(output) == size * factor, CVPixelBufferGetHeight(output) == size * factor else {
             throw EditError.message("Модель вернула кадр неверного размера.")
         }

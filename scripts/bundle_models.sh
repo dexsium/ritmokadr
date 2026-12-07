@@ -7,10 +7,10 @@ fi
 
 destination="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
 mkdir -p "$destination"
-for model in RealESRGAN_x2plus realesr_general_x4v3; do
+for model in RealESRGAN_x2plus realesr_general_x4v3 PiperSR_2x; do
     input="$SRCROOT/Models/$model.mlpackage"
     if [[ ! -d "$input" ]]; then
-        echo "error: Models must contain both Core ML packages. Missing $input"
+        echo "error: Missing Core ML package: $input"
         exit 1
     fi
     xcrun coremlcompiler compile "$input" "$destination"

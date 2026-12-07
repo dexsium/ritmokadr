@@ -44,6 +44,19 @@ enum OutputProfile: String, Codable, CaseIterable {
         case .main10SDR, .main10HDR: 40
         }
     }
+
+    var outputResolution: String {
+        if main10 { return "4K" }
+        return shortLabel
+    }
+
+    func dimensions(canvas: Canvas) -> CGSize {
+        if main10 {
+            return canvas == .portrait ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
+        }
+        return CGSize(width: (canvas.size.width * scale / 2).rounded() * 2,
+                      height: (canvas.size.height * scale / 2).rounded() * 2)
+    }
 }
 
 enum VideoColor {
@@ -91,6 +104,7 @@ struct FrameLayer {
     let transform: CGAffineTransform
     let primary: Bool
     var aiStrength: Double = 0
+    var aiModel: UpscaleModel?
     var position = 0.0
     var dissolve = 0.0
 }
@@ -225,10 +239,10 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         ty: canvas.midY - bounds.midY * scale + motion.y * canvas.height
                             + (stable.y * stabilization + tracked.y * tracking) * bounds.height * scale)
                     let original = image.transformed(by: transform)
-                    if layer.aiStrength > 0 {
+                    if layer.aiStrength > 0, let model = layer.aiModel {
                         do {
                             let processor = needsCPU ? self.softwareResolution : self.acceleratedResolution
-                            image = try processor.apply(image, clip: clip.id, time: request.compositionTime.seconds,
+                            image = try processor.apply(image, model: model, clip: clip.id, time: request.compositionTime.seconds,
                                                                    strength: layer.aiStrength) {
                                 started != self.currentGeneration() || instruction.cancellation?.isCancelled == true
                             }
@@ -236,7 +250,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             request.finishCancelledRequest()
                             return
                         } catch {
-                            request.finish(with: error)
+                            request.finish(with: EditError.message("«\(clip.name)» · \(model.rawValue). \(error.localizedDescription)"))
                             return
                         }
                     }
@@ -467,6 +481,40 @@ struct RenderPlan {
     let bitrate: Int
     let cancellation: ExportCancellation?
 
+    static func upscaleDecision(_ project: EditProject, clip: Clip, profile: OutputProfile,
+                                size: CGSize) -> (UpscaleModel?, String?) {
+        guard project.appliesAI(to: clip) else { return (nil, nil) }
+        guard profile == .main10SDR else { return (nil, "Для этой модели выберите 4K HEVC SDR.") }
+        let shortEdge = min(size.width, size.height)
+        guard shortEdge.isFinite else { return (nil, "Не удалось определить размеры кадра.") }
+        guard shortEdge >= 600 && shortEdge <= 1200 else {
+            return (nil, "Короткая сторона \(Int(shortEdge)) px за пределами проверяемых входов 720p и 1080p.")
+        }
+        if project.requestedModel == .apple {
+            guard #available(iOS 26.0, *),
+                  let setup = AppleVideoUpscale.configuration(width: Int(size.width), height: Int(size.height)) else {
+                return (nil, "Недоступна · устройство или размеры кадра не поддерживаются.")
+            }
+            switch setup.configurationModelStatus {
+            case .downloadRequired: return (nil, "Нужно загрузить системную модель.")
+            case .downloading: return (nil, "Подготавливается системная модель.")
+            case .ready: return (.apple, nil)
+            @unknown default: return (nil, "Неизвестный статус системной модели.")
+            }
+        }
+        guard let model = project.requestedModel.resolve(shortEdge: shortEdge) else {
+            return (nil, project.requestedModel.status.isEmpty ? "Подходящая локальная модель недоступна." : project.requestedModel.status)
+        }
+        return (model, nil)
+    }
+
+    static func sourceSize(_ track: AVAssetTrack, rotation: Double) async throws -> CGSize {
+        let size = try await track.load(.naturalSize)
+        let matrix = try await track.load(.preferredTransform)
+        return CGRect(origin: .zero, size: size).applying(matrix)
+            .applying(CGAffineTransform(rotationAngle: rotation * .pi / 180)).integral.size
+    }
+
     func playerItem() -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
         item.videoComposition = video
@@ -496,14 +544,11 @@ struct RenderPlan {
         case .main10SDR: video.customVideoCompositorClass = Main10Compositor.self
         case .main10HDR: video.customVideoCompositorClass = HDRCompositor.self
         }
-        let envelope = project.canvas == .portrait ? CGSize(width: 2160, height: 3840) : CGSize(width: 3840, height: 2160)
+        let envelope = profile.dimensions(canvas: project.canvas)
         if profile.main10 {
             video.renderSize = preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
         } else {
-            let size = project.canvas.size
-            let factor = preview ? min(1, profile.scale) : profile.scale
-            video.renderSize = CGSize(width: (size.width * factor / 2).rounded() * 2,
-                                      height: (size.height * factor / 2).rounded() * 2)
+            video.renderSize = preview && profile.scale > 1 ? project.canvas.size : envelope
         }
         video.frameDuration = frameDuration(project, profile: profile)
         video.colorPrimaries = color.primaries
@@ -562,6 +607,7 @@ struct RenderPlan {
             }
             var videoID: CMPersistentTrackID?
             var transform = CGAffineTransform.identity
+            var model: UpscaleModel?
             if clip.kind == .video {
                 guard let input = try await source.loadTracks(withMediaType: .video).first,
                       let track = asset.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -570,6 +616,14 @@ struct RenderPlan {
                 guard try await place(input, in: track) else { throw EditError.message("Выбранный отрезок видео недоступен.") }
                 videoID = track.trackID
                 transform = try await input.load(.preferredTransform)
+                if project.appliesAI(to: clip), !preview || comparison {
+                    let decision = upscaleDecision(project, clip: clip, profile: profile,
+                                                   size: try await sourceSize(input, rotation: clip.rotation))
+                    if let reason = decision.1, !preview, project.aiSkipIncompatible != true {
+                        throw EditError.message("«\(clip.name)»: \(reason)")
+                    }
+                    model = decision.0
+                }
             }
             let audioSource = clip.cleanAudioFile.map { AVURLAsset(url: media.appendingPathComponent($0)) } ?? source
             if (primary || clip.kind == .audio), let input = try await audioSource.loadTracks(withMediaType: .audio).first,
@@ -605,10 +659,9 @@ struct RenderPlan {
                     mixes.append(mix)
                 }
             }
-            let strength = clip.kind == .video && profile == .main10SDR && SuperResolution.available
-                ? (clip.aiStrength ?? project.projectAI ?? 0) : 0
+            let strength = model == nil ? 0 : (clip.aiStrength ?? project.projectAI ?? 0.65)
             return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
-                              aiStrength: strength, position: position, dissolve: fadeIn)
+                              aiStrength: strength, aiModel: model, position: position, dissolve: fadeIn)
         }
         var overlays: [(FrameLayer, Double, Double)] = []
         for clip in project.overlays where clip.position < project.duration {

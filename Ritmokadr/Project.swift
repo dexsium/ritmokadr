@@ -301,12 +301,23 @@ struct EditProject: Identifiable, Codable, Equatable {
     var resumeTime: Double?
     var coverFile: String?
     var projectAI: Double?
+    var aiModel: UpscaleModel?
+    var aiSelectedClips: [UUID]?
+    var aiSkipIncompatible: Bool?
+    var aiSelectedOnly: Bool?
     var duckMusic: Bool?
     var primary: [Clip] = []
     var overlays: [Clip] = []
     var audio: [Clip] = []
     var captions: [Caption] = []
     var markers: [Marker] = []
+
+    var requestedModel: UpscaleModel { aiModel ?? ((projectAI ?? 0) > 0 ? .automatic : .off) }
+
+    func appliesAI(to clip: Clip) -> Bool {
+        clip.kind == .video && requestedModel != .off
+            && (aiSelectedOnly != true || aiSelectedClips?.contains(clip.id) == true)
+    }
 
     var duration: Double {
         primary.indices.reduce(0) { $0 + primary[$1].length - crossfade(after: $1) }

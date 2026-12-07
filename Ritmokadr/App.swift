@@ -280,6 +280,10 @@ struct Editor: View {
     @State private var dragging: UUID?
     @State private var tool: EditingTool?
     @State private var fullscreenPreview = false
+    @State private var comparingModels = false
+    @State private var modelSummary: [UUID: String] = [:]
+    @State private var preparingApple = false
+    @State private var appleProgress = 0.0
     @State private var trackingTarget: Clip?
     @State private var analysisTask: Task<Void, Never>?
     @State private var subtitleExport: URL?
@@ -861,24 +865,18 @@ struct Editor: View {
     private var exportSettings: some View {
         NavigationStack {
             Form {
-                if SuperResolution.available {
-                    Section("Локальное ИИ-улучшение") {
-                        Toggle("Улучшить до 4K", isOn: Binding(
-                            get: { profile == .main10SDR && (project.projectAI ?? 0) > 0 },
-                            set: { enabled in
-                                if enabled { profile = .main10SDR }
-                                edit { $0.projectAI = enabled ? max($0.projectAI ?? 0, 0.5) : 0 }
-                            }
-                        ))
-                        if profile == .main10SDR && (project.projectAI ?? 0) > 0 {
-                            control("Сила ИИ", project.projectAI ?? 0.5, 0...1) { value in edit { $0.projectAI = value } }
-                            Toggle("Сравнение «До / После»", isOn: $compare)
-                        }
-                    }
-                }
                 Section("Видео") {
-                    Picker("Разрешение и формат", selection: $profile) {
-                        ForEach(OutputProfile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    Picker("Разрешение", selection: Binding(get: { profile.outputResolution }, set: { resolution in
+                        if let choice = OutputProfile.allCases.first(where: { $0.outputResolution == resolution }) { profile = choice }
+                    })) {
+                        ForEach(["480p", "720p", "1080p", "2K", "4K"], id: \.self) { Text($0).tag($0) }
+                    }
+                    let size = profile.dimensions(canvas: project.canvas)
+                    Text("\(Int(size.width)) × \(Int(size.height))").font(.caption).foregroundStyle(.secondary)
+                    Picker("Кодек и цвет", selection: $profile) {
+                        ForEach(OutputProfile.allCases.filter { $0.outputResolution == profile.outputResolution }, id: \.self) {
+                            Text($0.main10 ? ($0 == .main10HDR ? "HEVC Main10 · HDR" : "HEVC Main10 · SDR") : "H.264 · SDR").tag($0)
+                        }
                     }
                     Picker("Частота кадров", selection: Binding(
                         get: { (project.preserveSourceFPS ?? profile.main10) ? 0 : project.fps },
@@ -890,32 +888,153 @@ struct Editor: View {
                         Text("Как в первом клипе").tag(0)
                         ForEach([24, 25, 30, 50, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
                     }
+                    Menu("Качество кодирования") {
+                        Button("Компактное") { changeBitrate(profile.suggestedBitrate * 0.65) }
+                        Button("Сбалансированное") { edit { $0.exportBitrate = nil } }
+                        Button("Высокое") { changeBitrate(profile.suggestedBitrate * 1.5) }
+                    }
                     control("Битрейт, Мбит/с", project.exportBitrate ?? profile.suggestedBitrate, 3...100) {
                         value in edit { $0.exportBitrate = value }
                     }
                     if project.exportBitrate != nil {
                         Button("Рекомендованный битрейт") { edit { $0.exportBitrate = nil } }
                     }
-                    let size = project.duration * ((project.exportBitrate ?? profile.suggestedBitrate) + 0.192) / 8
-                    Text("Примерный размер: \(size.formatted(.number.precision(.fractionLength(1)))) МБ")
+                    let estimated = project.duration * ((project.exportBitrate ?? profile.suggestedBitrate) + 0.192) / 8
+                    Text("Примерный размер: \(estimated.formatted(.number.precision(.fractionLength(1)))) МБ")
                         .font(.footnote).foregroundStyle(.secondary)
                     if profile == .main10HDR {
                         Text("Сохраняет HDR из источника. Для ИИ выберите 4K SDR.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
+                modelSettings
+                Button("Экспортировать проект") {
+                    export()
+                    showingExportSettings = false
+                }.disabled(exporter.running || project.primary.isEmpty || preparingApple)
                 if let active, active.kind == .video, profile.main10 {
                     Button("Экспорт выбранного клипа в 4K") {
                         export(clip: active)
                         showingExportSettings = false
-                    }.disabled(exporter.running)
+                    }.disabled(exporter.running || preparingApple)
                 }
             }
             .navigationTitle("Качество экспорта").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { showingExportSettings = false } } }
         }
         .presentationDetents([.medium, .large])
+        .task(id: project) { await updateModelSummary() }
+        .onChange(of: profile) { _, _ in Task { await updateModelSummary() } }
+        .sheet(isPresented: $comparingModels) {
+            ComparisonPlayback(project: project, directory: library.media, time: time)
+        }
         .onDisappear { if exporting { showingExport = true } }
+    }
+
+    private func changeBitrate(_ bitrate: Double) {
+        edit { $0.exportBitrate = min(100, max(3, bitrate.rounded())) }
+    }
+
+    @ViewBuilder private var modelSettings: some View {
+        Section("ИИ-улучшение") {
+            Picker("Модель", selection: Binding(get: { project.requestedModel }, set: { model in
+                edit {
+                    $0.aiModel = model
+                    if model != .off && ($0.projectAI ?? 0) <= 0 { $0.projectAI = 0.65 }
+                }
+            })) {
+                ForEach(UpscaleModel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            let model = project.requestedModel
+            Text([model.status, model.note].filter { !$0.isEmpty }.joined(separator: "\n"))
+                .font(.footnote).foregroundStyle(.secondary)
+            if model != .off {
+                if profile != .main10SDR {
+                    Button("Преобразовать в SDR и улучшить") { profile = .main10SDR }
+                    if profile == .main10HDR { Button("Сохранить HDR без ИИ") { edit { $0.aiModel = .off } } }
+                }
+                Toggle("Только выбранные клипы", isOn: Binding(get: { project.aiSelectedOnly == true },
+                                                              set: { value in edit { $0.aiSelectedOnly = value } }))
+                ForEach(clips.filter { $0.kind == .video }) { clip in
+                    if project.aiSelectedOnly == true {
+                        Toggle(clip.name, isOn: Binding(get: { project.aiSelectedClips?.contains(clip.id) == true }, set: { value in
+                            edit {
+                                var chosen = Set($0.aiSelectedClips ?? [])
+                                if value { chosen.insert(clip.id) } else { chosen.remove(clip.id) }
+                                $0.aiSelectedClips = chosen.sorted { $0.uuidString < $1.uuidString }
+                            }
+                        }))
+                    }
+                    if project.appliesAI(to: clip), let summary = modelSummary[clip.id] {
+                        Text("\(clip.name) · \(summary)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle("Оставлять несовместимые клипы без ИИ", isOn: Binding(get: { project.aiSkipIncompatible == true },
+                    set: { value in edit { $0.aiSkipIncompatible = value } }))
+                if model == .apple, #available(iOS 26.0, *) {
+                    if preparingApple {
+                        ProgressView("Подготовка модели Apple", value: appleProgress)
+                    } else if modelSummary.values.contains(where: { $0.hasPrefix("Нужно загрузить") }) {
+                        Button("Загрузить системную модель") { Task { await prepareAppleModel() } }
+                    }
+                }
+                control("Сила ИИ", project.projectAI ?? 0.65, 0...1) { value in edit { $0.projectAI = value } }
+                Button("До / После в движении") { comparingModels = true }
+                    .disabled(project.primary.isEmpty || profile != .main10SDR)
+            }
+        }
+    }
+
+    private func updateModelSummary() async {
+        let snapshot = project
+        let mode = profile
+        var result: [UUID: String] = [:]
+        for clip in clips where snapshot.appliesAI(to: clip) {
+            let asset = AVURLAsset(url: library.media.appendingPathComponent(clip.file))
+            do {
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                    result[clip.id] = "Нет видеодорожки"
+                    continue
+                }
+                let size = try await RenderPlan.sourceSize(track, rotation: clip.rotation)
+                let decision = RenderPlan.upscaleDecision(snapshot, clip: clip, profile: mode, size: size)
+                result[clip.id] = decision.0.map { "\($0.rawValue) · \(Int(size.width))×\(Int(size.height))" } ?? decision.1
+            } catch { result[clip.id] = "Не удалось проверить исходник" }
+        }
+        if !Task.isCancelled && snapshot == project && mode == profile { modelSummary = result }
+    }
+
+    @available(iOS 26.0, *)
+    private func prepareAppleModel() async {
+        guard !preparingApple else { return }
+        preparingApple = true
+        appleProgress = 0
+        defer { preparingApple = false }
+        do {
+            let candidates = clips.filter { project.appliesAI(to: $0) }
+            for (index, clip) in candidates.enumerated() {
+                let asset = AVURLAsset(url: library.media.appendingPathComponent(clip.file))
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else { continue }
+                let size = try await RenderPlan.sourceSize(track, rotation: clip.rotation)
+                guard let setup = AppleVideoUpscale.configuration(width: Int(size.width), height: Int(size.height)),
+                      setup.configurationModelStatus == .downloadRequired else { continue }
+                let polling = Task {
+                    while !Task.isCancelled {
+                        appleProgress = (Double(index) + Double(setup.configurationModelPercentageAvailable)) / Double(candidates.count)
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
+                }
+                defer { polling.cancel() }
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    setup.downloadConfigurationModel { error in
+                        if let error { continuation.resume(throwing: error) }
+                        else { continuation.resume() }
+                    }
+                }
+            }
+            appleProgress = 1
+        } catch { self.error = error.localizedDescription }
+        await updateModelSummary()
     }
 
     private var exportProgress: some View {
@@ -2004,6 +2123,53 @@ private struct CenteredTimeline<Tracks: View>: View {
         .onChange(of: scale) { _, scale in
             if !tracking { scroll.scrollTo(x: time * scale) }
         }
+    }
+}
+
+private struct ComparisonPlayback: View {
+    let project: EditProject
+    let directory: URL
+    let time: Double
+    @Environment(\.dismiss) private var dismiss
+    @State private var player = AVPlayer()
+    @State private var issue: String?
+    @State private var ready = false
+
+    private var start: Double { min(time, max(0, project.duration - 0.15)) }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if ready {
+                    HStack { Text("До"); Spacer(); Text("После") }
+                        .font(.subheadline.bold()).padding(.horizontal, 12)
+                    PlayerSurface(player: player).background(.black)
+                    Button("Воспроизвести фрагмент") { play() }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+                } else if let issue {
+                    Text(issue).foregroundStyle(.secondary)
+                } else {
+                    ProgressView("Подготовка сравнения")
+                }
+            }.padding(16).navigationTitle("Сравнение в движении")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+        }.task {
+            do {
+                let plan = try await RenderPlan.make(project, media: directory, comparison: true,
+                                                     profile: .main10SDR, preview: true)
+                let item = plan.playerItem()
+                item.forwardPlaybackEndTime = timelineTime(min(project.duration, start + 3))
+                player.replaceCurrentItem(with: item)
+                ready = true
+                play()
+            } catch { issue = error.localizedDescription }
+        }
+        .onDisappear { player.pause() }
+    }
+
+    private func play() {
+        player.seek(to: timelineTime(start), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.play()
     }
 }
 
