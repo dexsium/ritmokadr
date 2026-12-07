@@ -340,7 +340,7 @@ struct RenderPlan {
             }
             if (primary || clip.kind == .audio), let input = try await source.loadTracks(withMediaType: .audio).first,
                let track = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                let available = CMTimeRangeGetIntersection(range, try await input.load(.timeRange))
+                let available = range.intersection(try await input.load(.timeRange))
                 if available.duration > .zero {
                     let delay = CMTimeSubtract(available.start, range.start).seconds / clip.speed
                     let audioStart = timelineTime(position + delay)
