@@ -1315,6 +1315,8 @@ enum ExportSmoke {
         try require(portrait.error == nil && portrait.model == nil && unsupported.error != nil,
                     "4K bypass masked a genuinely incompatible manual request")
         project.canvas = .landscape
+        // The small synthetic fixture and simulator build have no usable Core ML model.
+        project.aiSkipIncompatible = true
         let plan = try await RenderPlan.make(project, media: folder, profile: .qhd)
         let output = folder.appendingPathComponent("qhd-with-saved-ai.mp4")
         try await Exporter.write(plan, to: output) { _ in }
