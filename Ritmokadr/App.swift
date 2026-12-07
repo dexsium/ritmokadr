@@ -69,6 +69,7 @@ struct ProjectsView: View {
     @State private var deleting: EditProject?
     @State private var renaming: EditProject?
     @State private var name = ""
+    @State private var choosingTemplate = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -84,6 +85,11 @@ struct ProjectsView: View {
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 55)
                             .background(accent, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.black)
                     }
+                    Button { choosingTemplate = true } label: {
+                        Label("Готовые шаблоны", systemImage: "rectangle.grid.1x2")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 48)
+                            .background(surface, in: RoundedRectangle(cornerRadius: 14))
+                    }.buttonStyle(.plain)
                     ForEach(library.projects) { project in
                         HStack(spacing: 12) {
                             NavigationLink(value: project.id) {
@@ -106,6 +112,14 @@ struct ProjectsView: View {
                         }.padding(10).background(surface, in: RoundedRectangle(cornerRadius: 16))
                     }
                 }.padding(20)
+            }
+            .sheet(isPresented: $choosingTemplate) {
+                StarterTemplatePicker { template in
+                    do {
+                        let project = try template.makeProject(media: library.media)
+                        if library.save(project) { path.append(project.id) }
+                    } catch { library.error = error.localizedDescription }
+                }
             }
             .navigationDestination(for: UUID.self) { id in
                 if let project = library.projects.first(where: { $0.id == id }) {
@@ -301,6 +315,60 @@ private struct TimelineSegmentOutline: ViewModifier {
     }
 }
 
+private struct MaterialDraft {
+    enum Target {
+        case filter(UUID), clipEffect(UUID), timelineEffect(UUID), cut(UUID)
+    }
+
+    let target: Target
+    var filter: ColorPreset?
+    var effect: VideoEffect?
+    var transition: CutTransition?
+    var direction: CutDirection = .left
+    var intensity = 0.65
+    var start = 0.0
+    var duration = 1.0
+
+    var title: String {
+        switch target {
+        case .filter: "Фильтры"
+        case .clipEffect: "Эффект клипа"
+        case .timelineEffect: "Дорожка эффектов"
+        case .cut: "Переход"
+        }
+    }
+
+    func apply(to project: inout EditProject) {
+        switch target {
+        case .timelineEffect(let id):
+            var effects = project.timelineEffects ?? []
+            effects.removeAll { $0.id == id }
+            if let effect {
+                let end = min(project.duration, start + duration)
+                if end > start { effects.append(TimelineVideoEffect(id: id, material: effect, intensity: intensity, start: start, end: end)) }
+            }
+            project.timelineEffects = effects.isEmpty ? nil : effects
+        case .cut(let id):
+            guard let index = project.primary.firstIndex(where: { $0.id == id }), project.primary.indices.contains(index + 1) else { return }
+            project.primary[index].transitionMaterial = transition
+            project.primary[index].transitionDirection = transition?.directional == true ? direction : nil
+            project.primary[index].transition = transition == nil ? nil : min(duration, project.transitionLimit(after: index))
+        case .filter(let id):
+            project.updateVisualClip(id) { clip in
+                clip.colorPreset = filter
+                clip.colorIntensity = filter == nil ? nil : intensity
+            }
+        case .clipEffect(let id):
+            project.updateVisualClip(id) { clip in
+                clip.videoEffect = effect.map {
+                    ClipVideoEffect(material: $0, intensity: intensity, sourceStart: start,
+                                    sourceEnd: min(clip.sourceLength, start + duration))
+                }
+            }
+        }
+    }
+}
+
 private struct PreviewRequest: Equatable {
     let project: EditProject
     let comparison: Bool
@@ -364,6 +432,7 @@ struct Editor: View {
     @State private var deletingTitle: Caption?
     @State private var inspector: InspectorRoute?
     @State private var showingMaterials = false
+    @State private var materialDraft: MaterialDraft?
     @State private var speechStrength = 0.65
     @State private var mediaTask: Task<Void, Never>?
     @State private var coverOpen = false
@@ -404,7 +473,8 @@ struct Editor: View {
                 timelineViewport
             }
             statusPanel
-            if let tool {
+            if let materialDraft { materialPanel(materialDraft) }
+            else if let tool {
                 if tool == .text { textShelf }
                 else { contextShelf(tool) }
             } else { toolShelf }
@@ -457,7 +527,14 @@ struct Editor: View {
                         directory: library.media, delete: project.captions.contains(where: { $0.id == request.caption.id }) ? {
                             removeTitle(request.caption.id)
                             titleStudio = nil
-                        } : nil) { line in
+                        } : nil, applyToSubtitles: { style in
+                            edit { draft in
+                                for index in draft.captions.indices where draft.captions[index].placement == nil || draft.captions[index].words != nil {
+                                    draft.captions[index].copyStyle(from: style)
+                                }
+                            }
+                            titleStudio = nil
+                        }) { line in
                 saveTitle(line)
                 titleStudio = nil
             }
@@ -600,6 +677,9 @@ struct Editor: View {
                         textAction("Редактировать", icon: "character.cursor.ibeam") {
                             titleStudio = TitleStudioRequest(caption: caption, tab: .style)
                         }
+                        textAction("Шрифт", icon: "textformat") { titleStudio = TitleStudioRequest(caption: caption, tab: .fonts) }
+                        textAction("Стиль", icon: "textformat.size") { titleStudio = TitleStudioRequest(caption: caption, tab: .style) }
+                        textAction("Анимация", icon: "sparkle") { titleStudio = TitleStudioRequest(caption: caption, tab: .animation) }
                         textAction("Тайминг", icon: "clock") { showingTitleTiming = true }
                         textAction("Удалить текст", icon: "trash") { deletingTitle = caption }
                     }
@@ -640,6 +720,16 @@ struct Editor: View {
             if let active, project.offset(of: active.id) != nil {
                 textAction("Разрезать", icon: "scissors") { edit { $0.split(active.id, at: time) } }
             }
+            if let active, active.isTemplatePlaceholder == true {
+                textAction("Заменить материал", icon: "arrow.trianglehead.clockwise") {
+                    replacing = active.id
+                    importing = true
+                }
+            }
+            if let active, active.kind != .audio {
+                textAction("Фильтры", icon: "camera.filters") { openFilter(active) }
+                textAction("Эффекты", icon: "sparkles") { openClipEffect(active) }
+            }
             inspectorAction("Обрезка", icon: "arrow.left.and.right", tool: tool, mode: .trim)
             inspectorAction("Скорость", icon: "speedometer", tool: tool, mode: .speed)
             inspectorAction("Другие действия", icon: "ellipsis", tool: tool)
@@ -654,8 +744,12 @@ struct Editor: View {
                 textAction("Найти биты", icon: "metronome") { detectBeats(active) }.disabled(busy != nil)
             }
         case .effects:
-            inspectorAction("Эффект и сила", icon: "sparkles", tool: tool)
-            textAction("Каталог", icon: "rectangle.grid.2x2") { showingMaterials = true }
+            if let active, active.kind != .audio {
+                textAction("Эффект клипа", icon: "sparkles") { openClipEffect(active) }
+            }
+            textAction("Дорожка эффектов", icon: "rectangle.badge.plus") { openTimelineEffect() }
+                .disabled(project.primary.isEmpty)
+            inspectorAction("Классические эффекты", icon: "slider.horizontal.3", tool: tool)
         case .mask:
             inspectorAction("Маска и хромакей", icon: "circle.dashed", tool: tool)
         case .motion:
@@ -668,6 +762,7 @@ struct Editor: View {
             inspectorAction("Формат", icon: "aspectratio", tool: tool, mode: .format)
             inspectorAction("Трансформация", icon: "crop.rotate", tool: tool, mode: .transform)
         case .color:
+            if let active, active.kind != .audio { textAction("Фильтры", icon: "camera.filters") { openFilter(active) } }
             inspectorAction("Цветокоррекция", icon: "slider.horizontal.3", tool: tool)
         case .quality:
             inspectorAction("Улучшение", icon: "wand.and.stars", tool: tool)
@@ -948,6 +1043,130 @@ struct Editor: View {
         .task(id: project) { await updateModelSummary() }
     }
 
+    private func openFilter(_ clip: Clip) {
+        materialDraft = MaterialDraft(target: .filter(clip.id), filter: clip.colorPreset, intensity: clip.colorIntensity ?? 0.65)
+    }
+
+    private func openClipEffect(_ clip: Clip) {
+        let existing = clip.videoEffect
+        materialDraft = MaterialDraft(target: .clipEffect(clip.id), effect: existing?.material,
+                                      intensity: existing?.intensity ?? 0.65, start: existing?.sourceStart ?? clip.sourceStart,
+                                      duration: existing.map { $0.sourceEnd - $0.sourceStart } ?? (clip.sourceEnd - clip.sourceStart))
+    }
+
+    private func openTimelineEffect(_ effect: TimelineVideoEffect? = nil) {
+        let start = effect?.start ?? min(time, max(0, project.duration - 0.1))
+        materialDraft = MaterialDraft(target: .timelineEffect(effect?.id ?? UUID()), effect: effect?.material,
+                                      intensity: effect?.intensity ?? 0.65, start: start,
+                                      duration: effect.map { $0.end - $0.start } ?? min(2, project.duration - start))
+        if let effect { seekInside(effect.start...effect.end) }
+    }
+
+    private func openTransition(_ index: Int) {
+        let clip = project.primary[index]
+        let limit = project.transitionLimit(after: index)
+        guard limit > 0 else { return }
+        materialDraft = MaterialDraft(target: .cut(clip.id), transition: clip.transitionMaterial ?? ((clip.transition ?? 0) > 0 ? .dissolve : nil),
+                                      direction: clip.transitionDirection ?? .left, duration: min(limit, clip.transition ?? 0.45))
+        let end = (project.offset(of: clip.id) ?? 0) + clip.length
+        player.pause()
+        seek(max(0, end - (materialDraft?.duration ?? 0.45) * 0.5))
+    }
+
+    private func materialPanel(_ draft: MaterialDraft) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Button { materialDraft = nil } label: { Image(systemName: "xmark").frame(width: 40, height: 35) }
+                    .accessibilityLabel("Отменить материал")
+                Text(draft.title).font(.headline)
+                Spacer()
+                Button {
+                    edit { draft.apply(to: &$0) }
+                    materialDraft = nil
+                } label: { Label("Применить", systemImage: "checkmark") }
+                    .buttonStyle(.borderedProminent).foregroundStyle(.black)
+            }
+            ScrollView(.horizontal) {
+                materialChoices(draft).padding(.horizontal, 4)
+            }.scrollIndicators(.hidden)
+            materialControls(draft)
+        }
+        .padding(8)
+        .background(surface)
+    }
+
+    @ViewBuilder private func materialChoices(_ draft: MaterialDraft) -> some View {
+        switch draft.target {
+        case .filter:
+            materialCards(ColorPreset.allCases, selection: draft.filter) { materialDraft?.filter = $0 }
+        case .clipEffect, .timelineEffect:
+            materialCards(VideoEffect.allCases, selection: draft.effect) { materialDraft?.effect = $0 }
+        case .cut:
+            materialCards(CutTransition.allCases, selection: draft.transition) { value in
+                materialDraft?.transition = value
+                if case .cut(let id) = draft.target, let clip = project.primary.first(where: { $0.id == id }) {
+                    let end = (project.offset(of: id) ?? 0) + clip.length
+                    seek(max(0, end - draft.duration * 0.5))
+                }
+            }
+        }
+    }
+
+    private func materialCards<M: CatalogMaterial>(_ values: [M], selection: M?, choose: @escaping (M?) -> Void) -> some View {
+        LazyHStack(spacing: 6) {
+            catalogCard("Без материала", icon: "minus.circle", selected: selection == nil) { choose(nil) }
+            ForEach(values) { value in
+                catalogCard(value.title, icon: value.icon, selected: value == selection) { choose(value) }
+            }
+        }
+    }
+
+    private func catalogCard(_ title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        textAction(title, icon: icon, action: action)
+            .background(selected ? accent.opacity(0.26) : .white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func materialControls(_ draft: MaterialDraft) -> some View {
+        switch draft.target {
+        case .filter:
+            if draft.filter != nil { materialIntensity(draft) }
+        case .clipEffect(let id):
+            if draft.effect != nil, let clip = clips.first(where: { $0.id == id }) {
+                materialIntensity(draft)
+                let limit = max(0.04, clip.sourceEnd - draft.start)
+                control("Длительность эффекта, с", draft.duration, min(0.04, limit)...limit) { materialDraft?.duration = $0 }
+            }
+        case .timelineEffect:
+            if draft.effect != nil {
+                materialIntensity(draft)
+                let limit = max(0.04, project.duration - draft.start)
+                control("Длительность на дорожке, с", draft.duration, min(0.04, limit)...limit) { materialDraft?.duration = $0 }
+            }
+        case .cut(let id):
+            if draft.transition != nil, let index = project.primary.firstIndex(where: { $0.id == id }) {
+                let limit = project.transitionLimit(after: index)
+                if limit > 0 {
+                    control("Длительность, с (до \(limit.formatted(.number.precision(.fractionLength(2)))))",
+                            draft.duration, min(limit, 1 / Double(project.fps))...limit) { value in
+                        materialDraft?.duration = value
+                        let end = (project.offset(of: id) ?? 0) + project.primary[index].length
+                        seek(max(0, end - value * 0.5))
+                    }
+                }
+                if draft.transition?.directional == true {
+                    Picker("Направление", selection: Binding(get: { draft.direction }, set: { materialDraft?.direction = $0 })) {
+                        ForEach(CutDirection.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }.pickerStyle(.segmented)
+                }
+            }
+        }
+    }
+
+    private func materialIntensity(_ draft: MaterialDraft) -> some View {
+        control("Интенсивность", draft.intensity, 0...1) { materialDraft?.intensity = $0 }
+    }
+
     private var materialLibrary: some View {
         NavigationStack {
             List {
@@ -984,7 +1203,7 @@ struct Editor: View {
                 }
                 Section("Стили выбранного титра") {
                     ForEach(CaptionPreset.allCases, id: \.self) { preset in
-                        Button(preset.rawValue) {
+                        Button(preset.title) {
                             guard let caption else { return }
                             edit { project in
                                 guard let index = project.captions.firstIndex(where: { $0.id == caption.id }) else { return }
@@ -1445,8 +1664,11 @@ struct Editor: View {
                 ForEach(project.captions) { line in
                     if (line.placement != nil || line.clipID == front?.id),
                        let range = project.titleRange(line), titleTime >= range.lowerBound, titleTime < range.upperBound {
-                        previewTitle(line, canvas: canvas, elapsed: titleTime - range.lowerBound,
-                                     duration: range.upperBound - range.lowerBound)
+                        let elapsed = titleTime - range.lowerBound
+                        let start = front.flatMap { project.offset(of: $0.id) } ?? 0
+                        let wordTime = line.placement != nil ? line.start + elapsed : front?.sourceTime(at: titleTime - start) ?? line.start
+                        previewTitle(line, canvas: canvas, elapsed: elapsed, duration: range.upperBound - range.lowerBound,
+                                     word: line.activeWord(at: wordTime))
                     }
                 }
                 if let target {
@@ -1497,8 +1719,8 @@ struct Editor: View {
         .accessibilityHidden(true)
     }
 
-    private func previewTitle(_ line: Caption, canvas: CGRect, elapsed: Double, duration: Double) -> some View {
-        let artwork = TitleArtwork.image(line, canvas: project.canvas.size)
+    private func previewTitle(_ line: Caption, canvas: CGRect, elapsed: Double, duration: Double, word: CaptionWord?) -> some View {
+        let artwork = TitleArtwork.image(line, canvas: project.canvas.size, word: word)
         let ratio = canvas.width / project.canvas.size.width
         let size = CGSize(width: artwork.size.width * ratio, height: artwork.size.height * ratio)
         let base = TitleArtwork.frame(line, artwork: size, canvas: canvas.size)
@@ -1714,7 +1936,11 @@ struct Editor: View {
     private func timelineTracks(centered: Bool) -> some View {
             VStack(alignment: .leading, spacing: 4) {
                 timeRuler(centered: centered)
-                if !project.primary.isEmpty { clipLane(project.primary, title: "Видео", color: .indigo, sequential: true) }
+                if !project.primary.isEmpty {
+                    cutLane
+                    clipLane(project.primary, title: "Видео", color: .indigo, sequential: true)
+                    if !(project.timelineEffects ?? []).isEmpty { effectsLane }
+                }
                 if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
                 if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal) }
                 else {
@@ -1750,6 +1976,40 @@ struct Editor: View {
                     Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
                 }
             }
+    }
+
+    private var cutLane: some View {
+        ZStack(alignment: .leading) {
+            Color.clear
+            ForEach(project.primary.indices.dropLast(), id: \.self) { index in
+                let clip = project.primary[index]
+                let position = (project.offset(of: clip.id) ?? 0) + clip.length - project.crossfade(after: index) / 2
+                Button { openTransition(index) } label: {
+                    Image(systemName: (clip.transition ?? 0) > 0 ? "arrow.left.and.right.square.fill" : "arrow.left.and.right.square")
+                        .foregroundStyle(accent).font(.system(size: 17))
+                        .frame(width: 30, height: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: position * scale - 15)
+                .accessibilityLabel("Переход между клипами \(index + 1) и \(index + 2)")
+            }
+        }.frame(height: project.primary.count > 1 ? 24 : 0)
+    }
+
+    private var effectsLane: some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.07)).allowsHitTesting(false)
+            ForEach(project.timelineEffects ?? []) { effect in
+                let range = effect.start...effect.end
+                Button { openTimelineEffect(effect) } label: {
+                    Text(effect.material.title).font(.caption2.weight(.semibold)).lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .frame(width: segmentWidth(range, selected: false), height: 28, alignment: .leading)
+                        .background(.purple.opacity(0.65), in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).offset(x: effect.start * scale)
+            }
+        }.frame(height: 28).accessibilityLabel("Дорожка эффектов")
     }
 
     private struct TimelineTrim {
@@ -2162,6 +2422,8 @@ struct Editor: View {
     }
 
     private func saveTitle(_ line: Caption) {
+        var line = line
+        if let original = project.captions.first(where: { $0.id == line.id }), original.text != line.text { line.words = nil }
         edit { draft in
             guard line.placement != nil || draft.primary.contains(where: { $0.id == line.clipID }) else { return }
             if let index = draft.captions.firstIndex(where: { $0.id == line.id }) { draft.captions[index] = line }
@@ -2399,6 +2661,7 @@ struct Editor: View {
 
     private var previewRequest: PreviewRequest {
         var video = project
+        materialDraft?.apply(to: &video)
         video.captions = []
         video.markers = []
         video.resumeTime = nil
@@ -2609,7 +2872,9 @@ struct Editor: View {
     }
 
     private var importContentTypes: [UTType] {
-        let kind = replacing.flatMap { id in clips.first(where: { $0.id == id })?.kind }
+        let original = replacing.flatMap { id in clips.first(where: { $0.id == id }) }
+        if original?.isTemplatePlaceholder == true { return [.image, .movie, .mpeg4Movie] }
+        let kind = original?.kind
         if kind == .audio || (kind == nil && lane == .audio) { return [.audio, .movie, .mpeg4Movie] }
         if kind == .image { return [.image] }
         if kind == .video { return [.movie, .mpeg4Movie] }
@@ -2624,6 +2889,21 @@ struct Editor: View {
                 let audioOnly = old.map { $0.kind == .audio } ?? (lane == .audio)
                 let clip = try await Media.ingest(url, into: library.media, audioOnly: audioOnly)
                 if let target, let old {
+                    if old.isTemplatePlaceholder == true && clip.kind != .audio {
+                        edit { draft in
+                            draft.updateVisualClip(target) { slot in
+                                slot.file = clip.file
+                                slot.name = clip.name
+                                slot.kind = clip.kind
+                                slot.sourceFPS = clip.sourceFPS
+                                slot.sourceStart = 0
+                                slot.sourceLength = clip.kind == .image ? max(clip.sourceLength, old.length) : clip.sourceLength
+                                slot.sourceEnd = min(slot.sourceLength, old.length)
+                                slot.isTemplatePlaceholder = nil
+                            }
+                        }
+                        continue
+                    }
                     guard clip.kind == old.kind, clip.sourceLength >= old.sourceEnd else {
                         try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
                         throw EditError.message("Выберите исходник того же типа и достаточной длительности.")
@@ -2821,6 +3101,7 @@ private struct TitleStudio: View {
     let clip: Clip?
     let directory: URL
     let delete: (() -> Void)?
+    let applyToSubtitles: (Caption) -> Void
     let save: (Caption) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: Caption
@@ -2830,10 +3111,12 @@ private struct TitleStudio: View {
     @State private var emptyText = false
     @State private var confirmingDelete = false
 
-    init(request: TitleStudioRequest, clip: Clip?, directory: URL, delete: (() -> Void)?, save: @escaping (Caption) -> Void) {
+    init(request: TitleStudioRequest, clip: Clip?, directory: URL, delete: (() -> Void)?,
+         applyToSubtitles: @escaping (Caption) -> Void, save: @escaping (Caption) -> Void) {
         self.clip = clip
         self.directory = directory
         self.delete = delete
+        self.applyToSubtitles = applyToSubtitles
         self.save = save
         _draft = State(initialValue: request.caption)
         _tab = State(initialValue: request.tab)
@@ -2941,18 +3224,22 @@ private struct TitleStudio: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
                 ForEach(CaptionPreset.allCases, id: \.self) { preset in
                     let preview = presetPreview(preset)
-                    card(preset.rawValue, selected: lastPreset == preset) {
+                    card(preset.title, selected: lastPreset == preset) {
                         preset.apply(to: &draft)
                         lastPreset = preset
-                    } preview: { styledSample(preview, label: "Аа", size: 31) }
+                    } preview: { styledSample(preview, label: draft.text.isEmpty ? "Аа Aa" : draft.text, size: 26).lineLimit(1) }
                 }
             }
         case .fonts:
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
-                ForEach(CaptionTypeface.allCases, id: \.self) { face in
-                    card(face.rawValue, selected: face == (draft.typeface ?? (draft.serif ? .serif : .system))) {
-                        draft.typeface = face
-                    } preview: { Text("Аа").font(font(face, weight: .semibold, size: 31)) }
+                ForEach(CatalogFont.allCases) { face in
+                    card(face.title, selected: face == draft.fontFamily) {
+                        draft.fontFamily = face
+                    } preview: {
+                        Text(draft.text.isEmpty ? "Аа Aa" : draft.text)
+                            .font(face.font(size: 27, weight: draft.weight ?? .regular).map { Font($0) } ?? .system(size: 27))
+                            .lineLimit(1).minimumScaleFactor(0.4)
+                    }
                 }
             }
         case .style:
@@ -3000,6 +3287,11 @@ private struct TitleStudio: View {
             Picker("Начертание", selection: Binding(get: { draft.weight ?? .semibold }, set: { draft.weight = $0 })) {
                 ForEach(CaptionWeight.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
+            if draft.placement == nil || draft.words != nil {
+                Toggle("Подсветка слов", isOn: Binding(get: { draft.highlightedWords == true }, set: { draft.highlightedWords = $0 }))
+                    .disabled(draft.words?.isEmpty != false)
+                Button("Применить ко всем субтитрам") { applyToSubtitles(draft) }.buttonStyle(.bordered)
+            }
             Toggle("Фон под текстом", isOn: Binding(get: { draft.backdrop == true }, set: { draft.backdrop = $0 }))
         }
     }
@@ -3040,7 +3332,8 @@ private struct TitleStudio: View {
         let face = caption.typeface ?? (caption.serif ? .serif : .system)
         let effect = caption.titleEffect ?? .none
         return Text(label)
-            .font(font(face, weight: caption.weight ?? .semibold, size: size))
+            .font(caption.fontFamily?.font(size: size, weight: caption.weight ?? .semibold).map { Font($0) }
+                  ?? font(face, weight: caption.weight ?? .semibold, size: size))
             .lineLimit(2)
             .multilineTextAlignment(caption.alignment == .left ? .leading : caption.alignment == .right ? .trailing : .center)
             .minimumScaleFactor(0.5)

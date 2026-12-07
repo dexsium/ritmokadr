@@ -145,6 +145,12 @@ struct Clip: Identifiable, Codable, Equatable {
     var gain = 1.0
     var fade = 0.0
     var transition: Double?
+    var transitionMaterial: CutTransition?
+    var transitionDirection: CutDirection?
+    var colorPreset: ColorPreset?
+    var colorIntensity: Double?
+    var videoEffect: ClipVideoEffect?
+    var isTemplatePlaceholder: Bool?
     var zoom = 1.0
     var x = 0.0
     var y = 0.0
@@ -273,6 +279,31 @@ struct Caption: Identifiable, Codable, Equatable {
     var titleEffect: CaptionEffect?
     var titleAnimation: CaptionAnimation?
     var titleOpacity: Double?
+    var fontFamily: CatalogFont?
+    var highlightedWords: Bool?
+    var words: [CaptionWord]?
+
+    func activeWord(at sourceTime: Double) -> CaptionWord? {
+        guard highlightedWords == true else { return nil }
+        return words?.last(where: { sourceTime >= $0.start && sourceTime < $0.end })
+    }
+
+    mutating func copyStyle(from style: Caption) {
+        size = style.size
+        outline = style.outline
+        height = style.height
+        serif = style.serif
+        palette = style.palette
+        weight = style.weight
+        backdrop = style.backdrop
+        alignment = style.alignment
+        typeface = style.typeface
+        fontFamily = style.fontFamily
+        titleEffect = style.titleEffect
+        titleAnimation = style.titleAnimation
+        titleOpacity = style.titleOpacity
+        highlightedWords = style.highlightedWords
+    }
     var placement: TitlePlacement?
     var canvasPosition: TitleCanvasPosition?
     var canvasScale: Double?
@@ -298,7 +329,8 @@ enum CaptionAnimation: String, Codable, CaseIterable {
 
     func appearance(elapsed: Double, duration: Double) -> (opacity: Double, offset: Double, scale: Double) {
         let progress = min(1, max(0, elapsed / max(0.01, min(0.32, duration / 2))))
-        let eased = 1 - pow(1 - progress, 3)
+        let exit = min(1, max(0, (duration - elapsed) / max(0.01, min(0.32, duration / 2))))
+        let eased = 1 - pow(1 - min(progress, exit), 3)
         switch self {
         case .none: return (1, 0, 1)
         case .fade: return (eased, 0, 1)
@@ -311,25 +343,62 @@ enum CaptionTypeface: String, Codable, CaseIterable {
     case system = "Системный", serif = "С засечками", rounded = "Скруглённый", mono = "Моноширинный"
 }
 
-enum CaptionPreset: String, CaseIterable {
-    case clean = "Чистый", editorial = "Редакционный", contrast = "Контрастный", note = "Заметка"
+enum CaptionPreset: String, CatalogMaterial {
+    case clean, editorial, contrast, note, headline, credit, script, travel
+    case broadcast, compact, dialogue, documentary, lyrics, highlight, captionBar, quote
+    static let category = "Стили текста"
+
+    var title: String {
+        switch self {
+        case .clean: "Чистый"
+        case .editorial: "Редакционный"
+        case .contrast: "Контрастный"
+        case .note: "Заметка"
+        case .headline: "Заголовок"
+        case .credit: "Титры автора"
+        case .script: "Рукописный"
+        case .travel: "Дневник"
+        case .broadcast: "Репортаж"
+        case .compact: "Компактный"
+        case .dialogue: "Диалог"
+        case .documentary: "Документальный"
+        case .lyrics: "Лирика"
+        case .highlight: "Слова в такт"
+        case .captionBar: "Подпись на плашке"
+        case .quote: "Цитата"
+        }
+    }
 
     func apply(to caption: inout Caption) {
-        caption.alignment = .center
+        let design: (CatalogFont, CaptionColor, CaptionWeight, Double, Bool, CaptionEffect, CaptionAnimation)
         switch self {
-        case .clean:
-            caption.typeface = .system; caption.palette = .white; caption.backdrop = false
-            caption.weight = .semibold; caption.outline = 4
-        case .editorial:
-            caption.typeface = .serif; caption.palette = .white; caption.backdrop = false
-            caption.weight = .regular; caption.outline = 2
-        case .contrast:
-            caption.typeface = .rounded; caption.palette = .lime; caption.backdrop = true
-            caption.weight = .bold; caption.outline = 2
-        case .note:
-            caption.typeface = .mono; caption.palette = .yellow; caption.backdrop = true
-            caption.weight = .regular; caption.outline = 0
+        case .clean: design = (.inter, .white, .semibold, 56, false, .none, .none)
+        case .editorial: design = (.playfairdisplay, .white, .regular, 68, false, .shadow, .fade)
+        case .contrast: design = (.russoone, .lime, .bold, 67, true, .none, .pop)
+        case .note: design = (.robotomono, .yellow, .regular, 43, true, .none, .none)
+        case .headline: design = (.oswald, .white, .bold, 96, false, .shadow, .rise)
+        case .credit: design = (.notosans, .white, .regular, 36, false, .none, .fade)
+        case .script: design = (.marckscript, .pink, .regular, 73, false, .glow, .fade)
+        case .travel: design = (.caveat, .yellow, .bold, 82, false, .shadow, .rise)
+        case .broadcast: design = (.inter, .blue, .bold, 55, true, .none, .rise)
+        case .compact: design = (.oswald, .white, .regular, 37, true, .none, .none)
+        case .dialogue: design = (.notosans, .white, .semibold, 49, true, .none, .none)
+        case .documentary: design = (.notoserif, .white, .regular, 43, false, .shadow, .none)
+        case .lyrics: design = (.comfortaa, .pink, .bold, 63, false, .glow, .pop)
+        case .highlight: design = (.inter, .white, .bold, 52, true, .none, .none)
+        case .captionBar: design = (.robotomono, .lime, .semibold, 44, true, .none, .fade)
+        case .quote: design = (.playfairdisplay, .yellow, .regular, 65, false, .outline, .fade)
         }
+        caption.fontFamily = design.0
+        caption.palette = design.1
+        caption.weight = design.2
+        caption.size = design.3
+        caption.backdrop = design.4
+        caption.titleEffect = design.5
+        caption.titleAnimation = design.6
+        caption.alignment = self == .credit || self == .broadcast ? .left : .center
+        caption.outline = design.4 ? 0 : 2
+        caption.highlightedWords = self == .highlight
     }
 }
 
@@ -372,6 +441,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var overlays: [Clip] = []
     var audio: [Clip] = []
     var captions: [Caption] = []
+    var timelineEffects: [TimelineVideoEffect]?
     var markers: [Marker] = []
 
     var requestedModel: UpscaleModel { aiModel ?? ((projectAI ?? 0) > 0 ? .automatic : .off) }
@@ -393,6 +463,19 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     var timelineDuration: Double {
         primary.isEmpty ? (audio.map { $0.position + $0.length }.max() ?? 0) : duration
+    }
+
+    var frameStep: Double { 1 / Double(max(1, fps)) }
+
+    func transitionLimit(after index: Int) -> Double {
+        guard primary.indices.contains(index), primary.indices.contains(index + 1) else { return 0 }
+        let seconds = min(primary[index].length / 2, primary[index + 1].length / 2)
+        return floor(seconds / frameStep + 0.0001) * frameStep
+    }
+
+    mutating func updateVisualClip(_ id: UUID, _ change: (inout Clip) -> Void) {
+        if let index = primary.firstIndex(where: { $0.id == id }) { change(&primary[index]) }
+        if let index = overlays.firstIndex(where: { $0.id == id }) { change(&overlays[index]) }
     }
 
     func crossfade(after index: Int) -> Double {
@@ -484,6 +567,8 @@ struct EditProject: Identifiable, Codable, Equatable {
         right.sourceStart = cut
         primary[i].sourceEnd = cut
         primary[i].transition = nil
+        primary[i].transitionMaterial = nil
+        primary[i].transitionDirection = nil
         primary.insert(right, at: i + 1)
         let matching = captions.filter { $0.clipID == id && $0.placement == nil }
         captions.removeAll { $0.clipID == id && $0.placement == nil }

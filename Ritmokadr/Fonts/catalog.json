@@ -1,0 +1,72 @@
+[
+  {
+    "id": "inter",
+    "name": "Inter",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "robotomono",
+    "name": "Roboto Mono",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/robotomono/RobotoMono%5Bwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "notosans",
+    "name": "Noto Sans",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "notoserif",
+    "name": "Noto Serif",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/notoserif/NotoSerif%5Bwdth%2Cwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "comfortaa",
+    "name": "Comfortaa",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/comfortaa/Comfortaa%5Bwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "oswald",
+    "name": "Oswald",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/oswald/Oswald%5Bwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "playfairdisplay",
+    "name": "Playfair Display",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "caveat",
+    "name": "Caveat",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/caveat/Caveat%5Bwght%5D.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "marckscript",
+    "name": "Marck Script",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/marckscript/MarckScript-Regular.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "russoone",
+    "name": "Russo One",
+    "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/russoone/RussoOne-Regular.ttf",
+    "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+    "license": "OFL-1.1"
+  }
+]

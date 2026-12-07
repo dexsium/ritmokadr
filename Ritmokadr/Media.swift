@@ -710,12 +710,16 @@ enum Media {
                         guard start < end else { continue }
                         if var line = current, end - line.start <= 3,
                            line.text.count + segment.substring.count < 50, start - line.end < 0.65 {
+                            let location = line.text.utf16.count + 1
                             line.text += " " + segment.substring
+                            line.words = (line.words ?? []) + [CaptionWord(start: start, end: end, location: location,
+                                                                           length: segment.substring.utf16.count)]
                             line.end = end
                             current = line
                         } else {
                             if let current { captions.append(current) }
                             current = Caption(clipID: clip.id, text: segment.substring, start: start, end: end)
+                            current?.words = [CaptionWord(start: start, end: end, location: 0, length: segment.substring.utf16.count)]
                         }
                     }
                     if let current { captions.append(current) }

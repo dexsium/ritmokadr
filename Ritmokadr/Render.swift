@@ -107,6 +107,8 @@ struct FrameLayer {
     var aiModel: UpscaleModel?
     var position = 0.0
     var dissolve = 0.0
+    var transitionIn: CutTransition = .dissolve
+    var direction: CutDirection = .left
     var naturalSize: CGSize = .zero
 }
 
@@ -119,6 +121,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let requiredSourceSampleDataTrackIDs: [NSNumber] = []
     let layers: [FrameLayer]
     let captions: [Caption]
+    let effects: [TimelineVideoEffect]
     let offset: Double
     let comparison: Bool
     let profile: OutputProfile
@@ -127,12 +130,13 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let backgroundSafe: Bool
     let cancellation: ExportCancellation?
 
-    init(range: CMTimeRange, layers: [FrameLayer], captions: [Caption], offset: Double, comparison: Bool,
+    init(range: CMTimeRange, layers: [FrameLayer], captions: [Caption], effects: [TimelineVideoEffect], offset: Double, comparison: Bool,
          profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool,
          cancellation: ExportCancellation?) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
+        self.effects = effects
         self.offset = offset
         self.comparison = comparison
         self.profile = profile
@@ -288,6 +292,13 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         ])
                     }
                     image = self.applyLook(clip, image: image, canvas: canvas)
+                    if let preset = clip.colorPreset {
+                        image = MaterialRenderer.color(preset, strength: clip.colorIntensity ?? 0.65, image: image)
+                    }
+                    if let effect = clip.videoEffect, sourceTime >= effect.sourceStart, sourceTime < effect.sourceEnd {
+                        image = MaterialRenderer.effect(effect.material, strength: effect.intensity, image: image,
+                                                        time: sourceTime)
+                    }
                     if let key = clip.chromaColor, let kernel = self.chromaKernel,
                        let keyed = kernel.apply(extent: image.extent,
                            arguments: [image, key == .blue ? 1.0 : 0.0, clip.chromaStrength ?? 0.5]) {
@@ -302,17 +313,27 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     if clip.fade > 0 {
                         alpha *= max(0, min(1, min(elapsed, clip.length - elapsed) / clip.fade))
                     }
-                    if layer.dissolve > 0 { alpha *= min(1, max(0, elapsed / layer.dissolve)) }
+                    let transitioning = layer.dissolve > 0 && elapsed < layer.dissolve
                     image = image.applyingFilter("CIColorMatrix", parameters: [
                         "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
                     ])
                     let visible = image.cropped(to: canvas)
+                    if transitioning {
+                        frame = MaterialRenderer.transition(layer.transitionIn, direction: layer.direction,
+                                                            progress: elapsed / layer.dissolve, outgoing: frame,
+                                                            incoming: visible, canvas: canvas)
+                        continue
+                    }
                     switch clip.blend ?? .normal {
                     case .normal: frame = visible.composited(over: frame)
                     case .screen: frame = visible.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     case .multiply: frame = visible.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     case .overlay: frame = visible.applyingFilter("CIOverlayBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     }
+                }
+                for effect in instruction.effects where compositionTime >= effect.start && compositionTime < effect.end {
+                    frame = MaterialRenderer.effect(effect.material, strength: effect.intensity,
+                                                    image: frame.cropped(to: canvas), time: compositionTime)
                 }
                 if let clip = instruction.layers.last(where: \.primary)?.clip {
                     let sourceTime = clip.sourceTime(at: localTime)
@@ -323,7 +344,8 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         return $0.start <= sourceTime && sourceTime < $0.end
                     }
                     for caption in captions {
-                        let bitmap = TitleArtwork.image(caption, canvas: canvas.size)
+                        let wordTime = caption.placement.map { caption.start + compositionTime - $0.start } ?? sourceTime
+                        let bitmap = TitleArtwork.image(caption, canvas: canvas.size, word: caption.activeWord(at: wordTime))
                         if let cgImage = bitmap.cgImage {
                             let rect = TitleArtwork.frame(caption, artwork: bitmap.size, canvas: canvas.size)
                             let title = CIImage(cgImage: cgImage).transformed(by: CGAffineTransform(
@@ -444,13 +466,14 @@ enum TitleArtwork {
         return cache
     }()
 
-    static func image(_ caption: Caption, canvas: CGSize) -> UIImage {
+    static func image(_ caption: Caption, canvas: CGSize, word: CaptionWord? = nil) -> UIImage {
         let content: [String] = [caption.text, String(caption.size), String(caption.outline), String(caption.serif)]
         let styleNames: [String] = [caption.typeface?.rawValue ?? "", caption.weight?.rawValue ?? "",
                                     caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
                                     caption.alignment?.rawValue ?? ""]
         let layout: [String] = [String(caption.backdrop == true), String(Double(canvas.width)), String(Double(canvas.height))]
-        let key = String(reflecting: content + styleNames + layout) as NSString
+        let variant = [caption.fontFamily?.rawValue ?? "", String(word?.location ?? -1), String(word?.length ?? 0)]
+        let key = String(reflecting: content + styleNames + layout + variant) as NSString
         if let bitmap = cache.object(forKey: key) { return bitmap }
         let style = NSMutableParagraphStyle()
         switch caption.alignment ?? .center {
@@ -473,7 +496,8 @@ enum TitleArtwork {
         case .rounded: design = .rounded
         case .mono: design = .monospaced
         }
-        let font = base.fontDescriptor.withDesign(design).map { UIFont(descriptor: $0, size: size) } ?? base
+        let system = base.fontDescriptor.withDesign(design).map { UIFont(descriptor: $0, size: size) } ?? base
+        let font = caption.fontFamily?.font(size: size, weight: caption.weight ?? .semibold) ?? system
         let color: UIColor
         switch caption.palette ?? .white {
         case .white: color = .white
@@ -499,7 +523,10 @@ enum TitleArtwork {
             shadow.shadowOffset = glow ? .zero : CGSize(width: size * 0.06, height: size * 0.08)
             attributes[.shadow] = shadow
         }
-        let text = NSAttributedString(string: caption.text, attributes: attributes)
+        let text = NSMutableAttributedString(string: caption.text, attributes: attributes)
+        if let word, NSMaxRange(word.range) <= text.length {
+            text.addAttribute(.foregroundColor, value: UIColor(red: 0.79, green: 0.99, blue: 0.39, alpha: 1), range: word.range)
+        }
         let padding = canvas.width * 20 / 1080
         let top = padding * 0.2
         let maxWidth = canvas.width * 0.9
@@ -770,8 +797,12 @@ struct RenderPlan {
         for (index, clip) in project.primary.enumerated() {
             try Task.checkCancellation()
             let transition = project.crossfade(after: index)
-            let main = try await insert(clip, at: offset, length: clip.length, primary: true,
+            var main = try await insert(clip, at: offset, length: clip.length, primary: true,
                                         fadeIn: project.crossfade(after: index - 1), fadeOut: transition)
+            if index > 0 {
+                main.transitionIn = project.primary[index - 1].transitionMaterial ?? .dissolve
+                main.direction = project.primary[index - 1].transitionDirection ?? .left
+            }
             let end = offset + clip.length
             mainClips.append((main, offset, end))
             offset = end - transition
@@ -786,7 +817,8 @@ struct RenderPlan {
             guard let front = visible.last else { continue }
             let layers = visible.map { $0.0 } + overlays.filter { $0.1 <= midpoint && $0.2 > midpoint }.map { $0.0 }
             instructions.append(FrameInstruction(range: CMTimeRange(start: startTime, end: endTime), layers: layers,
-                captions: interactiveTitles ? [] : project.captions.filter { $0.placement != nil || $0.clipID == front.0.clip.id }, offset: front.1, comparison: comparison,
+                captions: interactiveTitles ? [] : project.captions.filter { $0.placement != nil || $0.clipID == front.0.clip.id },
+                effects: project.timelineEffects ?? [], offset: front.1, comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
                 cancellation: cancellation))
         }
@@ -794,7 +826,7 @@ struct RenderPlan {
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
         }
-        if !preview && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty,
+        if !preview && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
            let native = nativeInstructions(mainClips, project: project, composition: asset, size: video.renderSize) {
             video.customVideoCompositorClass = nil
             video.instructions = native
@@ -820,6 +852,7 @@ struct RenderPlan {
                   clip.zoom == 1, clip.x == 0, clip.y == 0, clip.opacity == 1, clip.motion?.isEmpty != false,
                   (clip.stabilizationStrength ?? 0) == 0, (clip.trackingStrength ?? 0) == 0,
                   clip.mask == nil, clip.chromaColor == nil, clip.isolatePerson != true,
+                  clip.colorPreset == nil, clip.videoEffect == nil,
                   (clip.look ?? .original) == .original, (clip.blend ?? .normal) == .normal,
                   (clip.exposure ?? 0) == 0, (clip.saturation ?? 1) == 1, (clip.contrast ?? 1) == 1 else { return nil }
             let oriented = CGRect(origin: .zero, size: layer.naturalSize).applying(layer.transform)
@@ -849,5 +882,142 @@ struct RenderPlan {
             return timelineTime(1 / Double(fps))
         }
         return CMTime(value: 1, timescale: CMTimeScale(project.fps))
+    }
+}
+
+enum MaterialRenderer {
+    static func color(_ preset: ColorPreset, strength: Double, image: CIImage) -> CIImage {
+        guard strength > 0 else { return image }
+        let t = preset.tone
+        let adjusted = image.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 1 + (t.saturation - 1) * strength,
+            kCIInputContrastKey: 1 + (t.contrast - 1) * strength,
+            kCIInputBrightnessKey: t.light * strength
+        ])
+        guard t.temperature != 0 || t.tint != 0 else { return adjusted }
+        return adjusted.applyingFilter("CITemperatureAndTint", parameters: [
+            "inputNeutral": CIVector(x: 6500, y: 0),
+            "inputTargetNeutral": CIVector(x: 6500 + t.temperature * strength, y: t.tint * strength)
+        ])
+    }
+
+    static func effect(_ effect: VideoEffect, strength: Double, image: CIImage, time: Double) -> CIImage {
+        guard strength > 0 else { return image }
+        let bounds = image.extent
+        let unit = max(0.25, min(bounds.width, bounds.height) / 720)
+        let center = CIVector(x: bounds.midX, y: bounds.midY)
+        let result: CIImage
+        switch effect {
+        case .bloom:
+            result = image.clampedToExtent().applyingFilter("CIBloom", parameters: ["inputRadius": 15 * unit, "inputIntensity": 1.15])
+        case .grain:
+            guard let noise = CIFilter(name: "CIRandomGenerator")?.outputImage else { return image }
+            let phase = (time * 24).rounded(.down).truncatingRemainder(dividingBy: 71)
+            let monochrome = noise.transformed(by: CGAffineTransform(translationX: phase * 19, y: phase * 13))
+                .cropped(to: bounds).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+            result = monochrome.applyingFilter("CISoftLightBlendMode", parameters: [kCIInputBackgroundImageKey: image])
+        case .vignette:
+            result = image.applyingFilter("CIVignette", parameters: ["inputIntensity": 2.2, "inputRadius": 1.4])
+        case .blur:
+            result = image.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: ["inputRadius": 11 * unit])
+        case .chromatic:
+            result = channels(image, distance: 8 * unit)
+        case .pixel:
+            result = image.applyingFilter("CIPixellate", parameters: ["inputScale": 24 * unit, "inputCenter": center])
+        case .glitch:
+            let distance = 10 + 12 * sin(time * 40)
+            let separated = channels(image, distance: distance * unit)
+            result = separated.applyingFilter("CILineScreen", parameters: ["inputWidth": 8 * unit, "inputSharpness": 0.9])
+        case .scanlines:
+            result = image.applyingFilter("CILineScreen", parameters: ["inputWidth": 5 * unit, "inputSharpness": 0.7])
+        case .edges:
+            let edges = image.applyingFilter("CIEdges", parameters: ["inputIntensity": 4])
+            result = edges.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: image])
+        case .poster:
+            result = image.applyingFilter("CIColorPosterize", parameters: ["inputLevels": 4])
+        case .prism:
+            result = image.applyingFilter("CIKaleidoscope", parameters: ["inputCount": 6, "inputCenter": center, "inputAngle": Double.pi / 8])
+        case .halftone:
+            result = image.applyingFilter("CICMYKHalftone", parameters: ["inputWidth": 8 * unit, "inputCenter": center])
+        }
+        let filtered = result.cropped(to: bounds)
+        return mix(image, filtered, strength).cropped(to: bounds)
+    }
+
+    private static func channels(_ image: CIImage, distance: CGFloat) -> CIImage {
+        func channel(_ key: String, _ amount: CGFloat) -> CIImage {
+            var parameters = [
+                "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+            ]
+            parameters[key] = key == "inputRVector" ? CIVector(x: 1, y: 0, z: 0, w: 0) : CIVector(x: 0, y: 0, z: 1, w: 0)
+            return image.clampedToExtent().transformed(by: CGAffineTransform(translationX: amount, y: 0))
+                .applyingFilter("CIColorMatrix", parameters: parameters).cropped(to: image.extent)
+        }
+        let green = image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+        ])
+        let red = channel("inputRVector", distance)
+        let blue = channel("inputBVector", -distance)
+        return red.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: green])
+            .applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: blue])
+    }
+
+    static func transition(_ style: CutTransition, direction: CutDirection, progress: Double,
+                           outgoing: CIImage, incoming: CIImage, canvas: CGRect) -> CIImage {
+        let p = min(1, max(0, progress))
+        let black = CIImage(color: .black).cropped(to: canvas)
+        let before = outgoing.cropped(to: canvas)
+        let after = incoming.composited(over: black).cropped(to: canvas)
+        let extent = direction.vertical ? canvas.height : canvas.width
+        let movement = direction.sign * extent
+        func shift(_ image: CIImage, _ distance: CGFloat) -> CIImage {
+            image.transformed(by: CGAffineTransform(translationX: direction.vertical ? 0 : distance,
+                                                    y: direction.vertical ? distance : 0))
+        }
+        switch style {
+        case .dissolve:
+            return mix(before, after, p)
+        case .dip, .flash:
+            let solid = style == .dip ? black : CIImage(color: .white).cropped(to: canvas)
+            return p < 0.5 ? mix(before, solid, p * 2) : mix(solid, after, (p - 0.5) * 2)
+        case .slide, .push:
+            let under = style == .push ? shift(before, movement * p).composited(over: black) : before
+            return shift(after, -movement * (1 - p)).composited(over: under).cropped(to: canvas)
+        case .zoom:
+            let scale = 1.22 - 0.22 * p
+            let zoomed = after.transformed(by: CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                                                                tx: canvas.midX * (1 - scale), ty: canvas.midY * (1 - scale)))
+            return mix(before, zoomed.cropped(to: canvas), p)
+        case .blur:
+            let radius = min(canvas.width, canvas.height) * 0.04 * sin(p * .pi)
+            return mix(before, after, p).clampedToExtent().applyingFilter("CIGaussianBlur", parameters: ["inputRadius": radius])
+                .cropped(to: canvas)
+        case .wipe, .split:
+            let length = extent * p
+            let origin: CGFloat = style == .split ? (extent - length) / 2 : direction.sign > 0 ? 0 : extent - length
+            let reveal = direction.vertical ? CGRect(x: canvas.minX, y: canvas.minY + origin, width: canvas.width, height: length)
+                : CGRect(x: canvas.minX + origin, y: canvas.minY, width: length, height: canvas.height)
+            return after.cropped(to: reveal).composited(over: before).cropped(to: canvas)
+        case .iris:
+            let radius = hypot(canvas.width, canvas.height) * p / 2
+            let gradient = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(x: canvas.midX, y: canvas.midY),
+                "inputRadius0": max(0, radius - 4), "inputRadius1": max(0.01, radius),
+                "inputColor0": CIColor.white, "inputColor1": CIColor.black
+            ])?.outputImage
+            guard let mask = gradient?.cropped(to: canvas) else { return mix(before, after, p) }
+            return after.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: before, kCIInputMaskImageKey: mask
+            ]).cropped(to: canvas)
+        }
+    }
+
+    private static func mix(_ first: CIImage, _ second: CIImage, _ amount: Double) -> CIImage {
+        first.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: second, kCIInputTimeKey: min(1, max(0, amount))
+        ])
     }
 }
