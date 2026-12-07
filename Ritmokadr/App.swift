@@ -35,6 +35,13 @@ struct RitmokadrApp: App {
         WindowGroup {
             ProjectsView(library: library)
                 .environmentObject(ExportSession.shared)
+                .task {
+                    #if DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("--export-smoke") {
+                        await ExportSmoke.run()
+                    }
+                    #endif
+                }
                 .preferredColorScheme(.dark)
                 .tint(accent)
                 .alert("Хранилище проектов", isPresented: Binding(
@@ -260,6 +267,9 @@ struct Editor: View {
     @State private var trackingTarget: Clip?
     @State private var analysisTask: Task<Void, Never>?
     @State private var subtitleExport: URL?
+    @State private var showingMaterials = false
+    @State private var speechStrength = 0.65
+    @State private var mediaTask: Task<Void, Never>?
 
     init(project: EditProject, library: Library) {
         _project = State(initialValue: project)
@@ -317,6 +327,7 @@ struct Editor: View {
                 analyze(clip, region: region)
             }
         }
+        .sheet(isPresented: $showingMaterials) { materialLibrary }
         .fullScreenCover(isPresented: $fullscreenPreview) {
             ZStack(alignment: .topTrailing) {
                 PlayerSurface(player: player).ignoresSafeArea().background(.black)
@@ -501,10 +512,60 @@ struct Editor: View {
             if let clip = active, clip.kind == .video { motionOptions(clip) }
             else { Text("Выберите видеоклип для анализа движения.").foregroundStyle(.secondary) }
         case .templates:
-            ForEach(EditTemplate.allCases, id: \.self) { template in
-                Button(template.rawValue) { edit { draft in template.apply(to: &draft) } }
-                    .disabled(project.primary.isEmpty)
-            }
+            Button("Открыть каталог материалов") { showingMaterials = true }
+            Button("Сохранить оформление проекта как шаблон") { library.storeTemplate(of: project) }
+                .disabled(project.primary.isEmpty)
+        }
+    }
+
+    private var materialLibrary: some View {
+        NavigationStack {
+            List {
+                Section("Шаблоны «Ритмокадра»") {
+                    ForEach(EditTemplate.allCases, id: \.self) { template in
+                        Button {
+                            edit { draft in template.apply(to: &draft) }
+                            showingMaterials = false
+                        } label: { Label(template.rawValue, systemImage: "rectangle.grid.1x2") }
+                            .disabled(project.primary.isEmpty)
+                    }
+                }
+                Section("Мои шаблоны") {
+                    Button("Сохранить оформление проекта") { library.storeTemplate(of: project) }
+                        .disabled(project.primary.isEmpty)
+                    ForEach(library.templates) { template in
+                        Button {
+                            edit { draft in template.apply(to: &draft) }
+                            showingMaterials = false
+                        } label: { Label(template.name, systemImage: "bookmark") }
+                            .disabled(project.primary.isEmpty)
+                            .swipeActions { Button("Удалить", role: .destructive) { library.removeTemplate(template.id) } }
+                    }
+                }
+                Section("Эффекты для выбранного клипа") {
+                    ForEach(ClipLook.allCases, id: \.self) { effect in
+                        Button(effect.rawValue) {
+                            guard let active else { return }
+                            set(active.id, \.look, Optional(effect))
+                            showingMaterials = false
+                            tool = .effects
+                        }.disabled(active == nil || active?.kind == .audio)
+                    }
+                }
+                Section("Стили выбранного титра") {
+                    ForEach(CaptionPreset.allCases, id: \.self) { preset in
+                        Button(preset.rawValue) {
+                            guard let caption else { return }
+                            edit { project in
+                                guard let index = project.captions.firstIndex(where: { $0.id == caption.id }) else { return }
+                                preset.apply(to: &project.captions[index])
+                            }
+                            showingMaterials = false
+                        }.disabled(caption == nil)
+                    }
+                }
+            }.navigationTitle("Материалы").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { showingMaterials = false } } }
         }
     }
 
@@ -608,6 +669,9 @@ struct Editor: View {
 
     @ViewBuilder private var statusPanel: some View {
         if let busy { ProgressView(busy).font(.caption).padding(6) }
+        if mediaTask != nil {
+            Button("Отменить обработку", role: .cancel) { mediaTask?.cancel() }.font(.caption).padding(.bottom, 5)
+        }
         if exported != nil && !showingExport {
             Button { showingExport = true } label: { Label("Готовое видео", systemImage: "checkmark.circle") }
                 .font(.caption.weight(.semibold)).padding(6)
@@ -812,9 +876,9 @@ struct Editor: View {
                                let offset = project.offset(of: clip.id), line.end > clip.sourceStart, line.start < clip.sourceEnd {
                                 Button { selectedCaption = line.id; selectedMarker = nil; selected = nil; tool = .text } label: {
                                     Text(line.text).font(.caption2).lineLimit(1).frame(
-                                        width: max(8, (min(line.end, clip.sourceEnd) - max(line.start, clip.sourceStart)) / clip.speed * scale),
+                                        width: max(8, (clip.elapsed(at: min(line.end, clip.sourceEnd)) - clip.elapsed(at: max(line.start, clip.sourceStart))) * scale),
                                         height: 24).background(.brown, in: RoundedRectangle(cornerRadius: 4))
-                                }.buttonStyle(.plain).offset(x: (offset + (max(line.start, clip.sourceStart) - clip.sourceStart) / clip.speed) * scale)
+                                }.buttonStyle(.plain).offset(x: (offset + clip.elapsed(at: max(line.start, clip.sourceStart))) * scale)
                             }
                         }
                     }.frame(height: 24)
@@ -979,6 +1043,10 @@ struct Editor: View {
                         Button("Стоп-кадр") { freezeFrame(clip) }.disabled(busy != nil)
                     }
                 }
+                if clip.kind == .video && tool == .edit {
+                    Button(clip.isReversed == true ? "Реверс ещё раз" : "Реверс · SDR") { reverse(clip) }
+                        .disabled(busy != nil)
+                }
                 if isMain && tool == .text {
                     Button("Английские субтитры") { transcribe(clip) }.disabled(clip.kind != .video || busy != nil)
                     Button("Добавить титр") {
@@ -1017,9 +1085,16 @@ struct Editor: View {
                 }
             }
             control("Скорость", clip.speed, 0.25...4) { set(clip.id, \.speed, $0) }
+            if clip.kind != .image { speedOptions(clip) }
         }
         if tool == .audio && clip.kind != .image {
             control("Громкость", clip.gain, 0...1) { set(clip.id, \.gain, $0) }
+            control("Сила очистки речи", speechStrength, 0.1...1) { speechStrength = $0 }
+            Button(clip.cleanAudioFile == nil ? "Очистить речь" : "Применить очистку снова") { cleanSpeech(clip) }
+                .disabled(busy != nil)
+            if clip.cleanAudioFile != nil {
+                Button("Вернуть исходный звук") { set(clip.id, \.cleanAudioFile, nil) }
+            }
         }
         if tool == .edit || (tool == .audio && clip.kind == .audio) {
             control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
@@ -1104,7 +1179,7 @@ struct Editor: View {
 
     private func voiceover(_ caption: Caption, clip: Clip) {
         guard let offset = project.offset(of: clip.id) else { return }
-        let position = offset + (max(caption.start, clip.sourceStart) - clip.sourceStart) / clip.speed
+        let position = offset + clip.elapsed(at: max(caption.start, clip.sourceStart))
         Task {
             await run("Синтез речи") {
                 let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
@@ -1118,6 +1193,106 @@ struct Editor: View {
                 selected = speech.id
                 selectedCaption = nil
                 tool = .audio
+            }
+        }
+    }
+
+    @ViewBuilder private func speedOptions(_ clip: Clip) -> some View {
+        Menu("Кривые скорости") {
+            Button("Равномерная скорость") { set(clip.id, \.speedCurve, nil) }
+            Button("Ускорение") { set(clip.id, \.speedCurve, Optional(SpeedCurve.ramp)) }
+            Button("Импульс") { set(clip.id, \.speedCurve, Optional(SpeedCurve.pulse)) }
+            Button("Замедление в центре") { set(clip.id, \.speedCurve, Optional(SpeedCurve.hold)) }
+        }
+        if let curve = clip.speedCurve {
+            control("Начало кривой", curve.start, 0.25...3) { value in
+                changeCurve(clip) { $0.start = value }
+            }
+            control("Середина кривой", curve.middle, 0.25...3) { value in
+                changeCurve(clip) { $0.middle = value }
+            }
+            control("Конец кривой", curve.end, 0.25...3) { value in
+                changeCurve(clip) { $0.end = value }
+            }
+        }
+    }
+
+    private func changeCurve(_ clip: Clip, _ modify: (inout SpeedCurve) -> Void) {
+        guard var curve = clips.first(where: { $0.id == clip.id })?.speedCurve else { return }
+        modify(&curve)
+        set(clip.id, \.speedCurve, Optional(curve))
+    }
+
+    private func cleanSpeech(_ clip: Clip) {
+        let strength = speechStrength
+        let source = library.media.appendingPathComponent(clip.file)
+        let file = UUID().uuidString + ".caf"
+        let output = library.media.appendingPathComponent(file)
+        startMediaProcessing("Очистка речи", output: output) {
+            try await Media.cleanSpeech(from: source, to: output, strength: strength)
+            try Task.checkCancellation()
+            guard clips.first(where: { $0.id == clip.id })?.file == clip.file else { throw CancellationError() }
+            set(clip.id, \.cleanAudioFile, Optional(file))
+            return clips.first(where: { $0.id == clip.id })?.cleanAudioFile == file
+        }
+    }
+
+    private func reverse(_ clip: Clip) {
+        let source = library.media.appendingPathComponent(clip.file)
+        let file = UUID().uuidString + ".mov"
+        let output = library.media.appendingPathComponent(file)
+        startMediaProcessing("Подготовка реверса", output: output) {
+            let duration = try await Media.reverseVideo(from: source, to: output)
+            try Task.checkCancellation()
+            guard clips.contains(clip) else { throw CancellationError() }
+            func mapped(_ time: Double) -> Double {
+                max(0, min(duration, duration * (1 - time / clip.sourceLength)))
+            }
+            var reversed = clip
+            reversed.file = file
+            reversed.sourceLength = duration
+            reversed.sourceStart = mapped(clip.sourceEnd)
+            reversed.sourceEnd = mapped(clip.sourceStart)
+            reversed.speedCurve = clip.speedCurve?.reversed()
+            reversed.isReversed = clip.isReversed != true
+            reversed.cleanAudioFile = nil
+            reversed.motion = clip.motion?.reversed().map {
+                var key = $0
+                key.sourceTime = mapped(key.sourceTime)
+                return key
+            }
+            reversed.stabilization = clip.stabilization?.reversed().map {
+                MotionSample(time: mapped($0.time), x: $0.x, y: $0.y)
+            }
+            reversed.tracking = clip.tracking?.reversed().map {
+                MotionSample(time: mapped($0.time), x: $0.x, y: $0.y)
+            }
+            edit { project in
+                if let index = project.primary.firstIndex(where: { $0.id == clip.id }) { project.primary[index] = reversed }
+                if let index = project.overlays.firstIndex(where: { $0.id == clip.id }) { project.overlays[index] = reversed }
+                for index in project.captions.indices where project.captions[index].clipID == clip.id {
+                    let start = project.captions[index].start
+                    project.captions[index].start = mapped(project.captions[index].end)
+                    project.captions[index].end = mapped(start)
+                }
+            }
+            return clips.first(where: { $0.id == clip.id })?.file == file
+        }
+    }
+
+    private func startMediaProcessing(_ title: String, output: URL, action: @escaping () async throws -> Bool) {
+        guard busy == nil else { return }
+        busy = title
+        mediaTask = Task {
+            var kept = false
+            defer {
+                if !kept { try? FileManager.default.removeItem(at: output) }
+                busy = nil
+                mediaTask = nil
+            }
+            do { kept = try await action() }
+            catch {
+                if !Task.isCancelled && !(error is CancellationError) { self.error = error.localizedDescription }
             }
         }
     }
@@ -1142,6 +1317,8 @@ struct Editor: View {
                 still.sourceStart = 0
                 still.sourceEnd = 2
                 still.speed = 1
+                still.speedCurve = nil
+                still.cleanAudioFile = nil
                 still.motion = nil
                 still.stabilization = nil
                 still.stabilizationStrength = nil
@@ -1299,7 +1476,7 @@ struct Editor: View {
 
     private func cursorSourceTime(_ clip: Clip) -> Double {
         let position = project.offset(of: clip.id) ?? clip.position
-        return min(clip.sourceEnd, max(clip.sourceStart, clip.sourceStart + (time - position) * clip.speed))
+        return clip.sourceTime(at: time - position)
     }
 
     private func storeMotion(_ clip: Clip, _ value: MotionKey) {

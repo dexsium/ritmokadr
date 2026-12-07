@@ -199,7 +199,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     guard var image = source else { continue }
                     let clip = layer.clip
                     let elapsed = compositionTime - layer.position
-                    let sourceTime = clip.sourceStart + elapsed * clip.speed
+                    let sourceTime = clip.sourceTime(at: elapsed)
                     let motion = clip.motion(at: sourceTime)
                     image = image.transformed(by: layer.transform)
                     image = image.transformed(by: CGAffineTransform(rotationAngle: clip.rotation * .pi / 180))
@@ -289,7 +289,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     }
                 }
                 if let clip = instruction.layers.last(where: \.primary)?.clip {
-                    let sourceTime = clip.sourceStart + localTime * clip.speed
+                    let sourceTime = clip.sourceTime(at: localTime)
                     let captions = instruction.captions.filter { $0.start <= sourceTime && sourceTime < $0.end }
                     for caption in captions {
                         if let title = self.title(caption, canvas: canvas) {
@@ -505,8 +505,8 @@ struct RenderPlan {
         let speech: [(Double, Double)] = project.duckMusic == true ? project.captions.compactMap { line in
             guard let clip = project.primary.first(where: { $0.id == line.clipID }), let offset = project.offset(of: clip.id),
                   line.end > clip.sourceStart, line.start < clip.sourceEnd else { return nil }
-            return (offset + (max(line.start, clip.sourceStart) - clip.sourceStart) / clip.speed,
-                    offset + (min(line.end, clip.sourceEnd) - clip.sourceStart) / clip.speed)
+            return (offset + clip.elapsed(at: max(line.start, clip.sourceStart)),
+                    offset + clip.elapsed(at: min(line.end, clip.sourceEnd)))
         } : []
         func insert(_ clip: Clip, at position: Double, length: Double, primary: Bool,
                     fadeIn: Double = 0, fadeOut: Double = 0) async throws -> FrameLayer {
@@ -534,8 +534,24 @@ struct RenderPlan {
             }
             let source = AVURLAsset(url: url)
             let start = timelineTime(position)
-            let target = timelineTime(length)
-            let range = CMTimeRange(start: timelineTime(clip.sourceStart), duration: timelineTime(length * clip.speed))
+            let sourceEnd = clip.sourceTime(at: length)
+            func place(_ input: AVAssetTrack, in track: AVMutableCompositionTrack) async throws -> Bool {
+                let limits = try await input.load(.timeRange)
+                var placed = false
+                for segment in clip.speedSegments where segment.start < sourceEnd {
+                    let span = CMTimeRange(start: timelineTime(segment.start), end: timelineTime(min(sourceEnd, segment.end)))
+                    let available = span.intersection(limits)
+                    guard available.duration > .zero else { continue }
+                    let segmentStart = timelineTime(position + clip.elapsed(at: available.start.seconds))
+                    let segmentEnd = timelineTime(position + clip.elapsed(at: available.end.seconds))
+                    guard segmentEnd > segmentStart else { continue }
+                    try track.insertTimeRange(available, of: input, at: segmentStart)
+                    track.scaleTimeRange(CMTimeRange(start: segmentStart, duration: available.duration),
+                                         toDuration: CMTimeSubtract(segmentEnd, segmentStart))
+                    placed = true
+                }
+                return placed
+            }
             var videoID: CMPersistentTrackID?
             var transform = CGAffineTransform.identity
             if clip.kind == .video {
@@ -543,20 +559,14 @@ struct RenderPlan {
                       let track = asset.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                     throw EditError.message("В «\(clip.name)» отсутствует видеодорожка.")
                 }
-                try track.insertTimeRange(range, of: input, at: start)
-                track.scaleTimeRange(CMTimeRange(start: start, duration: range.duration), toDuration: target)
+                guard try await place(input, in: track) else { throw EditError.message("Выбранный отрезок видео недоступен.") }
                 videoID = track.trackID
                 transform = try await input.load(.preferredTransform)
             }
-            if (primary || clip.kind == .audio), let input = try await source.loadTracks(withMediaType: .audio).first,
+            let audioSource = clip.cleanAudioFile.map { AVURLAsset(url: media.appendingPathComponent($0)) } ?? source
+            if (primary || clip.kind == .audio), let input = try await audioSource.loadTracks(withMediaType: .audio).first,
                let track = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                let available = range.intersection(try await input.load(.timeRange))
-                if available.duration > .zero {
-                    let delay = CMTimeSubtract(available.start, range.start).seconds / clip.speed
-                    let audioStart = timelineTime(position + delay)
-                    try track.insertTimeRange(available, of: input, at: audioStart)
-                    track.scaleTimeRange(CMTimeRange(start: audioStart, duration: available.duration),
-                                         toDuration: timelineTime(available.duration.seconds / clip.speed))
+                if try await place(input, in: track) {
                     let mix = AVMutableAudioMixInputParameters(track: track)
                     mix.audioTimePitchAlgorithm = .spectral
                     let volume = Float(clip.gain)

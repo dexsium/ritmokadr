@@ -225,6 +225,181 @@ enum MotionAnalysis {
 }
 
 enum Media {
+    static func cleanSpeech(from source: URL, to output: URL, strength: Double) async throws {
+        try await withAudio(from: source) { audio in
+            let input = try AVAudioFile(forReading: audio, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let format = input.processingFormat
+            let writer = try AVAudioFile(forWriting: output, settings: format.settings,
+                                         commonFormat: .pcmFormatFloat32, interleaved: false)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else {
+                throw EditError.message("Не удалось создать аудиобуфер.")
+            }
+            let rate = Float(format.sampleRate)
+            let count = Int(format.channelCount)
+            let amount = Float(strength)
+            let highPass = exp(-2 * Float.pi * 85 / rate)
+            let envelopeAttack = exp(-1 / (0.008 * rate))
+            let envelopeRelease = exp(-1 / (0.12 * rate))
+            var oldInput = [Float](repeating: 0, count: count)
+            var oldOutput = oldInput
+            var envelope: Float = 0
+            var gain: Float = 1
+            while input.framePosition < input.length {
+                try Task.checkCancellation()
+                try input.read(into: buffer)
+                guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { break }
+                for index in 0..<Int(buffer.frameLength) {
+                    var peak: Float = 0
+                    for channel in 0..<count {
+                        let raw = channels[channel][index]
+                        let filtered = highPass * (oldOutput[channel] + raw - oldInput[channel])
+                        oldInput[channel] = raw
+                        oldOutput[channel] = filtered
+                        channels[channel][index] = raw * (1 - amount) + filtered * amount
+                        peak = max(peak, abs(filtered))
+                    }
+                    let coefficient = peak > envelope ? envelopeAttack : envelopeRelease
+                    envelope = coefficient * envelope + (1 - coefficient) * peak
+                    let threshold = 0.008 + 0.026 * amount
+                    let target = 1 - amount * 0.82 * max(0, 1 - envelope / threshold)
+                    gain += (target - gain) * 0.004
+                    for channel in 0..<count { channels[channel][index] *= gain }
+                }
+                try writer.write(from: buffer)
+            }
+            guard writer.framePosition > 0 else { throw EditError.message("В исходнике нет звука для очистки.") }
+        }
+    }
+
+    static func reverseVideo(from source: URL, to output: URL) async throws -> Double {
+        let asset = AVURLAsset(url: source)
+        guard let video = try await asset.loadTracks(withMediaType: .video).first else {
+            throw EditError.message("В исходнике нет видеодорожки.")
+        }
+        let dimensions = try await video.load(.naturalSize)
+        let orientation = try await video.load(.preferredTransform)
+        let oriented = CGRect(origin: .zero, size: dimensions).applying(orientation)
+        let width = max(2, Int(abs(oriented.width)) / 2 * 2)
+        let height = max(2, Int(abs(oriented.height)) / 2 * 2)
+        let videoRange = try await video.load(.timeRange)
+        let duration = videoRange.duration.seconds
+        let nominal = try await video.load(.nominalFrameRate)
+        let fps = nominal >= 10 && nominal <= 60 ? Double(nominal) : 30
+        let frames = max(1, Int((duration * fps).rounded()))
+        let work = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let reversedVideo = work.appendingPathComponent("reverse.mov")
+        let writer = try AVAssetWriter(outputURL: reversedVideo, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(8_000_000, width * height * 8)]
+        ])
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: settings)
+        guard writer.canAdd(input) else { throw EditError.message("Кодировщик реверса недоступен.") }
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? EditError.message("Не удалось запустить реверс.") }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
+        writer.startSession(atSourceTime: .zero)
+        guard let pool = adaptor.pixelBufferPool else { throw EditError.message("Не удалось создать буфер кадров.") }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = timelineTime(0.06)
+        generator.requestedTimeToleranceAfter = timelineTime(0.02)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let color = CGColorSpace(name: CGColorSpace.itur_709)
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let first = videoRange.start.seconds
+        for frame in 0..<frames {
+            try Task.checkCancellation()
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? EditError.message("Запись реверса остановлена.") }
+                try await Task.sleep(nanoseconds: 4_000_000)
+            }
+            let sourceTime = first + max(0, duration - (Double(frame) + 0.65) * duration / Double(frames))
+            let image = try await generator.image(at: timelineTime(sourceTime)).image
+            try autoreleasepool {
+                var buffer: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
+                guard let buffer else { throw EditError.message("Не удалось подготовить кадр.") }
+                let picture = CIImage(cgImage: image).transformed(by: CGAffineTransform(
+                    scaleX: Double(width) / Double(image.width), y: Double(height) / Double(image.height)
+                ))
+                context.render(picture, to: buffer, bounds: bounds, colorSpace: color)
+                guard adaptor.append(buffer, withPresentationTime: timelineTime(Double(frame) * duration / Double(frames))) else {
+                    throw writer.error ?? EditError.message("Не удалось записать кадр реверса.")
+                }
+            }
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: timelineTime(duration))
+        await writer.finishWriting()
+        try Task.checkCancellation()
+        guard writer.status == .completed else { throw writer.error ?? EditError.message("Реверс не завершён.") }
+        if (try await asset.loadTracks(withMediaType: .audio)).isEmpty {
+            try FileManager.default.moveItem(at: reversedVideo, to: output)
+            return duration
+        }
+        let audioURL = work.appendingPathComponent("reverse.caf")
+        try await withAudio(from: source) { url in try reverseAudio(from: url, to: audioURL) }
+        let composition = AVMutableComposition()
+        for (url, kind) in [(reversedVideo, AVMediaType.video), (audioURL, AVMediaType.audio)] {
+            let part = AVURLAsset(url: url)
+            guard let sourceTrack = try await part.loadTracks(withMediaType: kind).first,
+                  let target = composition.addMutableTrack(withMediaType: kind, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw EditError.message("Не удалось приложить звук к реверсу.")
+            }
+            let trackRange = try await sourceTrack.load(.timeRange)
+            try target.insertTimeRange(CMTimeRange(start: trackRange.start, duration: min(trackRange.duration, timelineTime(duration))),
+                                        of: sourceTrack, at: .zero)
+        }
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw EditError.message("Не удалось собрать реверс.")
+        }
+        session.outputURL = output
+        session.outputFileType = .mov
+        await session.export()
+        try Task.checkCancellation()
+        guard session.status == .completed else { throw session.error ?? EditError.message("Не удалось сохранить реверс.") }
+        return duration
+    }
+
+    private static func reverseAudio(from source: URL, to output: URL) throws {
+        let reader = try AVAudioFile(forReading: source, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let format = reader.processingFormat
+        let writer = try AVAudioFile(forWriting: output, settings: format.settings,
+                                     commonFormat: .pcmFormatFloat32, interleaved: false)
+        let capacity = 8192
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(capacity)) else {
+            throw EditError.message("Не удалось создать аудиобуфер реверса.")
+        }
+        var end = reader.length
+        while end > 0 {
+            try Task.checkCancellation()
+            let start = max(0, end - AVAudioFramePosition(capacity))
+            reader.framePosition = start
+            try reader.read(into: buffer, frameCount: AVAudioFrameCount(end - start))
+            guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { break }
+            for channel in 0..<Int(format.channelCount) {
+                let pointer = channels[channel]
+                let size = Int(buffer.frameLength)
+                for index in 0..<(size / 2) {
+                    let opposite = size - 1 - index
+                    let sample = pointer[index]
+                    pointer[index] = pointer[opposite]
+                    pointer[opposite] = sample
+                }
+            }
+            try writer.write(from: buffer)
+            end = start
+        }
+    }
+
     @MainActor
     static func voiceover(_ text: String, to url: URL) async throws {
         let utterance = AVSpeechUtterance(string: text)
@@ -303,14 +478,14 @@ enum Media {
         let rate = file.processingFormat.sampleRate
         guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1024) else { return [] }
         file.framePosition = min(file.length, AVAudioFramePosition(clip.sourceStart * rate))
-        let end = min(file.length, AVAudioFramePosition(min(clip.sourceEnd, clip.sourceStart + limit * clip.speed) * rate))
+        let end = min(file.length, AVAudioFramePosition(clip.sourceTime(at: limit) * rate))
         var baseline: Float = 0
         var previous: Float = 0
         var last = -1.0
         var markers: [Marker] = []
         while file.framePosition < end {
             try Task.checkCancellation()
-            let time = (Double(file.framePosition) / rate - clip.sourceStart) / clip.speed + clip.position
+            let time = clip.elapsed(at: Double(file.framePosition) / rate) + clip.position
             try file.read(into: buffer, frameCount: AVAudioFrameCount(min(end - file.framePosition, 1024)))
             guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { break }
             var energy: Float = 0
@@ -582,3 +757,137 @@ enum Exporter {
         }
     }
 }
+
+#if DEBUG
+enum ExportSmoke {
+    static func run() async {
+        let report = URL.documentsDirectory.appendingPathComponent("ExportSmoke.txt")
+        let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let source = folder.appendingPathComponent("source.mov")
+            try await fixtureVideo(to: source)
+            let reverse = folder.appendingPathComponent("reverse.mov")
+            let duration = try await Media.reverseVideo(from: source, to: reverse)
+            let clip = Clip(file: "reverse.mov", name: "Synthetic reverse", kind: .video, sourceLength: duration, sourceEnd: duration)
+            let first = try await MotionAnalysis.image(clip, url: reverse, at: 0.1)
+            let last = try await MotionAnalysis.image(clip, url: reverse, at: 0.9)
+            let firstPixel = pixel(first)
+            let lastPixel = pixel(last)
+            try require(firstPixel[2] > firstPixel[0] + 45 && lastPixel[0] > lastPixel[2] + 45,
+                        "Reverse did not swap the blue and red sections")
+
+            let audio = folder.appendingPathComponent("original.caf")
+            try fixtureAudio(to: audio)
+            let cleaned = folder.appendingPathComponent("clean.caf")
+            try await Media.cleanSpeech(from: audio, to: cleaned, strength: 1)
+            let dry = try rms(audio)
+            let wet = try rms(cleaned)
+            try require(wet < dry * 0.75 && wet > 0.00005, "Cleanup did not reduce the synthetic rumble")
+
+            var project = EditProject()
+            project.canvas = .landscape
+            project.exportBitrate = 3
+            var ramped = clip
+            ramped.speedCurve = .ramp
+            let time = ramped.elapsed(at: 0.43)
+            try require(abs(ramped.sourceTime(at: time) - 0.43) < 0.001, "Speed-curve round trip failed")
+            project.primary = [ramped]
+            var sound = Clip(file: "original.caf", name: "Synthetic speech", kind: .audio, sourceLength: 1, sourceEnd: 1)
+            sound.cleanAudioFile = "clean.caf"
+            project.audio = [sound]
+            SavedTemplate(id: UUID(), name: "Mono", canvas: .landscape, look: .mono,
+                          intensity: 1, transition: 0).apply(to: &project)
+            let plan = try await RenderPlan.make(project, media: folder, profile: .compact, backgroundSafe: true)
+            let output = folder.appendingPathComponent("example.mp4")
+            try await Exporter.write(plan, to: output) { _ in }
+            let exported = AVURLAsset(url: output)
+            let actualDuration = try await exported.load(.duration).seconds
+            try require(abs(actualDuration - project.duration) < 0.08, "Speed curve was not reflected in export duration")
+            let outputVideo = try await exported.loadTracks(withMediaType: .video)
+            let outputAudio = try await exported.loadTracks(withMediaType: .audio)
+            try require(!outputVideo.isEmpty && !outputAudio.isEmpty, "Export is missing video or audio")
+            let frame = try await MotionAnalysis.image(clip, url: output, at: 0.15)
+            let gray = pixel(frame)
+            try require(gray.max()! - gray.min()! < 18 && gray.max()! > 5, "Effect preset was not rendered into the MP4")
+            let result = "PASS: reverse frame order, speech filtering, speed mapping and duration, catalog effect, MP4 video and audio."
+            try result.write(to: report, atomically: true, encoding: .utf8)
+        } catch {
+            try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func require(_ condition: Bool, _ message: String) throws {
+        if !condition { throw EditError.message(message) }
+    }
+
+    private static func pixel(_ image: CGImage) -> [Int] {
+        var buffer = [UInt8](repeating: 0, count: 4)
+        buffer.withUnsafeMutableBytes { raw in
+            guard let context = CGContext(data: raw.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        return buffer.prefix(3).map(Int.init)
+    }
+
+    private static func rms(_ file: URL) throws -> Float {
+        let audio = try AVAudioFile(forReading: file)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 48000) else {
+            throw EditError.message("Unable to allocate the test PCM buffer")
+        }
+        try audio.read(into: buffer)
+        guard let samples = buffer.floatChannelData?.pointee, buffer.frameLength > 0 else {
+            throw EditError.message("Empty audio output")
+        }
+        return sqrt((0..<Int(buffer.frameLength)).reduce(Float(0)) { $0 + samples[$1] * samples[$1] } / Float(buffer.frameLength))
+    }
+
+    private static func fixtureAudio(to url: URL) throws {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000),
+              let channel = buffer.floatChannelData?.pointee else { throw EditError.message("Audio fixture unavailable") }
+        buffer.frameLength = 48000
+        for index in 0..<48000 { channel[index] = sin(Float(index) / 48_000 * 2 * .pi * 30) * 0.02 }
+        let writer = try AVAudioFile(forWriting: url, settings: format.settings)
+        try writer.write(from: buffer)
+    }
+
+    private static func fixtureVideo(to url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 90
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 160, kCVPixelBufferHeightKey as String: 90
+        ])
+        try require(writer.canAdd(input), "No test video encoder")
+        writer.add(input)
+        try require(writer.startWriting(), "Cannot start fixture writer")
+        writer.startSession(atSourceTime: .zero)
+        guard let pool = adaptor.pixelBufferPool else { throw EditError.message("No test pixel pool") }
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        for index in 0..<24 {
+            while !input.isReadyForMoreMediaData {
+                try require(writer.status == .writing, "Fixture writer stopped")
+                try await Task.sleep(nanoseconds: 4_000_000)
+            }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
+            guard let buffer else { throw EditError.message("No test pixel buffer") }
+            let color = index < 12 ? CIColor(red: 0.85, green: 0.15, blue: 0.10)
+                                   : CIColor(red: 0.10, green: 0.15, blue: 0.85)
+            let frame = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 160, height: 90))
+            context.render(frame, to: buffer)
+            try require(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 24)), "Fixture append failed")
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: timelineTime(1))
+        await writer.finishWriting()
+        try require(writer.status == .completed, "Fixture did not encode")
+    }
+}
+#endif

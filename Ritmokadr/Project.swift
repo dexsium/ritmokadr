@@ -60,6 +60,31 @@ struct MotionSample: Codable, Equatable {
     var y: Double
 }
 
+struct SpeedCurve: Codable, Equatable {
+    var start: Double
+    var middle: Double
+    var end: Double
+
+    static let ramp = SpeedCurve(start: 0.6, middle: 1, end: 2)
+    static let pulse = SpeedCurve(start: 0.8, middle: 2.4, end: 0.8)
+    static let hold = SpeedCurve(start: 1.65, middle: 0.45, end: 1.65)
+
+    func multiplier(at fraction: Double) -> Double {
+        fraction <= 0.5
+            ? start + (middle - start) * fraction * 2
+            : middle + (end - middle) * (fraction - 0.5) * 2
+    }
+
+    func reversed() -> Self { Self(start: end, middle: middle, end: start) }
+}
+
+struct SpeedSegment {
+    let start: Double
+    let end: Double
+    let rate: Double
+    var duration: Double { (end - start) / rate }
+}
+
 enum EditTemplate: String, Codable, CaseIterable {
     case portrait = "Портретная история", square = "Квадратный коллаж", cinema = "Кинохроника"
 
@@ -83,6 +108,23 @@ enum EditTemplate: String, Codable, CaseIterable {
     }
 }
 
+struct SavedTemplate: Codable, Identifiable {
+    let id: UUID
+    let name: String
+    let canvas: Canvas
+    let look: ClipLook
+    let intensity: Double
+    let transition: Double
+
+    func apply(to project: inout EditProject) {
+        project.canvas = canvas
+        for index in project.primary.indices {
+            project.primary[index].look = look
+            project.primary[index].lookStrength = intensity
+            project.primary[index].transition = transition
+        }
+    }
+}
 // 240,000 ticks represent whole frames at all four supported export rates.
 let timelineScale: CMTimeScale = 240_000
 func timelineTime(_ seconds: Double) -> CMTime {
@@ -99,6 +141,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var sourceEnd: Double
     var position = 0.0
     var speed = 1.0
+    var speedCurve: SpeedCurve?
     var gain = 1.0
     var fade = 0.0
     var transition: Double?
@@ -122,11 +165,43 @@ struct Clip: Identifiable, Codable, Equatable {
     var tracking: [MotionSample]?
     var stabilizationStrength: Double?
     var trackingStrength: Double?
+    var cleanAudioFile: String?
+    var isReversed: Bool?
     var aiStrength: Double?
     var sourceFPS: Float?
     var isDialogue: Bool?
     var motion: [MotionKey]?
-    var length: Double { (sourceEnd - sourceStart) / speed }
+    var speedSegments: [SpeedSegment] {
+        guard sourceLength > 0, let speedCurve else {
+            return [SpeedSegment(start: sourceStart, end: sourceEnd, rate: speed)]
+        }
+        let count = 16
+        let cuts = (1..<count).map { sourceLength * Double($0) / Double(count) }
+            .filter { $0 > sourceStart && $0 < sourceEnd }
+        let points = [sourceStart] + cuts + [sourceEnd]
+        return zip(points, points.dropFirst()).map { start, end in
+            let cell = floor((start + end) * Double(count) / (2 * sourceLength))
+            let rate = speed * speedCurve.multiplier(at: (cell + 0.5) / Double(count))
+            return SpeedSegment(start: start, end: end, rate: max(0.125, min(8, rate)))
+        }
+    }
+
+    var length: Double { speedSegments.reduce(0) { $0 + $1.duration } }
+
+    func elapsed(at sourceTime: Double) -> Double {
+        speedSegments.reduce(0) { elapsed, segment in
+            elapsed + max(0, min(sourceTime, segment.end) - segment.start) / segment.rate
+        }
+    }
+
+    func sourceTime(at elapsed: Double) -> Double {
+        var remaining = max(0, elapsed)
+        for segment in speedSegments {
+            if remaining <= segment.duration { return min(segment.end, segment.start + remaining * segment.rate) }
+            remaining -= segment.duration
+        }
+        return sourceEnd
+    }
 
     func correction(_ samples: [MotionSample]?, at time: Double) -> CGPoint {
         guard let samples, let first = samples.first, let last = samples.last else { return .zero }
@@ -252,8 +327,7 @@ struct EditProject: Identifiable, Codable, Equatable {
             let start = max(caption.start, clip.sourceStart)
             let end = min(caption.end, clip.sourceEnd)
             guard end > start else { return nil }
-            return (offset + (start - clip.sourceStart) / clip.speed,
-                    offset + (end - clip.sourceStart) / clip.speed, caption.text)
+            return (offset + clip.elapsed(at: start), offset + clip.elapsed(at: end), caption.text)
         }.sorted { $0.0 < $1.0 }
         func timestamp(_ seconds: Double) -> String {
             let milliseconds = Int((seconds * 1000).rounded())
@@ -268,7 +342,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     mutating func split(_ id: UUID, at time: Double) {
         guard let i = primary.firstIndex(where: { $0.id == id }),
               let offset = offset(of: id) else { return }
-        let cut = primary[i].sourceStart + (time - offset) * primary[i].speed
+        let cut = primary[i].sourceTime(at: time - offset)
         guard cut - primary[i].sourceStart >= 0.04, primary[i].sourceEnd - cut >= 0.04 else { return }
         var right = primary[i]
         right.id = UUID()
@@ -298,6 +372,7 @@ struct EditProject: Identifiable, Codable, Equatable {
 final class Library: ObservableObject {
     @Published private(set) var projects: [EditProject] = []
     @Published var error: String?
+    @Published private(set) var templates: [SavedTemplate] = []
     let root: URL
     let media: URL
 
@@ -307,7 +382,7 @@ final class Library: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
             for url in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-            where url.pathExtension == "json" {
+            where url.pathExtension == "json" && url.lastPathComponent != "templates.json" {
                 do {
                     projects.append(try JSONDecoder().decode(EditProject.self, from: Data(contentsOf: url)))
                 } catch {
@@ -315,6 +390,28 @@ final class Library: ObservableObject {
                 }
             }
             projects.sort { $0.modified > $1.modified }
+            if FileManager.default.fileExists(atPath: templateURL.path) {
+                templates = try JSONDecoder().decode([SavedTemplate].self, from: Data(contentsOf: templateURL))
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private var templateURL: URL { root.appendingPathComponent("templates.json") }
+
+    func storeTemplate(of project: EditProject) {
+        guard let clip = project.primary.first else { return }
+        let template = SavedTemplate(id: UUID(), name: project.name, canvas: project.canvas,
+                                     look: clip.look ?? .original, intensity: clip.lookStrength ?? 0.65,
+                                     transition: clip.transition ?? 0)
+        storeTemplates(templates + [template])
+    }
+
+    func removeTemplate(_ id: UUID) { storeTemplates(templates.filter { $0.id != id }) }
+
+    private func storeTemplates(_ values: [SavedTemplate]) {
+        do {
+            try JSONEncoder().encode(values).write(to: templateURL, options: .atomic)
+            templates = values
         } catch { self.error = error.localizedDescription }
     }
 
