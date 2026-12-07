@@ -262,11 +262,18 @@ struct Clip: Identifiable, Codable, Equatable {
             let window = speedCurve.sourceWindow
             let startTime = window?.first ?? 0
             let span = max(0.001, (window?.last ?? sourceLength) - startTime)
-            let fractions = zip(knots, knots.dropFirst()).flatMap { left, right in
-                (0..<6).map { left.time + (right.time - left.time) * Double($0) / 6 }
-            } + [1]
-            let cuts = fractions.map { startTime + span * $0 }.filter { $0 > sourceStart && $0 < sourceEnd }
-            let times = [sourceStart] + cuts + [sourceEnd]
+            var times = [sourceStart]
+            for (left, right) in zip(knots, knots.dropFirst()) {
+                let interval = (right.time - left.time) / 6
+                for step in 0..<6 {
+                    let fraction = left.time + interval * Double(step)
+                    let cut = startTime + span * fraction
+                    if cut > sourceStart + 0.000001 && cut < sourceEnd - 0.000001 { times.append(cut) }
+                }
+            }
+            let windowEnd = startTime + span
+            if windowEnd > sourceStart + 0.000001 && windowEnd < sourceEnd - 0.000001 { times.append(windowEnd) }
+            times.append(sourceEnd)
             return zip(times, times.dropFirst()).map { start, end in
                 let fraction = ((start + end) / 2 - startTime) / span
                 return SpeedSegment(start: start, end: end, rate: max(0.125, min(8, speed * speedCurve.multiplier(at: fraction))))
