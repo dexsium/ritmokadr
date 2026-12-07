@@ -1170,7 +1170,20 @@ struct Editor: View {
             control("Размер", line.size, 24...110) { captionEdit(line.id, \.size, $0) }
             control("Обводка", line.outline, 0...10) { captionEdit(line.id, \.outline, $0) }
             control("Высота", line.height, 0.02...0.9) { captionEdit(line.id, \.height, $0) }
-            Toggle("Шрифт с засечками", isOn: Binding(get: { line.serif }, set: { captionEdit(line.id, \.serif, $0) }))
+            Picker("Шрифт", selection: Binding(get: { line.typeface ?? (line.serif ? .serif : .system) },
+                                               set: { captionEdit(line.id, \.typeface, Optional($0)) })) {
+                ForEach(CaptionTypeface.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Menu("Стили титров") {
+                ForEach(CaptionPreset.allCases, id: \.self) { preset in
+                    Button(preset.rawValue) {
+                        edit { draft in
+                            guard let index = draft.captions.firstIndex(where: { $0.id == line.id }) else { return }
+                            preset.apply(to: &draft.captions[index])
+                        }
+                    }
+                }
+            }
             Picker("Цвет текста", selection: Binding(get: { line.palette ?? .white }, set: { captionEdit(line.id, \.palette, Optional($0)) })) {
                 ForEach(CaptionColor.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }

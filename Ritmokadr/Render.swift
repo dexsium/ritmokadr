@@ -398,9 +398,14 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         case .bold: weight = .bold
         }
         let base = UIFont.systemFont(ofSize: size, weight: weight)
-        let font = caption.serif
-            ? base.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: size) } ?? base
-            : base
+        let design: UIFontDescriptor.SystemDesign
+        switch caption.typeface ?? (caption.serif ? .serif : .system) {
+        case .system: design = .default
+        case .serif: design = .serif
+        case .rounded: design = .rounded
+        case .mono: design = .monospaced
+        }
+        let font = base.fontDescriptor.withDesign(design).map { UIFont(descriptor: $0, size: size) } ?? base
         let color: UIColor
         switch caption.palette ?? .white {
         case .white: color = .white

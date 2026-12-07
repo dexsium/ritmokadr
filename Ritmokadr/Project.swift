@@ -167,6 +167,33 @@ struct Caption: Identifiable, Codable, Equatable {
     var weight: CaptionWeight?
     var backdrop: Bool?
     var alignment: CaptionAlignment?
+    var typeface: CaptionTypeface?
+}
+
+enum CaptionTypeface: String, Codable, CaseIterable {
+    case system = "Системный", serif = "С засечками", rounded = "Скруглённый", mono = "Моноширинный"
+}
+
+enum CaptionPreset: String, CaseIterable {
+    case clean = "Чистый", editorial = "Редакционный", contrast = "Контрастный", note = "Заметка"
+
+    func apply(to caption: inout Caption) {
+        caption.alignment = .center
+        switch self {
+        case .clean:
+            caption.typeface = .system; caption.palette = .white; caption.backdrop = false
+            caption.weight = .semibold; caption.outline = 4
+        case .editorial:
+            caption.typeface = .serif; caption.palette = .white; caption.backdrop = false
+            caption.weight = .regular; caption.outline = 2
+        case .contrast:
+            caption.typeface = .rounded; caption.palette = .lime; caption.backdrop = true
+            caption.weight = .bold; caption.outline = 2
+        case .note:
+            caption.typeface = .mono; caption.palette = .yellow; caption.backdrop = true
+            caption.weight = .regular; caption.outline = 0
+        }
+    }
 }
 
 enum CaptionColor: String, Codable, CaseIterable {
