@@ -511,7 +511,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     }
 
     var timelineDuration: Double {
-        primary.isEmpty ? (audio.map { $0.position + $0.length }.max() ?? 0) : duration
+        max(duration, audio.map { $0.position + $0.length }.max() ?? 0)
     }
 
     mutating func addImportedVisual(_ clip: Clip, overlay: Bool) {

@@ -1751,6 +1751,8 @@ struct Editor: View {
             if project.primary.isEmpty {
                 ContentUnavailableView("Добавьте видео или фото", systemImage: "film",
                                        description: Text("Выберите материалы в нижней панели."))
+            } else if time >= project.duration && project.timelineDuration > project.duration {
+                Color.black.accessibilityLabel("В этой части таймлайна есть только звук")
             } else {
                 previewCanvas
                 if compare {
@@ -2427,7 +2429,7 @@ struct Editor: View {
                     if selected {
                         timelineHandles(id: clip.id, range: visibleRange, height: 45,
                                         label: clip.kind == .audio ? "звука" : "клипа", tap: select) { leading, delta in
-                            let limit = sequential || project.primary.isEmpty ? nil : project.duration
+                            let limit = sequential || clip.kind == .audio || project.primary.isEmpty ? nil : project.duration
                             let updated = clip.trimming(leading: leading, by: delta, position: position,
                                                         sequential: sequential, visibleEnd: limit).clip
                             edit { draft in
@@ -2445,7 +2447,8 @@ struct Editor: View {
             .dropDestination(for: String.self) { items, location in
                 guard !sequential, let payload = items.first, let id = UUID(uuidString: payload),
                       clips.contains(where: { $0.id == id }) else { return false }
-                let position = min(max(0, project.duration - 0.04), max(0, snapped(location.x / scale, includeCursor: true)))
+                let limit = clips.contains(where: { $0.id == id && $0.kind == .audio }) ? project.timelineDuration : project.duration
+                let position = min(max(0, limit - 0.04), max(0, snapped(location.x / scale, includeCursor: true)))
                 set(id, \.position, position)
                 selected = id
                 return true
@@ -2508,13 +2511,13 @@ struct Editor: View {
     private func mediaRangeWhileDragging(_ clip: Clip, range: ClosedRange<Double>,
                                          position: Double, sequential: Bool) -> ClosedRange<Double> {
         guard let trim = timelineTrim, trim.id == clip.id else { return range }
-        let limit = sequential || project.primary.isEmpty ? nil : project.duration
+        let limit = sequential || clip.kind == .audio || project.primary.isEmpty ? nil : project.duration
         let preview = clip.trimming(leading: trim.leading, by: trim.translation / scale + timelineTrimTravel,
                                     position: position, sequential: sequential, visibleEnd: limit)
         if sequential && trim.leading {
             return preview.range.lowerBound...(preview.range.lowerBound + preview.clip.length)
         }
-        let end = sequential || project.primary.isEmpty ? preview.range.upperBound : min(project.duration, preview.range.upperBound)
+        let end = sequential || clip.kind == .audio || project.primary.isEmpty ? preview.range.upperBound : min(project.duration, preview.range.upperBound)
         return min(preview.range.lowerBound, end)...end
     }
 

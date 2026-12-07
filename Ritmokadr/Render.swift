@@ -937,6 +937,13 @@ struct RenderPlan {
                 profile: profile, color: color, projectSize: project.canvas.size, backgroundSafe: backgroundSafe,
                 forceSoftware: forceSoftware, cancellation: cancellation))
         }
+        if preview && !mainClips.isEmpty && duration > project.duration {
+            let tail = CMTimeRange(start: timelineTime(project.duration), end: timelineTime(duration))
+            instructions.append(FrameInstruction(range: tail, layers: [], captions: [], effects: [], comparison: false,
+                                                 profile: profile, color: color, projectSize: project.canvas.size,
+                                                 backgroundSafe: backgroundSafe, forceSoftware: forceSoftware,
+                                                 cancellation: cancellation))
+        }
         let wanted = timelineTime(duration)
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
