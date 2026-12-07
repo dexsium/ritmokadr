@@ -465,6 +465,7 @@ struct Editor: View {
     @EnvironmentObject private var exporter: ExportSession
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingExport = false
+    @State private var comparingExport = false
     @State private var showingExportSettings = false
     @State private var storedCursor = 0.0
     @State private var profile: OutputProfile = .compatible
@@ -1487,6 +1488,12 @@ struct Editor: View {
             .alert("Экспорт", isPresented: Binding(get: { error != nil && showingExport }, set: { if !$0 { error = nil } })) {
                 Button("OK") {}
             } message: { Text(error ?? "") }
+            .fullScreenCover(isPresented: $comparingExport) {
+                if let exported, let snapshot = exporter.sourceProject {
+                    ComparisonPlayback(project: snapshot, directory: library.media, profile: exporter.profile,
+                                       time: 0, renderedExport: exported)
+                }
+            }
         }
     }
 
@@ -1727,6 +1734,8 @@ struct Editor: View {
                 }.font(.caption).foregroundStyle(.secondary)
             }.padding(16).background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 18))
             if let exported {
+                Button("До / После · готовый файл") { comparingExport = true }
+                    .buttonStyle(.bordered)
                 Button(exporter.saved ? "Сохранено в «Фото»" : "Сохранить в «Фото»") {
                     Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); exporter.saved = true } }
                 }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(exporter.saved || busy != nil)
@@ -3854,8 +3863,10 @@ private struct ComparisonPlayback: View {
     let profile: OutputProfile
     let time: Double
     var clip: Clip? = nil
+    var renderedExport: URL? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var player = AVPlayer()
+    @State private var originalPlayer = AVPlayer()
     @State private var issue: String?
     @State private var renderSize: CGSize?
     @State private var split = ComparisonSplit()
@@ -3863,6 +3874,7 @@ private struct ComparisonPlayback: View {
     @State private var playing = false
     @State private var playbackObservation: NSKeyValueObservation?
     @State private var itemObservation: NSKeyValueObservation?
+    @State private var originalObservation: NSKeyValueObservation?
     @State private var failureObservation: NSObjectProtocol?
     @State private var poster: CGImage?
     @State private var displaying = false
@@ -3885,7 +3897,10 @@ private struct ComparisonPlayback: View {
                 } else if let renderSize {
                     comparisonSurface(renderSize)
                     Button(playing ? "Пауза" : "Воспроизвести") {
-                        if playing { player.pause() }
+                        if playing {
+                            player.pause()
+                            originalPlayer.pause()
+                        }
                         else { play(restart: player.currentTime().seconds >= end - 0.05) }
                     }.buttonStyle(.borderedProminent).foregroundStyle(.black)
                 } else {
@@ -3896,6 +3911,10 @@ private struct ComparisonPlayback: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
         }.task {
             do {
+                if let renderedExport {
+                    try await openRenderedExport(renderedExport)
+                    return
+                }
                 let baseline = try await RenderPlan.make(project, media: directory, profile: .compact, preview: true)
                 let generator = AVAssetImageGenerator(asset: baseline.asset)
                 generator.videoComposition = baseline.video
@@ -3912,34 +3931,66 @@ private struct ComparisonPlayback: View {
                 }
                 let item = plan.playerItem()
                 item.forwardPlaybackEndTime = timelineTime(end)
-                playbackObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { player, _ in
-                    let active = player.timeControlStatus != .paused
-                    DispatchQueue.main.async { playing = active }
-                }
-                renderSize = plan.video.renderSize
-                itemObservation = item.observe(\.status, options: [.new]) { item, _ in
-                    let status = item.status
-                    let failure = item.error?.localizedDescription
-                    DispatchQueue.main.async {
-                        if status == .readyToPlay { play(restart: true) }
-                        if status == .failed { issue = failure ?? "Не удалось открыть сравнение." }
-                    }
-                }
-                failureObservation = NotificationCenter.default.addObserver(
-                    forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
-                ) { notification in
-                    let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-                    DispatchQueue.main.async { issue = failure?.localizedDescription ?? "Не удалось воспроизвести сравнение." }
-                }
-                player.replaceCurrentItem(with: item)
+                install(item, size: plan.video.renderSize)
             } catch { issue = error.localizedDescription }
         }
         .onDisappear {
             playbackObservation = nil
             itemObservation = nil
+            originalObservation = nil
             if let failureObservation { NotificationCenter.default.removeObserver(failureObservation) }
             player.pause()
+            originalPlayer.pause()
         }
+    }
+
+    private func openRenderedExport(_ url: URL) async throws {
+        var original = project
+        original.aiModel = .off
+        for index in original.primary.indices { original.primary[index].aiModelOverride = .off }
+        for index in original.overlays.indices { original.overlays[index].aiModelOverride = .off }
+        let baseline = try await RenderPlan.make(original, media: directory, profile: profile)
+        let before = baseline.playerItem()
+        before.forwardPlaybackEndTime = timelineTime(end)
+        originalPlayer.isMuted = true
+        originalPlayer.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = false
+        originalObservation = before.observe(\.status, options: [.new]) { item, _ in
+            let status = item.status
+            let failure = item.error?.localizedDescription
+            DispatchQueue.main.async {
+                if status == .readyToPlay && player.currentItem?.status == .readyToPlay { play(restart: true) }
+                if status == .failed { issue = failure ?? "Не удалось открыть исходное видео." }
+            }
+        }
+        originalPlayer.replaceCurrentItem(with: before)
+        install(AVPlayerItem(url: url), size: baseline.video.renderSize)
+    }
+
+    private func install(_ item: AVPlayerItem, size: CGSize) {
+        playbackObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { player, _ in
+            let active = player.timeControlStatus != .paused
+            DispatchQueue.main.async {
+                playing = active
+                if !active { originalPlayer.pause() }
+            }
+        }
+        renderSize = size
+        itemObservation = item.observe(\.status, options: [.new]) { item, _ in
+            let status = item.status
+            let failure = item.error?.localizedDescription
+            DispatchQueue.main.async {
+                if status == .readyToPlay { play(restart: true) }
+                if status == .failed { issue = failure ?? "Не удалось открыть сравнение." }
+            }
+        }
+        failureObservation = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+        ) { notification in
+            let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            DispatchQueue.main.async { issue = failure?.localizedDescription ?? "Не удалось воспроизвести сравнение." }
+        }
+        player.replaceCurrentItem(with: item)
     }
 
     private func comparisonSurface(_ renderSize: CGSize) -> some View {
@@ -3951,12 +4002,17 @@ private struct ComparisonPlayback: View {
             let height = canvas.height * fit
             ZStack {
                 PlayerSurface(player: player, ready: { displaying = true })
+                if renderedExport != nil {
+                    let boundary = (proxy.size.width - width) / 2 + width * position
+                    PlayerSurface(player: originalPlayer)
+                        .mask(alignment: .leading) { Rectangle().frame(width: max(0, boundary)) }
+                }
                 if !displaying {
                     if let poster {
                         Image(uiImage: UIImage(cgImage: poster)).resizable().scaledToFit()
                             .frame(width: width, height: height)
                     }
-                    ProgressView("Обработка первого кадра").padding(12)
+                    ProgressView(renderedExport == nil ? "Обработка первого кадра" : "Открываем готовое видео").padding(12)
                         .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
                 }
                 ZStack {
@@ -3999,12 +4055,24 @@ private struct ComparisonPlayback: View {
     }
 
     private func refreshPausedFrame() {
-        guard player.timeControlStatus == .paused, let item = player.currentItem,
+        guard renderedExport == nil, player.timeControlStatus == .paused, let item = player.currentItem,
               let composition = item.videoComposition?.mutableCopy() as? AVMutableVideoComposition else { return }
         item.videoComposition = composition
     }
 
     private func play(restart: Bool) {
+        if renderedExport != nil {
+            guard player.currentItem?.status == .readyToPlay,
+                  originalPlayer.currentItem?.status == .readyToPlay else { return }
+            do { try EditorAudioPlayback.configure() }
+            catch { issue = error.localizedDescription; return }
+            let position = restart ? timelineTime(start) : player.currentTime()
+            let clock = CMClockGetHostTimeClock()
+            let launch = CMTimeAdd(CMClockGetTime(clock), timelineTime(0.15))
+            player.setRate(1, time: position, atHostTime: launch)
+            originalPlayer.setRate(1, time: position, atHostTime: launch)
+            return
+        }
         if restart { player.seek(to: timelineTime(start), toleranceBefore: .zero, toleranceAfter: .zero) }
         do { try EditorAudioPlayback.play(player) }
         catch { issue = error.localizedDescription }

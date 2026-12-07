@@ -12,12 +12,16 @@ import UIKit
 import Vision
 
 enum EditorAudioPlayback {
-    @MainActor static func play(_ player: AVPlayer) throws {
+    @MainActor static func configure() throws {
         let session = AVAudioSession.sharedInstance()
         if session.category != .playback || session.mode != .moviePlayback {
             try session.setCategory(.playback, mode: .moviePlayback)
         }
         try session.setActive(true)
+    }
+
+    @MainActor static func play(_ player: AVPlayer) throws {
+        try configure()
         player.play()
     }
 }
@@ -84,6 +88,7 @@ final class ExportSession: ObservableObject {
     @Published private(set) var result: URL?
     @Published private(set) var projectID: UUID?
     @Published private(set) var profile: OutputProfile = .compatible
+    private(set) var sourceProject: EditProject?
     @Published var error: String?
     @Published var saved = false
 
@@ -136,6 +141,7 @@ final class ExportSession: ObservableObject {
         running = true
         updateIdleTimer()
         projectID = project.id
+        sourceProject = project
         self.profile = profile
         waitingForForeground = false
         pauseAttempt = false
