@@ -362,7 +362,7 @@ private struct MaterialDraft {
             project.updateVisualClip(id) { clip in
                 clip.videoEffect = effect.map {
                     ClipVideoEffect(material: $0, intensity: intensity, sourceStart: start,
-                                    sourceEnd: min(clip.sourceLength, start + duration))
+                                    sourceEnd: clip.sourceTime(at: clip.elapsed(at: start) + duration))
                 }
             }
         }
@@ -678,7 +678,7 @@ struct Editor: View {
                             titleStudio = TitleStudioRequest(caption: caption, tab: .style)
                         }
                         textAction("Шрифт", icon: "textformat") { titleStudio = TitleStudioRequest(caption: caption, tab: .fonts) }
-                        textAction("Стиль", icon: "textformat.size") { titleStudio = TitleStudioRequest(caption: caption, tab: .style) }
+                        textAction("Стиль", icon: "textformat.size") { titleStudio = TitleStudioRequest(caption: caption, tab: .templates) }
                         textAction("Анимация", icon: "sparkle") { titleStudio = TitleStudioRequest(caption: caption, tab: .animation) }
                         textAction("Тайминг", icon: "clock") { showingTitleTiming = true }
                         textAction("Удалить текст", icon: "trash") { deletingTitle = caption }
@@ -1051,7 +1051,7 @@ struct Editor: View {
         let existing = clip.videoEffect
         materialDraft = MaterialDraft(target: .clipEffect(clip.id), effect: existing?.material,
                                       intensity: existing?.intensity ?? 0.65, start: existing?.sourceStart ?? clip.sourceStart,
-                                      duration: existing.map { $0.sourceEnd - $0.sourceStart } ?? (clip.sourceEnd - clip.sourceStart))
+                                      duration: existing.map { clip.elapsed(at: $0.sourceEnd) - clip.elapsed(at: $0.sourceStart) } ?? clip.length)
     }
 
     private func openTimelineEffect(_ effect: TimelineVideoEffect? = nil) {
@@ -1098,11 +1098,11 @@ struct Editor: View {
     @ViewBuilder private func materialChoices(_ draft: MaterialDraft) -> some View {
         switch draft.target {
         case .filter:
-            materialCards(ColorPreset.allCases, selection: draft.filter) { materialDraft?.filter = $0 }
+            materialCards(ColorPreset.allCases, selection: draft.filter, sample: MaterialThumbnail.Sample.color) { materialDraft?.filter = $0 }
         case .clipEffect, .timelineEffect:
-            materialCards(VideoEffect.allCases, selection: draft.effect) { materialDraft?.effect = $0 }
+            materialCards(VideoEffect.allCases, selection: draft.effect, sample: MaterialThumbnail.Sample.effect) { materialDraft?.effect = $0 }
         case .cut:
-            materialCards(CutTransition.allCases, selection: draft.transition) { value in
+            materialCards(CutTransition.allCases, selection: draft.transition, sample: MaterialThumbnail.Sample.cut) { value in
                 materialDraft?.transition = value
                 if case .cut(let id) = draft.target, let clip = project.primary.first(where: { $0.id == id }) {
                     let end = (project.offset(of: id) ?? 0) + clip.length
@@ -1112,19 +1112,24 @@ struct Editor: View {
         }
     }
 
-    private func materialCards<M: CatalogMaterial>(_ values: [M], selection: M?, choose: @escaping (M?) -> Void) -> some View {
+    private func materialCards<M: CatalogMaterial>(_ values: [M], selection: M?,
+                                                    sample: @escaping (M) -> MaterialThumbnail.Sample,
+                                                    choose: @escaping (M?) -> Void) -> some View {
         LazyHStack(spacing: 6) {
-            catalogCard("Без материала", icon: "minus.circle", selected: selection == nil) { choose(nil) }
+            textAction("Без материала", icon: "minus.circle") { choose(nil) }
+                .background(selection == nil ? accent.opacity(0.26) : .white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
             ForEach(values) { value in
-                catalogCard(value.title, icon: value.icon, selected: value == selection) { choose(value) }
+                Button { choose(value) } label: {
+                    VStack(spacing: 3) {
+                        MaterialThumbnail(sample: sample(value))
+                        Text(value.title).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.74)
+                    }.padding(4).frame(width: 92, height: 65)
+                        .background(value == selection ? accent.opacity(0.26) : .white.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }.buttonStyle(.plain)
+                    .accessibilityAddTraits(value == selection ? .isSelected : [])
             }
         }
-    }
-
-    private func catalogCard(_ title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        textAction(title, icon: icon, action: action)
-            .background(selected ? accent.opacity(0.26) : .white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-            .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private func materialControls(_ draft: MaterialDraft) -> some View {
@@ -1134,7 +1139,7 @@ struct Editor: View {
         case .clipEffect(let id):
             if draft.effect != nil, let clip = clips.first(where: { $0.id == id }) {
                 materialIntensity(draft)
-                let limit = max(0.04, clip.sourceEnd - draft.start)
+                let limit = max(0.04, clip.length - clip.elapsed(at: draft.start))
                 control("Длительность эффекта, с", draft.duration, min(0.04, limit)...limit) { materialDraft?.duration = $0 }
             }
         case .timelineEffect:

@@ -1,3 +1,4 @@
+import CoreText
 import AVFoundation
 import BackgroundTasks
 import Combine
@@ -1047,10 +1048,122 @@ enum ExportSmoke {
                 throw EditError.message("Could not read the exported clip region")
             }
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
-            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4."
+            try await verifyCatalog(in: folder, source: raw)
+            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and clip transform in MP4. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func verifyCatalog(in folder: URL, source: Clip) async throws {
+        for family in CatalogFont.allCases {
+            guard let font = family.font(size: 24) else { throw EditError.message("Bundled font not loaded: " + family.title) }
+            let core = CTFontCreateWithName(font.fontName as CFString, 24, nil)
+            let letters = Array("AzАяЁёЩъ".utf16)
+            var glyphs = Array(repeating: CGGlyph(0), count: letters.count)
+            try require(CTFontGetGlyphsForCharacters(core, letters, &glyphs, letters.count) && glyphs.allSatisfy { $0 != 0 },
+                        "Missing Latin or Cyrillic glyphs: " + family.title)
+        }
+        let bounds = CGRect(x: 0, y: 0, width: 144, height: 96)
+        let backdrop = CIImage(color: CIColor(red: 0.13, green: 0.31, blue: 0.71)).cropped(to: bounds)
+        let tiles = CIFilter(name: "CICheckerboardGenerator", parameters: [
+            "inputColor0": CIColor(red: 0.84, green: 0.50, blue: 0.16),
+            "inputColor1": CIColor(red: 0.17, green: 0.62, blue: 0.23),
+            "inputWidth": 17, "inputSharpness": 0.6
+        ])!.outputImage!.cropped(to: CGRect(x: 10, y: 8, width: 100, height: 64))
+        let pattern = tiles.composited(over: backdrop)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        func pixels(_ image: CIImage) -> Data {
+            var bytes = Data(count: Int(bounds.width * bounds.height) * 4)
+            _ = bytes.withUnsafeMutableBytes { raw in
+                context.render(image, toBitmap: raw.baseAddress!, rowBytes: Int(bounds.width) * 4,
+                               bounds: bounds, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+            }
+            return bytes
+        }
+        let original = pixels(pattern)
+        var variants = Set<Data>()
+        for effect in VideoEffect.allCases {
+            let frame = pixels(MaterialRenderer.effect(effect, strength: 0.75, image: pattern, time: 0.31))
+            try require(frame != original && variants.insert(frame).inserted, "Video effect did not change the frame distinctly: " + effect.title)
+        }
+        variants.removeAll()
+        for filter in ColorPreset.allCases {
+            let frame = pixels(MaterialRenderer.color(filter, strength: 0.75, image: pattern))
+            try require(frame != original && variants.insert(frame).inserted, "Color preset did not change the frame distinctly: " + filter.title)
+        }
+        variants.removeAll()
+        for transition in CutTransition.allCases {
+            let frame = pixels(MaterialRenderer.transition(transition, direction: .up, progress: 0.37,
+                                                            outgoing: pattern, incoming: backdrop, canvas: bounds))
+            try require(frame != original && frame != pixels(backdrop) && variants.insert(frame).inserted,
+                        "Transition did not generate a distinct intermediate frame: " + transition.title)
+        }
+        var plain = EditProject()
+        plain.canvas = .landscape
+        var first = source
+        first.sourceEnd = 0.45
+        first.transition = 0.14
+        first.transitionMaterial = .wipe
+        first.colorPreset = .warm
+        first.videoEffect = ClipVideoEffect(material: .grain, sourceStart: 0, sourceEnd: 0.35)
+        var second = source
+        second.id = UUID()
+        second.sourceStart = 0.55
+        second.sourceEnd = 0.95
+        plain.primary = [first, second]
+        plain.timelineEffects = [TimelineVideoEffect(material: .vignette, start: 0.25, end: 0.6)]
+        let word = CaptionWord(start: 0, end: 0.14, location: 0, length: 6)
+        var subtitle = Caption(clipID: first.id, text: "Привет, мир", start: 0, end: 0.22, words: [word])
+        CaptionPreset.highlight.apply(to: &subtitle)
+        plain.captions = [subtitle]
+        try require(subtitle.activeWord(at: 0.10) == word && subtitle.activeWord(at: 0.19) == nil,
+                    "Highlighted word did not honor its own timing")
+        var stylings = Set<Data>()
+        for style in CaptionPreset.allCases {
+            var sample = subtitle
+            style.apply(to: &sample)
+            if let bytes = TitleArtwork.image(sample, canvas: CGSize(width: 720, height: 405),
+                                              word: sample.activeWord(at: 0.10)).pngData() {
+                stylings.insert(bytes)
+            }
+        }
+        try require(stylings.count == CaptionPreset.allCases.count, "Two title presets produced the same sample")
+        for template in StarterTemplate.allCases {
+            let project = try template.makeProject(media: folder)
+            try require(project.primary.count == 3 && project.primary.allSatisfy { $0.isTemplatePlaceholder == true },
+                        "Template has missing media slots: " + template.title)
+        }
+        var template = try StarterTemplate.review.makeProject(media: folder)
+        // Replace a slot with the same local video used by the plain project.
+        template.primary[0].file = source.file
+        template.primary[0].kind = .video
+        template.primary[0].isTemplatePlaceholder = nil
+        template.primary[0].sourceLength = 1
+        template.primary[0].sourceEnd = 0.45
+        template.primary[1].sourceEnd = 0.4
+        template.primary[2].sourceEnd = 0.4
+        template.captions[0].placement = TitlePlacement(start: 0.02, end: 0.5)
+        for (index, project) in [plain, template].enumerated() {
+            let restored = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
+            try require(restored == project, "Reload lost offline catalog parameters")
+            let preview = try await RenderPlan.make(restored, media: folder, profile: .compact, preview: true)
+            let generator = AVAssetImageGenerator(asset: preview.asset)
+            generator.videoComposition = preview.video
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            let time = timelineTime(0.13)
+            let reference = try await generator.image(at: time).image
+            let plan = try await RenderPlan.make(restored, media: folder, profile: .compact)
+            let output = folder.appendingPathComponent("catalog-\(index).mp4")
+            try await Exporter.write(plan, to: output) { _ in }
+            let exported = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+            exported.requestedTimeToleranceBefore = .zero
+            exported.requestedTimeToleranceAfter = .zero
+            let delivered = try await exported.image(at: time).image
+            let difference = zip(pixel(reference), pixel(delivered)).map { abs($0 - $1) }
+            try require(difference.max()! < 30, "Catalog export disagreed with the rendered preview")
         }
     }
 

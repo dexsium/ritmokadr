@@ -1,3 +1,4 @@
+import CoreImage
 import CoreText
 import UIKit
 import SwiftUI
@@ -340,5 +341,44 @@ struct StarterTemplatePicker: View {
             Text(template.title).font(.headline)
             Text(template.inputs).font(.caption).foregroundStyle(.secondary)
         }.padding(10).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+struct MaterialThumbnail: View {
+    enum Sample: Hashable {
+        case color(ColorPreset), effect(VideoEffect), cut(CutTransition)
+    }
+
+    let sample: Sample
+    @State private var bitmap: UIImage?
+    private static let context = CIContext()
+
+    var body: some View {
+        Group {
+            if let bitmap { Image(uiImage: bitmap).resizable() }
+            else { Rectangle().fill(.white.opacity(0.08)) }
+        }
+        .frame(width: 84, height: 41)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .accessibilityHidden(true)
+        .task(id: sample) {
+            let frame = CGRect(x: 0, y: 0, width: 168, height: 82)
+            let base = CIImage(color: CIColor(red: 0.09, green: 0.23, blue: 0.47)).cropped(to: frame)
+            let light = CIImage(color: CIColor(red: 0.91, green: 0.49, blue: 0.17))
+                .cropped(to: CGRect(x: 14, y: 14, width: 80, height: 55))
+            let center = CIImage(color: CIColor(red: 0.32, green: 0.71, blue: 0.38))
+                .cropped(to: CGRect(x: 100, y: 18, width: 53, height: 65))
+            let pattern = center.composited(over: light.composited(over: base))
+            let styled: CIImage
+            switch sample {
+            case .color(let value): styled = MaterialRenderer.color(value, strength: 0.8, image: pattern)
+            case .effect(let value): styled = MaterialRenderer.effect(value, strength: 0.8, image: pattern, time: 0.31)
+            case .cut(let value):
+                let incoming = MaterialRenderer.color(.cool, strength: 1, image: pattern.oriented(.down))
+                styled = MaterialRenderer.transition(value, direction: .left, progress: 0.52,
+                                                     outgoing: pattern, incoming: incoming, canvas: frame)
+            }
+            if let image = Self.context.createCGImage(styled, from: frame) { bitmap = UIImage(cgImage: image) }
+        }
     }
 }
