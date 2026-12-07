@@ -30,11 +30,15 @@ struct PhotoAsset: Transferable {
 struct RitmokadrApp: App {
     @StateObject private var library = Library()
     @UIApplicationDelegateAdaptor(RitmokadrDelegate.self) private var delegate
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             ProjectsView(library: library)
                 .environmentObject(ExportSession.shared)
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    ExportComputeMode.shared.setBackground(phase == .background)
+                }
                 .task {
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--export-smoke") {
@@ -399,7 +403,6 @@ struct Editor: View {
         .onChange(of: compare) { _, _ in Task { await refresh() } }
         .onChange(of: profile) { _, value in edit { $0.exportProfile = value } }
         .onChange(of: scenePhase) { _, phase in
-            ExportComputeMode.shared.setBackground(phase == .background)
             if phase != .active { player.pause() }
             if phase == .background { persistCursor() }
         }
