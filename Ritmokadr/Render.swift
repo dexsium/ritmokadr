@@ -20,7 +20,7 @@ enum OutputProfile: String, Codable, CaseIterable {
     var main10: Bool { rawValue.contains("HEVC") }
     var hdr: Bool { rawValue.hasSuffix("HDR источника") }
     var ultra: Bool { outputResolution == "4K" }
-    var allowsAI: Bool { ultra && !hdr }
+    var allowsAI: Bool { (ultra || self == .qhd) && !hdr }
 
     var shortLabel: String {
         hdr ? "\(outputResolution) HDR" : outputResolution
@@ -626,7 +626,8 @@ struct RenderPlan {
     }
 
     static func upscaleDecision(_ project: EditProject, clip: Clip, profile: OutputProfile,
-                                size: CGSize, quality: UpscaleSourceQuality? = nil) -> UpscaleDecision {
+                                size: CGSize, quality: UpscaleSourceQuality? = nil,
+                                modelAvailable: (UpscaleModel) -> Bool = { $0.isBundled }) -> UpscaleDecision {
         guard project.appliesAI(to: clip) else { return UpscaleDecision() }
         guard profile.allowsAI else {
             return UpscaleDecision(note: "Экспорт \(profile.shortLabel) с исходным видео")
@@ -660,7 +661,8 @@ struct RenderPlan {
             }
             #endif
         }
-        guard let model = configuredModel.resolve(shortEdge: shortEdge, quality: quality) else {
+        guard let model = configuredModel.resolve(shortEdge: shortEdge, quality: quality,
+                                                  target2K: profile == .qhd, available: modelAvailable) else {
             if configuredModel == .automatic {
                 return UpscaleDecision(note: "Локальная модель недоступна · обычное масштабирование")
             }
@@ -728,7 +730,7 @@ struct RenderPlan {
         if profile.ultra {
             video.renderSize = preview ? CGSize(width: envelope.width / 2, height: envelope.height / 2) : envelope
         } else {
-            video.renderSize = preview && profile.scale > 1 ? project.canvas.size : envelope
+            video.renderSize = preview && !comparison && profile.scale > 1 ? project.canvas.size : envelope
         }
         video.frameDuration = frameDuration(project, profile: profile)
         video.colorPrimaries = color.primaries

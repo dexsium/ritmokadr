@@ -616,7 +616,7 @@ struct Editor: View {
             }.presentationDetents([.medium, .large])
                 .sheet(isPresented: $comparingModels) {
                     let clip = positionedClip
-                    ComparisonPlayback(project: project, directory: library.media,
+                    ComparisonPlayback(project: project, directory: library.media, profile: profile,
                                        time: clip.flatMap { project.offset(of: $0.id) } ?? time)
                 }
         }
@@ -1041,7 +1041,7 @@ struct Editor: View {
                 if !profile.allowsAI {
                     Button("Переключить на 4K SDR для ИИ") { profile = .main10SDR }
                 } else {
-                    control("Улучшить до 4K · весь проект", project.projectAI ?? 0, 0...1) { value in edit { $0.projectAI = value } }
+                    control("Улучшение \(profile.outputResolution) · весь проект", project.projectAI ?? 0, 0...1) { value in edit { $0.projectAI = value } }
                 }
             }
             if let active { clipInspector(active, tool: tool) }
@@ -1544,8 +1544,8 @@ struct Editor: View {
                     export()
                     showingExportSettings = false
                 }.disabled(exporter.running || project.primary.isEmpty || preparingApple)
-                if let active, active.kind == .video, profile.ultra {
-                    Button("Экспорт выбранного клипа в 4K") {
+                if let active, active.kind == .video, profile.ultra || profile == .qhd {
+                    Button("Экспорт выбранного клипа в \(profile.outputResolution)") {
                         export(clip: active)
                         showingExportSettings = false
                     }.disabled(exporter.running || preparingApple)
@@ -1558,7 +1558,7 @@ struct Editor: View {
         .task(id: project) { await updateModelSummary() }
         .onChange(of: profile) { _, _ in Task { await updateModelSummary() } }
         .sheet(isPresented: $comparingModels) {
-            ComparisonPlayback(project: project, directory: library.media, time: time)
+            ComparisonPlayback(project: project, directory: library.media, profile: profile, time: time)
         }
         .onDisappear { if exporting { showingExport = true } }
     }
@@ -1582,7 +1582,7 @@ struct Editor: View {
                 .font(.footnote).foregroundStyle(.secondary)
             if model != .off || clips.contains(where: project.appliesAI) {
                 if !profile.allowsAI {
-                    Text("Экспорт \(profile.shortLabel) пройдёт без ИИ-увеличения. Выбор модели сохранится для 4K SDR.")
+                    Text("Экспорт \(profile.shortLabel) пройдёт без ИИ-увеличения. Выбор модели сохранится для 2K и 4K SDR.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(profile.hdr ? "Перейти на 4K SDR с ИИ" : "Перейти на 4K с ИИ") { profile = .main10SDR }
                 }
@@ -2603,7 +2603,7 @@ struct Editor: View {
         if clip.kind != .audio && tool == .quality {
             control("Улучшить качество · Быстро", clip.enhancement, 0...1) { set(clip.id, \.enhancement, $0) }
             if clip.kind == .video && SuperResolution.available && profile.allowsAI {
-                control("Улучшить до 4K · клип", clip.aiStrength ?? project.projectAI ?? 0, 0...1) {
+                control("Улучшение \(profile.outputResolution) · клип", clip.aiStrength ?? project.projectAI ?? 0, 0...1) {
                     set(clip.id, \.aiStrength, Optional($0))
                 }
                 if clip.aiStrength != nil {
@@ -3752,6 +3752,7 @@ private struct TitleStudio: View {
 private struct ComparisonPlayback: View {
     let project: EditProject
     let directory: URL
+    let profile: OutputProfile
     let time: Double
     @Environment(\.dismiss) private var dismiss
     @State private var player = AVPlayer()
@@ -3779,7 +3780,7 @@ private struct ComparisonPlayback: View {
         }.task {
             do {
                 let plan = try await RenderPlan.make(project, media: directory, comparison: true,
-                                                     profile: .main10SDR, preview: true)
+                                                     profile: profile, preview: true)
                 let item = plan.playerItem()
                 item.forwardPlaybackEndTime = timelineTime(min(project.duration, start + 3))
                 player.replaceCurrentItem(with: item)

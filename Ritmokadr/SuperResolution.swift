@@ -26,7 +26,7 @@ enum UpscaleModel: String, Codable, CaseIterable {
         case .off: "Обычное масштабирование."
         case .automatic: "Выбирает модель для каждого клипа по разрешению, деталям, сжатию и движению."
         case .apple: "Системный видеоскейлер ×2. Требует совместимого устройства и подготовленных системных весов."
-        case .piper: "Быстрая ×2 для видео. Из 720p получается 1440p с последующим масштабированием до 4K."
+        case .piper: "Быстрая ×2 для видео. Из 720p получается 1440p. Для 4K результат дополнительно масштабируется."
         case .esr2: "×2 для 1080p. Для 720p после модели применяется обычное масштабирование."
         case .esr4: "×4 для 720p и сжатого материала. Результат приводится к размеру экспорта."
         }
@@ -43,17 +43,21 @@ enum UpscaleModel: String, Codable, CaseIterable {
         Bundle.main.url(forResource: videoPiperName, withExtension: "mlmodelc") != nil
     }
 
-    func resolve(shortEdge: Double, quality: UpscaleSourceQuality? = nil) -> UpscaleModel? {
+    func resolve(shortEdge: Double, quality: UpscaleSourceQuality? = nil, target2K: Bool = false,
+                 available: (Self) -> Bool = { $0.isBundled }) -> UpscaleModel? {
         switch self {
         case .off, .apple: return nil
         case .automatic:
-            return Self.autoCandidates(shortEdge: shortEdge, quality: quality).first(where: \.isBundled)
-        default: return isBundled ? self : nil
+            return Self.autoCandidates(shortEdge: shortEdge, quality: quality, target2K: target2K).first(where: available)
+        default: return available(self) ? self : nil
         }
     }
 
-    static func autoCandidates(shortEdge: Double, quality: UpscaleSourceQuality?) -> [Self] {
-        if shortEdge <= 800 { return [.esr4, .esr2] }
+    static func autoCandidates(shortEdge: Double, quality: UpscaleSourceQuality?, target2K: Bool = false) -> [Self] {
+        if shortEdge <= 800 {
+            if target2K, let quality, !quality.needsRestoration { return [.piper, .esr4, .esr2] }
+            return target2K ? [.esr4, .esr2, .piper] : [.esr4, .esr2]
+        }
         if quality?.needsRestoration == true { return [.esr2, .piper] }
         if quality == nil { return [.esr2, .piper] }
         return [.piper, .esr2]

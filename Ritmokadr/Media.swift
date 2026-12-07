@@ -1268,7 +1268,7 @@ enum ExportSmoke {
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K with saved AI and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
@@ -1300,10 +1300,13 @@ enum ExportSmoke {
         let native = RenderPlan.upscaleDecision(project, clip: clip, profile: .ultraH264,
                                                 size: CGSize(width: 3840, height: 2160))
         let qhd = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
-                                             size: CGSize(width: 1920, height: 1080))
+                                             size: CGSize(width: 1920, height: 1080), modelAvailable: { $0 == .esr2 })
+        let sourceAtTarget = RenderPlan.upscaleDecision(project, clip: clip, profile: .qhd,
+                                                       size: CGSize(width: 2560, height: 1440))
         try require(native.model == nil && native.error == nil && native.note != nil &&
-                    qhd.model == nil && qhd.error == nil && qhd.note != nil,
-                    "Saved AI model blocked 2K or tried to upscale a native 4K source")
+                    qhd.model == .esr2 && qhd.error == nil &&
+                    sourceAtTarget.model == nil && sourceAtTarget.error == nil,
+                    "2K AI selection or bypass of already sufficient sources failed")
         project.canvas = .portrait
         let portrait = RenderPlan.upscaleDecision(project, clip: clip, profile: .main10SDR,
                                                   size: CGSize(width: 2160, height: 3840))
@@ -1331,6 +1334,8 @@ enum ExportSmoke {
         let moving = UpscaleSourceQuality(artifacts: 0.1, softness: 0.8, noise: 0.16, motion: 0.8)
         try require(UpscaleModel.autoCandidates(shortEdge: 720, quality: clean).first == .esr4 &&
                     UpscaleModel.autoCandidates(shortEdge: 720, quality: compressed).first == .esr4 &&
+                    UpscaleModel.autoCandidates(shortEdge: 720, quality: clean, target2K: true).first == .piper &&
+                    UpscaleModel.autoCandidates(shortEdge: 720, quality: compressed, target2K: true).first == .esr4 &&
                     UpscaleModel.autoCandidates(shortEdge: 1080, quality: clean).first == .piper &&
                     UpscaleModel.autoCandidates(shortEdge: 1080, quality: compressed).first == .esr2 &&
                     UpscaleModel.autoCandidates(shortEdge: 1080, quality: soft).first == .esr2 &&
