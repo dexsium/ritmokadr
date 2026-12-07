@@ -356,9 +356,6 @@ struct Editor: View {
                 ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
             }
             if let active { clipInspector(active, tool: tool) }
-            else if !SuperResolution.available || project.primary.isEmpty {
-                Text("Выберите клип, чтобы настроить улучшение.").foregroundStyle(.secondary)
-            }
         case .quality:
             if SuperResolution.available && !project.primary.isEmpty {
                 if profile != .main10SDR {
@@ -368,6 +365,9 @@ struct Editor: View {
                 }
             }
             if let active { clipInspector(active, tool: tool) }
+            else if !SuperResolution.available || project.primary.isEmpty {
+                Text("Выберите клип, чтобы настроить улучшение.").foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -485,7 +485,7 @@ struct Editor: View {
                     let width = max(4, min(clip.length, project.duration - position) * scale)
                     Button {
                         selected = clip.id; selectedCaption = nil; selectedMarker = nil
-                        if tool == nil || tool == .text || clip.kind == .audio {
+                        if tool == nil || clip.kind == .audio {
                             tool = clip.kind == .audio ? .audio : .edit
                         }
                     } label: {
