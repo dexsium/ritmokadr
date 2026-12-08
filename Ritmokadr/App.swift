@@ -480,6 +480,8 @@ struct Editor: View {
     @State private var selectedMarker: UUID?
     @State private var history = ProjectHistory()
     @State private var rippleRequest: RippleRequest?
+    @State private var multiSelecting = false
+    @State private var selectedClips: Set<UUID> = []
     @State private var photos: [PhotosPickerItem] = []
     @State private var selectingPhotos = false
     @State private var fileImport: FileImportRequest?
@@ -947,11 +949,72 @@ struct Editor: View {
 
     private var timelineShortcuts: some View {
         HStack(spacing: 12) {
-            Button { proposeTrim() } label: { Label("ИИ-обрезка", systemImage: "scissors.badge.ellipsis") }
-                .disabled(busy != nil || !project.primary.contains(where: { $0.kind == .video }))
-            Button { coverOpen = true } label: { Label("Обложка", systemImage: "photo.badge.plus") }
+            if multiSelecting {
+                Button("Готово") { multiSelecting = false; selectedClips.removeAll() }
+                Text("\(selectedClips.count)").monospacedDigit().accessibilityLabel("Выбрано клипов: \(selectedClips.count)")
+                Menu("Действия") {
+                    Button("Сгруппировать") { changeTimelineGroup(grouping: true) }.disabled(selectedClips.count < 2)
+                    Button("Разгруппировать") { changeTimelineGroup(grouping: false) }
+                        .disabled(!clips.contains { selectedClips.contains($0.id) && $0.timelineGroupID != nil })
+                    Button("Переместить к курсору") {
+                        if let anchor = selected ?? selectedClips.first { moveTimelineClips(anchor, to: time) }
+                    }.disabled(selectedClips.isEmpty)
+                }
+            } else {
+                Button { proposeTrim() } label: { Label("ИИ-обрезка", systemImage: "scissors.badge.ellipsis") }
+                    .disabled(busy != nil || !project.primary.contains(where: { $0.kind == .video }))
+                Button { coverOpen = true } label: { Image(systemName: "photo.badge.plus") }
+                    .accessibilityLabel("Обложка")
+                Button {
+                    multiSelecting = true
+                    selectedClips = selected.map { project.expandedTimelineSelection([$0]) } ?? []
+                } label: { Image(systemName: "checkmark.circle") }
+                    .accessibilityLabel("Выбрать несколько клипов")
+            }
             Spacer()
+            Menu {
+                ForEach(RippleTrack.allCases) { track in
+                    Button { toggleTrackLock(track) } label: {
+                        Label(track.rawValue, systemImage: project.isLocked(track) ? "lock.fill" : "lock.open")
+                    }
+                }
+            } label: {
+                Image(systemName: (project.lockedTracks ?? []).isEmpty ? "lock.open" : "lock.fill")
+            }.accessibilityLabel("Блокировка дорожек")
         }.buttonStyle(.bordered).font(.caption).padding(.horizontal, 12).padding(.vertical, 4)
+    }
+
+    private func toggleTrackLock(_ track: RippleTrack) {
+        edit { draft in
+            var locks = Set(draft.lockedTracks ?? [])
+            if locks.contains(track) { locks.remove(track) } else { locks.insert(track) }
+            draft.lockedTracks = RippleTrack.allCases.filter(locks.contains)
+        }
+    }
+
+    private func changeTimelineGroup(grouping: Bool) {
+        do {
+            var draft = project
+            try draft.setTimelineGroup(selectedClips, grouping: grouping)
+            try project.validateTrackLocks(in: draft)
+            edit { $0 = draft }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @discardableResult
+    private func moveTimelineClips(_ anchor: UUID, to target: Double, before targetClip: UUID? = nil) -> Bool {
+        let selection = selectedClips.contains(anchor) ? selectedClips : [anchor]
+        do {
+            let result = try project.movingTimelineClips(selection, anchor: anchor, to: target, before: targetClip)
+            guard result != project else { return false }
+            player.pause()
+            edit { $0 = result }
+            selected = anchor
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
 
     private var coverPanel: some View {
@@ -2271,11 +2334,11 @@ struct Editor: View {
                 timeRuler(centered: centered)
                 if !project.primary.isEmpty {
                     cutLane
-                    clipLane(project.primary, title: "Видео", color: .indigo, sequential: true)
+                    clipLane(project.primary, track: .video, color: .indigo)
                     if !(project.timelineEffects ?? []).isEmpty { effectsLane }
                 }
-                if !project.overlays.isEmpty { clipLane(project.overlays, title: "Наложения", color: .purple) }
-                if !project.audio.isEmpty { clipLane(project.audio, title: "Звук", color: .teal).id(Lane.audio.rawValue) }
+                if !project.overlays.isEmpty { clipLane(project.overlays, track: .overlay, color: .purple) }
+                if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: .teal).id(Lane.audio.rawValue) }
                 else {
                     quickLane("Добавить аудио", icon: "waveform") {
                         openFiles(.audio)
@@ -2517,42 +2580,62 @@ struct Editor: View {
             }
     }
 
-    private func clipLane(_ clips: [Clip], title: String, color: Color, sequential: Bool = false) -> some View {
-        ZStack(alignment: .leading) {
+    private func clipLane(_ clips: [Clip], track: RippleTrack, color: Color) -> some View {
+        let sequential = track == .video
+        let locked = project.isLocked(track)
+        return ZStack(alignment: .leading) {
             Color.clear
             ForEach(clips) { clip in
                 let position = sequential ? project.offset(of: clip.id) ?? 0 : clip.position
                 if position < project.timelineDuration {
                     let visibleRange = position...min(project.timelineDuration, position + clip.length)
-                    let selected = self.selected == clip.id
+                    let groupSelected = multiSelecting && selectedClips.contains(clip.id)
+                    let selected = !multiSelecting && self.selected == clip.id && !locked
                     let range = mediaRangeWhileDragging(clip, range: visibleRange, position: position, sequential: sequential)
                     let width = segmentWidth(range, selected: selected)
                     let select = {
+                        if multiSelecting {
+                            let unit = project.expandedTimelineSelection([clip.id])
+                            if selectedClips.isSuperset(of: unit) { selectedClips.subtract(unit) }
+                            else { selectedClips.formUnion(unit) }
+                            self.selected = selectedClips.contains(clip.id) ? clip.id : selectedClips.first
+                            return
+                        }
                         selectCanvasClip(clip)
                         if clip.kind != .audio { seekInside(visibleRange) }
                     }
                     Button(action: select) {
                         mediaSegment(clip, width: width, color: color)
+                            .overlay(alignment: .bottomTrailing) {
+                                if locked || clip.timelineGroupID != nil || groupSelected {
+                                    Image(systemName: locked ? "lock.fill" : groupSelected ? "checkmark.circle.fill" : "link")
+                                        .font(.caption2).padding(5).background(.black.opacity(0.65), in: Capsule())
+                                        .padding(3).allowsHitTesting(false)
+                                }
+                            }
                     }.buttonStyle(.plain)
                         .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                            guard clip.kind != .audio, (clip.motion?.count ?? 0) >= 2 else { return }
+                            guard !multiSelecting, !locked, clip.kind != .audio, (clip.motion?.count ?? 0) >= 2 else { return }
                             player.pause()
                             selectCanvasClip(clip)
                             seek(min(visibleRange.upperBound, max(visibleRange.lowerBound, range.lowerBound + tap.location.x / scale)))
                         })
-                        .onDrag { dragging = clip.id; return NSItemProvider(object: clip.id.uuidString as NSString) }
+                        .onDrag {
+                            guard !locked else { return NSItemProvider() }
+                            dragging = clip.id
+                            return NSItemProvider(object: clip.id.uuidString as NSString)
+                        }
                         .onDrop(of: [.text], isTargeted: nil) { _ in
-                            guard let dragging, dragging != clip.id, sequential else { return false }
+                            guard !locked, let dragging, dragging != clip.id, sequential else { return false }
                             self.dragging = nil
-                            edit { draft in
-                                guard let from = draft.primary.firstIndex(where: { $0.id == dragging }),
-                                      let to = draft.primary.firstIndex(where: { $0.id == clip.id }) else { return }
-                                let moved = draft.primary.remove(at: from)
-                                draft.primary.insert(moved, at: to)
-                            }
-                            return true
+                            return moveTimelineClips(dragging, to: position, before: clip.id)
                         }
                         .modifier(TimelineSegmentOutline(selected: selected))
+                        .overlay {
+                            if groupSelected {
+                                RoundedRectangle(cornerRadius: 5).strokeBorder(accent, lineWidth: 2).allowsHitTesting(false)
+                            }
+                        }
                         .offset(x: range.lowerBound * scale)
                         .zIndex(selected ? 1 : 0)
                     if clip.kind != .audio && timelineTrim?.id != clip.id {
@@ -2577,15 +2660,14 @@ struct Editor: View {
             .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
             .contentShape(Rectangle())
             .dropDestination(for: String.self) { items, location in
-                guard !sequential, let payload = items.first, let id = UUID(uuidString: payload),
+                guard !sequential, !locked, let payload = items.first, let id = UUID(uuidString: payload),
                       clips.contains(where: { $0.id == id }) else { return false }
                 let limit = clips.contains(where: { $0.id == id && $0.kind == .audio }) ? project.timelineDuration : project.duration
                 let position = min(max(0, limit - 0.04), max(0, snapped(location.x / scale, includeCursor: true)))
-                set(id, \.position, position)
-                selected = id
-                return true
+                dragging = nil
+                return moveTimelineClips(id, to: position)
             }
-            .accessibilityLabel(title)
+            .accessibilityLabel(locked ? "\(track.rawValue), заблокирована" : track.rawValue)
     }
 
     private func clipKeyframes(_ clip: Clip, range: ClosedRange<Double>, selected: Bool) -> some View {
@@ -3512,6 +3594,8 @@ struct Editor: View {
         var update = project
         modify(&update)
         guard update != project else { return }
+        do { try project.validateTrackLocks(in: update) }
+        catch { self.error = error.localizedDescription; return }
         update.resumeTime = time
         guard library.save(update) else { return }
         if update.captions != project.captions { subtitleExport = nil }

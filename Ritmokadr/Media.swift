@@ -1189,6 +1189,7 @@ enum ExportSmoke {
                         "A keyframe curve did not affect interpolation or moved its endpoint")
             try verifyMotionCurves(using: clip)
             try verifyRippleDeletion()
+            try verifyGroupedTimeline()
             var customSpeed = SpeedCurve.ramp
             customSpeed.middlePosition = 0.3
             try require(abs(customSpeed.multiplier(at: 0.3) - customSpeed.middle) < 0.001 &&
@@ -1440,6 +1441,53 @@ enum ExportSmoke {
         let size = try await track.load(.naturalSize)
         try require(size == CGSize(width: 2560, height: 1440) && project.requestedModel(for: clip) == .esr2,
                     "2K export changed the output dimensions or the saved AI choice")
+    }
+
+    private static func verifyGroupedTimeline() throws {
+        var project = EditProject()
+        let a = Clip(file: "a.mov", name: "A", kind: .video, sourceLength: 2, sourceEnd: 2)
+        let b = Clip(file: "b.mov", name: "B", kind: .video, sourceLength: 2, sourceEnd: 2)
+        let c = Clip(file: "c.mov", name: "C", kind: .video, sourceLength: 3, sourceEnd: 3)
+        project.primary = [a, b, c]
+        guard let voice = project.detachSourceAudio(of: a.id) else { throw EditError.message("Could not link voice") }
+        project.captions = [Caption(clipID: voice, text: "Связанная речь", start: 0.25, end: 1.5)]
+        var overlay = Clip(file: "overlay.mov", name: "Наложение", kind: .video, sourceLength: 1, sourceEnd: 1)
+        overlay.position = 0.5
+        project.overlays = [overlay]
+        let ungrouped = project
+        try project.setTimelineGroup([a.id, b.id, overlay.id], grouping: true)
+        let grouped = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
+        try require(grouped.expandedTimelineSelection([a.id]) == [a.id, b.id, overlay.id],
+                    "Grouping did not survive re-opening")
+        let moved = try grouped.movingTimelineClips([a.id], anchor: a.id, to: 4, before: c.id)
+        try require(moved.primary.map(\.id) == [c.id, a.id, b.id] &&
+                    moved.overlays.first?.position == 3.5 && moved.audio.first?.position == 3 &&
+                    moved.captions.first.flatMap { moved.titleRange($0) } == 3.25...4.5,
+                    "Group movement separated image, overlay, voice or subtitles")
+        var history = ProjectHistory()
+        history.record(ungrouped)
+        history.record(grouped)
+        let back = history.stepBack(from: moved, save: { _ in true })
+        let ungroupedAgain = history.stepBack(from: grouped, save: { _ in true })
+        let groupAgain = history.stepForward(from: ungrouped, save: { _ in true })
+        let movedAgain = history.stepForward(from: grouped, save: { _ in true })
+        try require(back == grouped && ungroupedAgain == ungrouped && groupAgain == grouped && movedAgain == moved,
+                    "Group and move did not undo and redo as separate atomic edits")
+        for track in [RippleTrack.video, .overlay, .audio, .titles] {
+            var locked = grouped
+            locked.lockedTracks = [track]
+            do {
+                _ = try locked.movingTimelineClips([a.id], anchor: a.id, to: 4, before: c.id)
+                throw EditError.message("Unexpected successful move")
+            } catch {
+                try require(error.localizedDescription.lowercased().contains("заблокирован"),
+                            "A locked lane did not reject the entire group movement")
+            }
+        }
+        var released = moved
+        try released.setTimelineGroup([a.id], grouping: false)
+        try require(released.expandedTimelineSelection([a.id]) == [a.id] && released.overlays.first?.position == 3.5,
+                    "Ungrouping changed placement")
     }
 
     private static func verifyRippleDeletion() throws {

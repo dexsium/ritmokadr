@@ -368,6 +368,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var hasSourceAudio: Bool?
     var sourceAudioDetached: Bool?
     var linkedVideoID: UUID?
+    var timelineGroupID: UUID?
     var separatedFadeIn: Double?
     var separatedFadeOut: Double?
     var isReversed: Bool?
@@ -832,6 +833,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var captions: [Caption] = []
     var timelineEffects: [TimelineVideoEffect]?
     var markers: [Marker] = []
+    var lockedTracks: [RippleTrack]?
 
     var canvasSize: CGSize {
         guard canvas == .source, let size = sourceCanvasSize ?? primary.first?.sourceFrameSize,
@@ -1075,8 +1077,9 @@ struct EditProject: Identifiable, Codable, Equatable {
     }
 }
 
-enum RippleTrack: String, CaseIterable, Identifiable {
+enum RippleTrack: String, Codable, CaseIterable, Identifiable {
     case video = "Видео", overlay = "Наложения", audio = "Звук"
+    case titles = "Текст и субтитры", effects = "Эффекты"
     var id: Self { self }
 }
 
@@ -1111,6 +1114,116 @@ struct ProjectHistory {
 }
 
 extension EditProject {
+    func isLocked(_ track: RippleTrack) -> Bool { lockedTracks?.contains(track) == true }
+
+    func validateTrackLocks(in result: EditProject) throws {
+        guard let lockedTracks, !lockedTracks.isEmpty else { return }
+        let changed: [(RippleTrack, Bool)] = [
+            (.video, primary != result.primary),
+            (.overlay, overlays != result.overlays),
+            (.audio, audio != result.audio),
+            (.titles, captions != result.captions),
+            (.effects, timelineEffects != result.timelineEffects)
+        ]
+        if let locked = changed.first(where: { lockedTracks.contains($0.0) && $0.1 })?.0 {
+            throw EditError.message("Дорожка «\(locked.rawValue)» заблокирована.")
+        }
+        if lockedTracks.contains(.titles), captions.contains(where: { titleRange($0) != result.titleRange($0) }) {
+            throw EditError.message("Заблокированная дорожка субтитров связана с перемещаемым клипом.")
+        }
+    }
+
+    func expandedTimelineSelection(_ ids: Set<UUID>) -> Set<UUID> {
+        let clips = primary + overlays + audio
+        let groups = Set(clips.filter { ids.contains($0.id) }.compactMap(\.timelineGroupID))
+        return ids.union(clips.filter { $0.timelineGroupID.map(groups.contains) == true }.map(\.id))
+    }
+
+    mutating func setTimelineGroup(_ ids: Set<UUID>, grouping: Bool) throws {
+        let members = expandedTimelineSelection(ids)
+        if grouping {
+            guard members.count >= 2 else { return }
+            let indices = primary.indices.filter { members.contains(primary[$0].id) }
+            if let first = indices.first, let last = indices.last, last - first + 1 != indices.count {
+                throw EditError.message("Для группы выберите соседние клипы основной видеодорожки.")
+            }
+        }
+        let group = grouping ? UUID() : nil
+        for i in primary.indices where members.contains(primary[i].id) { primary[i].timelineGroupID = group }
+        for i in overlays.indices where members.contains(overlays[i].id) { overlays[i].timelineGroupID = group }
+        for i in audio.indices where members.contains(audio[i].id) { audio[i].timelineGroupID = group }
+    }
+
+    func movingTimelineClips(_ ids: Set<UUID>, anchor: UUID, to target: Double,
+                             before targetClip: UUID? = nil) throws -> EditProject {
+        guard target.isFinite else { return self }
+        let members = expandedTimelineSelection(ids.union([anchor]))
+        let visuals = primary + overlays
+        let allClips = visuals + audio
+        guard let anchorClip = allClips.first(where: { $0.id == anchor }) else { return self }
+        let anchorStart = offset(of: anchor) ?? anchorClip.position
+        var result = self
+        var delta = target - anchorStart
+        let main = primary.indices.filter { members.contains(primary[$0].id) }
+        if let first = main.first, let last = main.last {
+            guard last - first + 1 == main.count else {
+                throw EditError.message("Выберите соседние клипы на основной видеодорожке для совместного перемещения.")
+            }
+            let moving = Array(primary[first...last])
+            var remaining = primary.filter { !members.contains($0.id) }
+            let insertion: Int
+            if let targetClip {
+                guard let targetIndex = primary.firstIndex(where: { $0.id == targetClip }),
+                      let index = remaining.firstIndex(where: { $0.id == targetClip }) else { return self }
+                insertion = targetIndex > last ? index + 1 : index
+            } else {
+                let expected = (offset(of: moving[0].id) ?? 0) + delta
+                insertion = remaining.firstIndex { clip in
+                    (offset(of: clip.id) ?? 0) + clip.length / 2 >= expected
+                } ?? remaining.count
+            }
+            remaining.insert(contentsOf: moving, at: insertion)
+            result.primary = remaining
+            delta = (result.offset(of: moving[0].id) ?? 0) - (offset(of: moving[0].id) ?? 0)
+        } else {
+            let earliest = allClips.filter { members.contains($0.id) }.map(\.position).min() ?? 0
+            delta = max(-earliest, delta)
+        }
+
+        var visualOffsets: [UUID: Double] = [:]
+        for clip in primary {
+            visualOffsets[clip.id] = (result.offset(of: clip.id) ?? 0) - (offset(of: clip.id) ?? 0)
+        }
+        for i in result.overlays.indices where members.contains(result.overlays[i].id) {
+            result.overlays[i].position += delta
+            visualOffsets[result.overlays[i].id] = delta
+        }
+        for i in result.audio.indices {
+            let clip = audio[i]
+            let candidates = visuals.filter {
+                if let link = clip.linkedVideoID { return $0.id == link }
+                return clip.isDialogue == true && clip.name.hasPrefix("Звук · ") &&
+                    $0.sourceAudioDetached == true && $0.file == clip.file
+            }
+            let aligned = candidates.filter { abs((offset(of: $0.id) ?? $0.position) - clip.position) < frameStep }
+            let linked = candidates.count == 1 ? candidates.first : (aligned.count == 1 ? aligned.first : nil)
+            if linked == nil, candidates.count > 1, candidates.contains(where: { abs(visualOffsets[$0.id] ?? 0) > 0.00001 }) {
+                throw EditError.message("Для отделённого звука найдено несколько исходных клипов. Перемещение остановлено, чтобы сохранить синхронизацию.")
+            }
+            let explicitShift = members.contains(clip.id) ? delta : 0
+            let shift = linked.map { visualOffsets[$0.id] ?? 0 } ?? explicitShift
+            if linked != nil, abs(explicitShift) > 0.00001, abs(shift - explicitShift) > 0.00001 {
+                throw EditError.message("Связанный звук перемещается вместе с видео. Добавьте исходный клип в выбор.")
+            }
+            result.audio[i].position += shift
+        }
+        guard (result.audio + result.overlays).allSatisfy({ $0.position >= -0.00001 }) else {
+            throw EditError.message("Для группы и связанного звука не хватает места перед началом проекта.")
+        }
+        try validateTrackLocks(in: result)
+        return result
+    }
+
     private struct RipplePiece {
         var clip: Clip
         let start: Double
@@ -1300,6 +1413,7 @@ extension EditProject {
         } else if let track, (track == .overlay ? result.overlays == overlays : track == .audio ? result.audio == audio : true) {
             throw EditError.message("В указанном диапазоне на выбранной дорожке нет материала для удаления или сдвига.")
         }
+        try validateTrackLocks(in: result)
         return RippleDeletion(result: result, affected: affected)
     }
 }
