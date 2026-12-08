@@ -1171,7 +1171,7 @@ extension EditProject {
             }
             let moving = Array(primary[first...last])
             var remaining = primary.filter { !members.contains($0.id) }
-            let insertion: Int
+            var insertion: Int
             if let targetClip {
                 guard let targetIndex = primary.firstIndex(where: { $0.id == targetClip }),
                       let index = remaining.firstIndex(where: { $0.id == targetClip }) else { return self }
@@ -1183,6 +1183,13 @@ extension EditProject {
                 insertion = remaining.firstIndex { clip in
                     (compacted.offset(of: clip.id) ?? 0) + clip.length / 2 >= expected
                 } ?? remaining.count
+            }
+            if insertion > 0, insertion < remaining.count,
+               let group = remaining[insertion].timelineGroupID,
+               remaining[insertion - 1].timelineGroupID == group,
+               let lower = remaining.firstIndex(where: { $0.timelineGroupID == group }),
+               let upper = remaining.lastIndex(where: { $0.timelineGroupID == group }) {
+                insertion = delta < 0 ? lower : upper + 1
             }
             remaining.insert(contentsOf: moving, at: insertion)
             result.primary = remaining
