@@ -17,63 +17,99 @@ extension CatalogMaterial {
 }
 
 enum CatalogFont: String, CatalogMaterial, Codable {
-    case inter, notosans, notoserif, comfortaa, oswald, playfairdisplay, caveat, marckscript, robotomono, russoone
-    case rubik, montserrat, firasans, bellota, bangers, asul, jetbrainsmono, bebasneue
-    case oregano, dmsans, arvo, bitter, unbounded, alumnisans, martianmono
+    case inter, robotomono, notosans, notoserif, comfortaa, oswald, playfairdisplay
+    case caveat, marckscript, russoone, rubik, montserrat, firasans, bellota
+    case bangers, asul, jetbrainsmono, bebasneue, oregano, dmsans, arvo
+    case bitter, unbounded, alumnisans, martianmono, staatliches, barlow, bevan
+    case baloo2, bowlbyonesc, corben, tektur, yanonekaffeesatz, grenze, cantarell
+    case alexbrush, italianno, belleza, bonanova, sourcesans3, fredoka, tradewinds
+    case rozhaone, pontanosans, trocchi, merienda, ibmplexsans, juliussansone, bodonimoda
+    case fugazone, carlito, yesevaone, comicrelief, ebgaramond, orelegaone, lalezar
+    case opensans, ptsans, kalnia, publicsans, nobile, readexpro, heptaslab
+    case aoboshione, xanhmono, oranienbaum, poppins, oldstandardtt, newsreader, quicksand
+    case splinesans, redhatdisplay, georama, spacegrotesk, cabin, koho, wixmadefordisplay
+    case grandstander, secularone, worksans, leaguegothic, ruslandisplay, notosansthai, notoserifthai
+    case notosanshebrew, cairo, alexandria, notonaskharabic, amiri, zain, tajawal
+    case blackhansans, nanummyeongjo, jua, mplus1p, sawarabimincho, dotgothic16, zcoolkuaile
+    case longcang, anton, gravitasone, archivo, archivoblack, rubikglitch, rubikspraypaint
+    case rubikvinyl, rubikwetpaint, rubikmicrobe, rubikpuddles, bungee, silkscreen, jersey10
+    case creepster, nosifer, rye, graduate, concertone, pattaya, pacifico
+    case greatvibes, comforter, badscript, neucha, pangolin, rubikmonoone, unifrakturmaguntia
+    case cinzel, cinzeldecorative, righteous, blackopsone, chonburi, biorhyme, shrikhand
+    case chelseamarket, rocknrollone, reggaeone, wireone, sacramento, sofia, caveatbrush, huninn
     static let category = "Шрифты"
-    var title: String {
-        switch self {
-        case .inter: "Inter"
-        case .notosans: "Noto Sans"
-        case .notoserif: "Noto Serif"
-        case .comfortaa: "Comfortaa"
-        case .oswald: "Oswald"
-        case .playfairdisplay: "Playfair Display"
-        case .caveat: "Caveat"
-        case .marckscript: "Marck Script"
-        case .robotomono: "Roboto Mono"
-        case .russoone: "Russo One"
-        case .rubik: "Rubik"
-        case .montserrat: "Montserrat"
-        case .firasans: "Fira Sans"
-        case .bellota: "Bellota"
-        case .bangers: "Bangers"
-        case .asul: "Asul"
-        case .jetbrainsmono: "JetBrains Mono"
-        case .bebasneue: "Bebas Neue"
-        case .oregano: "Oregano"
-        case .dmsans: "DM Sans"
-        case .arvo: "Arvo"
-        case .bitter: "Bitter"
-        case .unbounded: "Unbounded"
-        case .alumnisans: "Alumni Sans"
-        case .martianmono: "Martian Mono"
+
+    enum Script: String, CaseIterable, Decodable {
+        case latin, cyrillic, japanese, korean, chinese, arabic, thai, hebrew
+
+        var title: String {
+            switch self {
+            case .latin: "Латиница"
+            case .cyrillic: "Кириллица"
+            case .japanese: "Японский"
+            case .korean: "Корейский"
+            case .chinese: "Китайский"
+            case .arabic: "Арабский"
+            case .thai: "Тайский"
+            case .hebrew: "Иврит"
+            }
+        }
+
+        var sample: String {
+            switch self {
+            case .latin: "Az"
+            case .cyrillic: "АяЁёЩъ"
+            case .japanese: "日本語かなカナ"
+            case .korean: "한글"
+            case .chinese: "中文你好"
+            case .arabic: "سلام"
+            case .thai: "ภาษาไทย"
+            case .hebrew: "שלום"
+            }
         }
     }
-    var license: String { "OFL-1.1" }
-    var supportsCyrillic: Bool { Self.cyrillic.contains(self) }
 
-    private static let cyrillic: Set<Self> = Set(allCases.filter { face in
-        guard let font = face.font(size: 24) else { return false }
-        let core = CTFontCreateWithName(font.fontName as CFString, 24, nil)
-        let text = Array("АяЁёЩъ".utf16)
-        var glyphs = Array(repeating: CGGlyph(0), count: text.count)
-        return CTFontGetGlyphsForCharacters(core, text, &glyphs, text.count)
-    })
+    private struct Metadata: Decodable {
+        let id: CatalogFont
+        let name: String
+        let aliases: [String]?
+        let scripts: [Script]
+    }
 
-    private static let registered: [Self: String] = {
-        Dictionary(uniqueKeysWithValues: allCases.compactMap { face in
-            guard let url = Bundle.main.url(forResource: face.rawValue, withExtension: "ttf", subdirectory: "Fonts"),
-                  let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-                  let descriptor = descriptors.first,
-                  let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String else { return nil }
-            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-            return (face, name)
-        })
+    private static let metadata: [Self: Metadata] = {
+        guard let url = Bundle.main.url(forResource: "catalog", withExtension: "json", subdirectory: "Fonts"),
+              let data = try? Data(contentsOf: url),
+              let entries = try? JSONDecoder().decode([Metadata].self, from: data) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
     }()
 
+    var title: String { Self.metadata[self]?.name ?? rawValue }
+    var license: String { "OFL-1.1" }
+    var scripts: [Script] { Self.metadata[self]?.scripts ?? [] }
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || title.localizedCaseInsensitiveContains(query) ||
+            Self.metadata[self]?.aliases?.contains(where: { $0.localizedCaseInsensitiveContains(query) }) == true
+    }
+
+    private static let registrationLock = NSLock()
+    private static var names: [Self: String] = [:]
+
+    private var registeredName: String? {
+        Self.registrationLock.lock()
+        defer { Self.registrationLock.unlock() }
+        if let name = Self.names[self] { return name }
+        guard let url = Bundle.main.url(forResource: rawValue, withExtension: "ttf", subdirectory: "Fonts"),
+              let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let descriptor = descriptors.first,
+              let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String else { return nil }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        Self.names[self] = name
+        return name
+    }
+
     func font(size: CGFloat, weight: CaptionWeight = .regular) -> UIFont? {
-        guard let name = Self.registered[self], let base = UIFont(name: name, size: size) else { return nil }
+        guard let name = registeredName, let base = UIFont(name: name, size: size) else { return nil }
         guard weight != .regular else { return base }
         let variation = UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String)
         let descriptor = base.fontDescriptor.addingAttributes([variation: [NSNumber(value: 0x77676874): weight == .bold ? 700 : 600]])
@@ -103,6 +139,14 @@ struct TitleTreatment: Identifiable {
     }
 }
 
+struct TitleTemplateField: Identifiable {
+    let id: String
+    let label: String
+    var scale: CGFloat = 0.62
+    var background: UInt32? = nil
+    var ink: UInt32? = nil
+}
+
 struct TitleTemplateMaterial: Identifiable {
     let id: String
     let title: String
@@ -111,9 +155,167 @@ struct TitleTemplateMaterial: Identifiable {
     let secondary: Bool
     let entrance: String?
 
-    func apply(to caption: inout Caption) {
-        caption.titleTemplateID = id
+    var primaryLabel: String { Self.layouts[id]?.primary ?? "Текст титра" }
+
+    var fields: [TitleTemplateField] {
+        Self.layouts[id]?.fields ?? (secondary ? [.init(id: "line-2", label: "Дополнительная строка")] : [])
     }
+
+    var primaryFieldBackground: UInt32? { Self.layouts[id]?.background }
+    var primaryFieldInk: UInt32? { Self.layouts[id]?.ink }
+
+    private struct Layout {
+        let primary: String
+        let fields: [TitleTemplateField]
+        var background: UInt32? = nil
+        var ink: UInt32? = nil
+    }
+
+    private static let layouts: [String: Layout] = [
+        "text-template-017": .init(primary: "Начало фразы", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91),
+            .init(id: "line-3", label: "Финальная строка", scale: 0.91)
+        ]),
+        "text-template-022": .init(primary: "Первое слово", fields: [
+            .init(id: "line-2", label: "Второе слово")
+        ]),
+        "text-template-034": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Средняя строка", scale: 0.91),
+            .init(id: "line-3", label: "Нижняя строка", scale: 0.91)
+        ]),
+        "text-template-040": .init(primary: "Дата", fields: [
+            .init(id: "line-2", label: "Записка")
+        ]),
+        "text-template-042": .init(primary: "Первый призыв", fields: [
+            .init(id: "line-2", label: "Второй призыв", scale: 0.91)
+        ]),
+        "text-template-044": .init(primary: "Метка", fields: [
+            .init(id: "line-2", label: "Вопрос", background: 0xf4eee2, ink: 0x221b28),
+            .init(id: "line-3", label: "Уточнение", background: 0xf4eee2, ink: 0x221b28),
+            .init(id: "line-4", label: "Приглашение к ответу", background: 0xf4eee2, ink: 0x221b28)
+        ], background: 0xf4eee2, ink: 0x221b28),
+        "text-template-051": .init(primary: "Заголовок", fields: [
+            .init(id: "line-2", label: "Имя или тема")
+        ]),
+        "text-template-055": .init(primary: "Первый призыв", fields: [
+            .init(id: "line-2", label: "Второй призыв", scale: 0.91)
+        ]),
+        "text-template-056": .init(primary: "Первая полоска", fields: [
+            .init(id: "line-2", label: "Вторая полоска", scale: 0.91, background: 0xf4eee2, ink: 0x221b28)
+        ], background: 0xf4eee2, ink: 0x221b28),
+        "text-template-064": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91),
+            .init(id: "line-3", label: "Третья строка", scale: 0.91),
+            .init(id: "line-4", label: "Четвёртая строка", scale: 0.91)
+        ]),
+        "text-template-068": .init(primary: "Цитата", fields: [
+            .init(id: "line-2", label: "Подпись")
+        ]),
+        "text-template-073": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91, background: 0xf4eee2, ink: 0x221b28),
+            .init(id: "line-3", label: "Третья строка", scale: 0.91, background: 0xf4eee2, ink: 0x221b28)
+        ], background: 0xf4eee2, ink: 0x221b28),
+        "text-template-075": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Средняя строка", scale: 0.91),
+            .init(id: "line-3", label: "Нижняя строка", scale: 0.91)
+        ]),
+        "text-template-077": .init(primary: "Первое слово", fields: [
+            .init(id: "line-2", label: "Второе слово", scale: 0.91)
+        ]),
+        "text-template-087": .init(primary: "Роль 1", fields: [
+            .init(id: "line-2", label: "Имя 1", scale: 0.8),
+            .init(id: "line-3", label: "Роль 2"),
+            .init(id: "line-4", label: "Имя 2", scale: 0.8),
+            .init(id: "line-5", label: "Роль 3"),
+            .init(id: "line-6", label: "Имя 3", scale: 0.8)
+        ]),
+        "text-template-089": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91),
+            .init(id: "line-3", label: "Третья строка", scale: 0.91)
+        ]),
+        "text-template-092": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Нижняя строка", scale: 0.91)
+        ]),
+        "text-template-095": .init(primary: "Первое слово", fields: [
+            .init(id: "line-2", label: "Второе слово", scale: 0.91)
+        ]),
+        "text-template-097": .init(primary: "Первая полоска", fields: [
+            .init(id: "line-2", label: "Вторая полоска", scale: 0.91, background: 0xf4eee2, ink: 0x221b28)
+        ], background: 0xf4eee2, ink: 0x221b28),
+        "text-template-099": .init(primary: "Главное слово", fields: [
+            .init(id: "line-2", label: "Число 1"),
+            .init(id: "line-3", label: "Слово 2"),
+            .init(id: "line-4", label: "Число 2")
+        ]),
+        "text-template-100": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91),
+            .init(id: "line-3", label: "Третья строка", scale: 0.91)
+        ]),
+        "text-template-106": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91)
+        ]),
+        "text-template-108": .init(primary: "Верхняя рамка", fields: [
+            .init(id: "line-2", label: "Средняя рамка", scale: 0.91, background: 0xf4eee2, ink: 0x221b28),
+            .init(id: "line-3", label: "Нижняя рамка", scale: 0.91, background: 0xf4eee2, ink: 0x221b28)
+        ], background: 0xf4eee2, ink: 0x221b28),
+        "text-template-111": .init(primary: "Призыв 1", fields: [
+            .init(id: "line-2", label: "Призыв 2", scale: 0.91, background: 0xc82446),
+            .init(id: "line-3", label: "Призыв 3", scale: 0.91, background: 0xc82446),
+            .init(id: "line-4", label: "Призыв 4", scale: 0.91, background: 0xc82446)
+        ], background: 0xc82446),
+        "text-template-115": .init(primary: "Заголовок", fields: [
+            .init(id: "line-2", label: "Подпись")
+        ]),
+        "text-template-116": .init(primary: "Вопрос", fields: [
+            .init(id: "line-2", label: "Уточнение", scale: 0.91),
+            .init(id: "line-3", label: "Приглашение к ответу", scale: 0.91)
+        ]),
+        "text-template-121": .init(primary: "Начало записки", fields: [
+            .init(id: "line-2", label: "Конец записки")
+        ]),
+        "text-template-124": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Акцентная строка", scale: 0.91)
+        ]),
+        "text-template-125": .init(primary: "Заголовок", fields: [
+            .init(id: "line-2", label: "Подпись")
+        ]),
+        "text-template-128": .init(primary: "Название подборки", fields: [
+            .init(id: "line-2", label: "Подпись")
+        ]),
+        "text-template-129": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Нижняя строка", scale: 0.91)
+        ]),
+        "text-template-134": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Нижняя строка", scale: 0.91)
+        ]),
+        "text-template-136": .init(primary: "Заголовок", fields: [
+            .init(id: "line-2", label: "Подстрочник")
+        ]),
+        "text-template-138": .init(primary: "Верхняя строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91),
+            .init(id: "line-3", label: "Третья строка", scale: 0.91),
+            .init(id: "line-4", label: "Нижняя строка", scale: 0.91)
+        ]),
+        "text-template-140": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91),
+            .init(id: "line-3", label: "Третья строка", scale: 0.91)
+        ]),
+        "text-template-142": .init(primary: "Вопрос", fields: [
+            .init(id: "line-2", label: "Уточнение", scale: 0.91, background: 0xf4eee2, ink: 0x221b28),
+            .init(id: "line-3", label: "Новые идеи", scale: 0.91, background: 0xf4eee2, ink: 0x221b28)
+        ], background: 0xf4eee2, ink: 0x221b28),
+        "text-template-150": .init(primary: "Основной текст", fields: [
+            .init(id: "line-2", label: "Текст на полоске")
+        ]),
+        "text-template-155": .init(primary: "Первая строка", fields: [
+            .init(id: "line-2", label: "Вторая строка", scale: 0.91)
+        ]),
+    ]
+
+    func apply(to caption: inout Caption) {
+        caption.selectTitleTemplate(id)
+    }
+
 }
 
 enum ExpandedTitleCatalog {
@@ -344,7 +546,25 @@ extension ExpandedTitleCatalog {
         .init(id: "text-effect-079", title: "Тёмно-красный текст с тенью", surface: .shadow, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.84),
         .init(id: "text-effect-080", title: "Чёрно-белый контур в золотом ореоле", surface: .glow, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.91),
     ]
-    static let templates: [TitleTemplateMaterial] = [templates1, templates2, templates3, templates4, templates5, templates6, templates7].flatMap { $0 }
+    static let templates: [TitleTemplateMaterial] = [templates1, templates2, templates3, templates4, templates5, templates6, templates7, reviewedTemplates].flatMap { $0 }
+
+    private static let reviewedTemplates: [TitleTemplateMaterial] = [
+        .init(id: "text-template-153", title: "Авторская подпись с разрядкой",
+              treatment: .init(id: "text-template-153", title: "Авторская подпись с разрядкой", surface: .clear, ink: 0xe1d9cb, accent: 0x322c40, intensity: 0.75),
+              face: .oranienbaum, secondary: false, entrance: nil),
+        .init(id: "text-template-154", title: "Курсив с тёмной заливкой и светлым контуром",
+              treatment: .init(id: "text-template-154", title: "Курсив с тёмной заливкой и светлым контуром", surface: .outline, ink: 0x211c29, accent: 0xf7f7ff, intensity: 0.75),
+              face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-155", title: "Цитата на приклеенной записке",
+              treatment: .init(id: "text-template-155", title: "Цитата на приклеенной записке", surface: .paper, ink: 0x231e21, accent: 0xf5ebd6, intensity: 0.75),
+              face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-156", title: "Крупный белый Abc",
+              treatment: .init(id: "text-template-156", title: "Крупный белый Abc", surface: .shadow, ink: 0xffffff, accent: 0x15141c, intensity: 0.75),
+              face: .archivo, secondary: false, entrance: nil),
+        .init(id: "text-template-158", title: "Печатный Abc на чёрной полосе",
+              treatment: .init(id: "text-template-158", title: "Печатный Abc на чёрной полосе", surface: .strip, ink: 0xfff8ed, accent: 0x16131e, intensity: 0.75),
+              face: .robotomono, secondary: false, entrance: nil),
+    ]
 
     private static let templates1: [TitleTemplateMaterial] = [
         .init(id: "text-template-001", title: "Abc с засечками на чёрной плашке", treatment: .init(id: "text-template-001", title: "Abc с засечками на чёрной плашке", surface: .strip, ink: 0xffffff, accent: 0x241e28, intensity: 0.42), face: .montserrat, secondary: false, entrance: nil),

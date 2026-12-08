@@ -680,10 +680,35 @@ struct Caption: Identifiable, Codable, Equatable {
     var titleTemplateID: String?
     var titleBubbleID: String?
     var titleSecondaryText: String?
+    var titleTemplateFields: [String: [String: String]]?
     var titleOpacity: Double?
     var fontFamily: CatalogFont?
     var highlightedWords: Bool?
     var words: [CaptionWord]?
+
+    func titleField(_ field: TitleTemplateField, in template: TitleTemplateMaterial) -> String {
+        if let value = titleTemplateFields?[template.id]?[field.id] { return value }
+        if titleTemplateID == template.id, template.fields.first?.id == field.id {
+            return titleSecondaryText ?? ""
+        }
+        return ""
+    }
+
+    mutating func setTitleField(_ text: String, field: TitleTemplateField, in template: TitleTemplateMaterial) {
+        var templates = titleTemplateFields ?? [:]
+        templates[template.id, default: [:]][field.id] = text
+        titleTemplateFields = templates
+    }
+
+    mutating func selectTitleTemplate(_ id: String?) {
+        guard id != titleTemplateID else { return }
+        if let legacy = titleSecondaryText, let current = ExpandedTitleCatalog.template(for: self),
+           let field = current.fields.first, titleTemplateFields?[current.id]?[field.id] == nil {
+            setTitleField(legacy, field: field, in: current)
+        }
+        titleSecondaryText = nil
+        titleTemplateID = id
+    }
 
     func appearance(elapsed: Double, duration: Double) -> TextMotion {
         let entrance = titleEntranceID ?? ExpandedTitleCatalog.template(for: self)?.entrance
@@ -731,7 +756,7 @@ struct Caption: Identifiable, Codable, Equatable {
         titleExitDuration = style.titleExitDuration
         titleLoopTempo = style.titleLoopTempo
         titleMaterialID = style.titleMaterialID
-        titleTemplateID = style.titleTemplateID
+        selectTitleTemplate(style.titleTemplateID)
         titleBubbleID = style.titleBubbleID
         titleOpacity = style.titleOpacity
         highlightedWords = style.highlightedWords

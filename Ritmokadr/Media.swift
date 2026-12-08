@@ -1836,15 +1836,20 @@ enum ExportSmoke {
     }
 
     private static func verifyCatalog(in folder: URL, source: Clip) async throws {
-        let cyrillic: Set<CatalogFont> = [.inter, .notosans, .notoserif, .comfortaa, .oswald, .playfairdisplay,
-                                         .caveat, .marckscript, .robotomono, .russoone, .rubik, .montserrat, .firasans]
         for family in CatalogFont.allCases {
             guard let font = family.font(size: 24) else { throw EditError.message("Bundled font not loaded: " + family.title) }
+            try require(family.scripts.contains(.latin), "Font has no catalog script information: " + family.title)
             let core = CTFontCreateWithName(font.fontName as CFString, 24, nil)
-            let letters = Array((cyrillic.contains(family) ? "AzАяЁёЩъ" : "Az").utf16)
-            var glyphs = Array(repeating: CGGlyph(0), count: letters.count)
-            try require(CTFontGetGlyphsForCharacters(core, letters, &glyphs, letters.count) && glyphs.allSatisfy { $0 != 0 },
-                        "Missing Latin or Cyrillic glyphs: " + family.title)
+            for script in family.scripts {
+                let characters = Array(script.sample.utf16)
+                var glyphs = Array(repeating: CGGlyph(0), count: characters.count)
+                try require(CTFontGetGlyphsForCharacters(core, characters, &glyphs, characters.count) && glyphs.allSatisfy { $0 != 0 },
+                            "Missing \(script.title) glyphs: " + family.title)
+            }
+        }
+        for script in CatalogFont.Script.allCases {
+            try require(CatalogFont.allCases.contains { $0.scripts.contains(script) },
+                        "The font catalog has no family for " + script.title)
         }
         try require(TitleMotionPreset.entrance.count == 50 && Set(TitleMotionPreset.entrance.map(\.id)).count == 50,
                     "The entrance animation catalog is incomplete")
@@ -1863,6 +1868,33 @@ enum ExportSmoke {
             material.apply(to: &templateText)
             try require(templateText.text == "Свой текст Aa" && TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
                         "Template cannot render editable text: " + material.id)
+        }
+        guard let credits = ExpandedTitleCatalog.templates.first(where: { $0.id == "text-template-087" }),
+              let firstField = credits.fields.first else {
+            throw EditError.message("The multi-field credits template is missing")
+        }
+        var creditText = Caption(clipID: source.id, text: "Режиссёр", start: 0, end: 1)
+        credits.apply(to: &creditText)
+        creditText.titleSecondaryText = "Имя из старого черновика"
+        try require(credits.fields.count == 5 && creditText.titleField(firstField, in: credits) == "Имя из старого черновика",
+                    "Credits lost the second line from an older draft")
+        credits.fields.dropFirst().forEach {
+            creditText.setTitleField("Независимая подпись " + $0.id, field: $0, in: credits)
+        }
+        creditText.selectTitleTemplate(nil)
+        credits.apply(to: &creditText)
+        let restoredCredits = try JSONDecoder().decode(Caption.self, from: JSONEncoder().encode(creditText))
+        try require(restoredCredits == creditText &&
+                    restoredCredits.titleField(firstField, in: credits) == "Имя из старого черновика" &&
+                    credits.fields.dropFirst().allSatisfy {
+                        restoredCredits.titleField($0, in: credits) == "Независимая подпись " + $0.id
+                    }, "Switching templates or reopening the draft lost a credits field")
+        let referenceCredits = TitleArtwork.image(restoredCredits, canvas: titleCanvas).pngData()
+        for field in credits.fields {
+            var changed = restoredCredits
+            changed.setTitleField("Другое значение для " + field.label, field: field, in: credits)
+            try require(TitleArtwork.image(changed, canvas: titleCanvas).pngData() != referenceCredits,
+                        "Editing a credits field did not reach the shared renderer: " + field.id)
         }
         for material in ExpandedTitleCatalog.effects {
             templateText.titleMaterialID = material.id
@@ -1958,11 +1990,13 @@ enum ExportSmoke {
         template.primary[1].sourceEnd = 0.4
         template.primary[2].sourceEnd = 0.4
         template.captions[0].placement = TitlePlacement(start: 0.02, end: 0.5)
-        guard let twoLineTitle = ExpandedTitleCatalog.templates.first(where: { $0.secondary }) else {
-            throw EditError.message("The text catalog has no editable two-line templates")
+        guard let creditsTemplate = ExpandedTitleCatalog.templates.first(where: { $0.id == "text-template-087" }) else {
+            throw EditError.message("The text catalog has no editable credits template")
         }
-        twoLineTitle.apply(to: &template.captions[0])
-        template.captions[0].titleSecondaryText = "Длинная дополнительная строка для экспорта Aa"
+        creditsTemplate.apply(to: &template.captions[0])
+        for field in creditsTemplate.fields {
+            template.captions[0].setTitleField("Редактируемое поле экспорта " + field.label, field: field, in: creditsTemplate)
+        }
         template.captions[0].titleMaterialID = ExpandedTitleCatalog.effects[0].id
         template.captions[0].titleBubbleID = ExpandedTitleCatalog.bubbles[0].id
         template.captions[0].titleEntranceID = TitleMotionPreset.entrance[0].id

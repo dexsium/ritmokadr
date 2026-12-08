@@ -541,7 +541,10 @@ enum TitleArtwork {
     }()
 
     static func image(_ caption: Caption, canvas: CGSize, word: CaptionWord? = nil) -> UIImage {
-        let content: [String] = [caption.text, String(caption.size), String(caption.outline), String(caption.serif)]
+        let template = ExpandedTitleCatalog.template(for: caption)
+        let fields = template?.fields ?? []
+        let fieldValues = template.map { material in fields.map { caption.titleField($0, in: material) } } ?? []
+        let content: [String] = [caption.text, String(caption.size), String(caption.outline), String(caption.serif)] + fieldValues
         let styleNames: [String] = [caption.typeface?.rawValue ?? "", caption.weight?.rawValue ?? "",
                                     caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
                                     caption.alignment?.rawValue ?? ""]
@@ -573,7 +576,6 @@ enum TitleArtwork {
         case .mono: design = .monospaced
         }
         let system = base.fontDescriptor.withDesign(design).map { UIFont(descriptor: $0, size: size) } ?? base
-        let template = ExpandedTitleCatalog.template(for: caption)
         let font = (caption.fontFamily ?? template?.face)?.font(size: size, weight: caption.weight ?? .semibold) ?? system
         let color: UIColor
         switch caption.palette ?? .white {
@@ -624,21 +626,51 @@ enum TitleArtwork {
             default: break
             }
         }
-        let text = NSMutableAttributedString(string: caption.text, attributes: attributes)
+        var primaryAttributes = attributes
+        if let rgb = template?.primaryFieldBackground { primaryAttributes[.backgroundColor] = TitleTreatment.color(rgb) }
+        if let rgb = template?.primaryFieldInk, caption.titleMaterialID == nil { primaryAttributes[.foregroundColor] = TitleTreatment.color(rgb) }
+        let text = NSMutableAttributedString(string: caption.text, attributes: primaryAttributes)
         if let word, NSMaxRange(word.range) <= text.length {
             text.addAttribute(.foregroundColor, value: UIColor(red: 0.79, green: 0.99, blue: 0.39, alpha: 1), range: word.range)
         }
-        if template?.secondary == true, let secondary = caption.titleSecondaryText, !secondary.isEmpty {
-            var secondaryStyle = attributes
-            secondaryStyle[.font] = font.withSize(size * 0.62)
-            text.append(NSAttributedString(string: "\n" + secondary, attributes: secondaryStyle))
+        for (field, value) in zip(fields, fieldValues) where !value.isEmpty {
+            var fieldStyle = attributes
+            fieldStyle[.font] = font.withSize(size * field.scale)
+            if let rgb = field.background { fieldStyle[.backgroundColor] = TitleTreatment.color(rgb) }
+            if let rgb = field.ink, caption.titleMaterialID == nil { fieldStyle[.foregroundColor] = TitleTreatment.color(rgb) }
+            text.append(NSAttributedString(string: "\n", attributes: attributes))
+            text.append(NSAttributedString(string: value, attributes: fieldStyle))
         }
         let padding = max(canvas.width * 20 / 1080, treatment == nil ? 0 : size * 0.48)
         let top = padding * 0.2
         let maxWidth = canvas.width * 0.9
         let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
-        let measure = text.boundingRect(with: CGSize(width: maxWidth - padding, height: canvas.height),
-                                        options: options, context: nil)
+        let textWidth = max(1, maxWidth - padding)
+        let measureBounds = CGSize(width: textWidth, height: .greatestFiniteMagnitude)
+        let maxTextHeight = max(1, canvas.height * 0.55 - max(canvas.width * 12 / 1080, size * 0.32))
+        var measure = text.boundingRect(with: measureBounds, options: options, context: nil)
+        if fieldValues.contains(where: { !$0.isEmpty }), measure.height > maxTextHeight {
+            let fonts: [(NSRange, UIFont)] = {
+                var runs: [(NSRange, UIFont)] = []
+                text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+                    if let font = value as? UIFont { runs.append((range, font)) }
+                }
+                return runs
+            }()
+            var low: CGFloat = 0
+            var high: CGFloat = 1
+            for _ in 0..<10 {
+                let scale = (low + high) / 2
+                for (range, font) in fonts { text.addAttribute(.font, value: font.withSize(max(1, font.pointSize * scale)), range: range) }
+                if text.boundingRect(with: measureBounds, options: options, context: nil).height <= maxTextHeight {
+                    low = scale
+                } else {
+                    high = scale
+                }
+            }
+            for (range, font) in fonts { text.addAttribute(.font, value: font.withSize(max(1, font.pointSize * low)), range: range) }
+            measure = text.boundingRect(with: measureBounds, options: options, context: nil)
+        }
         let width = min(maxWidth, max(padding + 1, ceil(measure.width + padding)))
         let height = min(canvas.height * 0.55,
                          ceil(measure.height) + max(canvas.width * 12 / 1080, size * 0.32))

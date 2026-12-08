@@ -4602,14 +4602,15 @@ private struct TitleStudio: View {
                 .buttonStyle(.plain).accessibilityLabel("Отменить правки текста")
             ZStack(alignment: .topLeading) {
                 if draft.text.isEmpty {
-                    Text("Введите текст").foregroundStyle(.secondary).padding(.horizontal, 9).padding(.top, 12)
+                    Text(ExpandedTitleCatalog.template(for: draft)?.primaryLabel ?? "Введите текст")
+                        .foregroundStyle(.secondary).padding(.horizontal, 9).padding(.top, 12)
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $draft.text)
                     .font(.body).focused($typing)
                     .scrollContentBackground(.hidden)
                     .padding(4)
-                    .accessibilityLabel("Текст титра")
+                    .accessibilityLabel(ExpandedTitleCatalog.template(for: draft)?.primaryLabel ?? "Текст титра")
             }.frame(height: 52)
                 .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
             if delete != nil {
@@ -4632,11 +4633,23 @@ private struct TitleStudio: View {
             }.buttonStyle(.plain)
                 .accessibilityLabel("Сохранить текст")
         }
-        if ExpandedTitleCatalog.template(for: draft)?.secondary == true {
-            TextField("Дополнительная строка", text: Binding(get: { draft.titleSecondaryText ?? "" },
-                                                           set: { draft.titleSecondaryText = $0 }))
-                .textFieldStyle(.roundedBorder)
+        if let template = ExpandedTitleCatalog.template(for: draft), !template.fields.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(template.primaryLabel).font(.caption.weight(.medium))
+                    ForEach(template.fields) { field in
+                        TextField(field.label, text: Binding(
+                            get: { draft.titleField(field, in: template) },
+                            set: { draft.setTitleField($0, field: field, in: template) }
+                        ), axis: .vertical)
+                        .accessibilityLabel(field.label)
+                        .textFieldStyle(.roundedBorder)
+                    }
+                }
+            }
+            .frame(height: min(112, CGFloat(template.fields.count) * 42 + 20))
         }
+
     }
 
     private var sample: some View {
@@ -4662,7 +4675,7 @@ private struct TitleStudio: View {
         case .templates:
             catalogFilters(["С подстрочником", "Анимированные"])
             LazyVGrid(columns: columns(4), spacing: 7) {
-                card("По умолчанию", selected: draft.titleTemplateID == nil) { draft.titleTemplateID = nil } preview: {
+                card("По умолчанию", selected: draft.titleTemplateID == nil) { draft.selectTitleTemplate(nil) } preview: {
                     Image(systemName: "minus.circle")
                 }
                 ForEach(ExpandedTitleCatalog.templates.filter(templateVisible)) { material in
@@ -4670,14 +4683,16 @@ private struct TitleStudio: View {
                 }
             }
         case .fonts:
-            catalogFilters(["Кириллица", "Латиница"])
+            catalogFilters(CatalogFont.Script.allCases.map(\.title))
             LazyVGrid(columns: columns(3), spacing: 7) {
-                card("Системный", selected: draft.fontFamily == nil) { draft.fontFamily = nil } preview: { Text(sampleText) }
-                ForEach(CatalogFont.allCases.filter { visible($0.title, id: "font-" + $0.id) &&
-                    (category != "Кириллица" || $0.supportsCyrillic) }) { face in
+                if visible("Системный", id: "font-system") && category == nil {
+                    card("Системный", selected: draft.fontFamily == nil) { draft.fontFamily = nil } preview: { Text(sampleText) }
+                        .contextMenu { favoriteAction("font-system") }
+                }
+                ForEach(CatalogFont.allCases.filter(fontVisible)) { face in
                     let id = "font-" + face.id
                     card(face.title, selected: face == draft.fontFamily) { draft.fontFamily = face } preview: {
-                        Text(sampleText).font(face.font(size: 23, weight: draft.weight ?? .regular).map { Font($0) } ?? .system(size: 23))
+                        Text(fontSample(for: face)).font(face.font(size: 23, weight: draft.weight ?? .regular).map { Font($0) } ?? .system(size: 23))
                             .lineLimit(1).minimumScaleFactor(0.35)
                     }.contextMenu { favoriteAction(id) }
                 }
@@ -4767,8 +4782,21 @@ private struct TitleStudio: View {
         (query.isEmpty || name.localizedCaseInsensitiveContains(query)) && (!favoritesOnly || favorites.contains(id))
     }
 
+    private func fontVisible(_ face: CatalogFont) -> Bool {
+        face.matches(query.trimmingCharacters(in: .whitespacesAndNewlines)) &&
+            (!favoritesOnly || favorites.contains("font-" + face.id)) &&
+            (category == nil || face.scripts.contains { $0.title == category })
+    }
+
+    private func fontSample(for face: CatalogFont) -> String {
+        if draft.text.isEmpty, let script = face.scripts.first(where: { $0.title == category }) {
+            return script.sample
+        }
+        return sampleText
+    }
+
     private func templateVisible(_ material: TitleTemplateMaterial) -> Bool {
-        visible(material.title, id: material.id) && (category != "С подстрочником" || material.secondary) &&
+        visible(material.title, id: material.id) && (category != "С подстрочником" || !material.fields.isEmpty) &&
             (category != "Анимированные" || material.entrance != nil)
     }
 
@@ -4798,6 +4826,11 @@ private struct TitleStudio: View {
     private func varPreviewCard(_ material: TitleTemplateMaterial) -> some View {
         var preview = draft
         material.apply(to: &preview)
+        if draft.titleTemplateID != material.id {
+            for field in material.fields where preview.titleField(field, in: material).isEmpty {
+                preview.setTitleField(field.label, field: field, in: material)
+            }
+        }
         return card(material.title, selected: draft.titleTemplateID == material.id) {
             material.apply(to: &draft)
         } preview: { renderedSample(preview, height: 37) }
