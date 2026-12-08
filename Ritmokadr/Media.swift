@@ -200,9 +200,16 @@ final class ExportSession: ObservableObject {
             let attempt = ExportCancellation()
             cancellation = attempt
             let forceSoftware = !foreground && !needsForegroundRenderer
+            #if DEBUG
+            let audit = ProcessInfo.processInfo.arguments.contains("--trace-upscale-export") ? UpscaleAudit() : nil
+            let traceFile = URL.documentsDirectory.appendingPathComponent("AI-export-\(UUID().uuidString).txt")
+            defer { try? audit?.report.write(to: traceFile, atomically: true, encoding: .utf8) }
+            #else
+            let audit: UpscaleAudit? = nil
+            #endif
             do {
                 let plan = try await RenderPlan.make(project, media: media, profile: profile, backgroundSafe: true,
-                                                     forceSoftware: forceSoftware, cancellation: attempt)
+                                                     forceSoftware: forceSoftware, cancellation: attempt, audit: audit)
                 needsForegroundRenderer = plan.usesAppleUpscale
                 if !foreground && needsForegroundRenderer { interruptAttempt() }
                 if attempt.isCancelled { throw CancellationError() }
