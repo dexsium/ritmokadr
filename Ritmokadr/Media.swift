@@ -1712,7 +1712,10 @@ enum ExportSmoke {
         let compressed = UpscaleSourceQuality(artifacts: 0.6, softness: 0.55, noise: 0.26, motion: 0.19)
         let soft = UpscaleSourceQuality(artifacts: 0.1, softness: 0.8, noise: 0.16, motion: 0.2)
         let moving = UpscaleSourceQuality(artifacts: 0.1, softness: 0.8, noise: 0.16, motion: 0.8)
-        try require(UpscaleModel.autoCandidates(shortEdge: 720, quality: clean).first == .esr4 &&
+        try require(UpscaleModel.autoCandidates(shortEdge: 720, quality: clean) == [.esr2, .esr4] &&
+                    UpscaleModel.autoCandidates(shortEdge: 720, quality: soft) == [.esr2, .esr4] &&
+                    UpscaleModel.autoCandidates(shortEdge: 720, quality: moving) == [.esr2, .esr4] &&
+                    UpscaleModel.autoCandidates(shortEdge: 720, quality: nil).first == .esr4 &&
                     UpscaleModel.autoCandidates(shortEdge: 720, quality: compressed).first == .esr4 &&
                     UpscaleModel.autoCandidates(shortEdge: 720, quality: clean, target2K: true).first == .piper &&
                     UpscaleModel.autoCandidates(shortEdge: 720, quality: compressed, target2K: true).first == .esr4 &&

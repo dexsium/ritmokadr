@@ -66,6 +66,10 @@ enum UpscaleModel: String, Codable, CaseIterable {
     static func autoCandidates(shortEdge: Double, quality: UpscaleSourceQuality?, target2K: Bool = false) -> [Self] {
         if shortEdge <= 800 {
             if target2K, let quality, !quality.needsRestoration { return [.piper, .esr4, .esr2] }
+            if !target2K, let quality, !quality.hasCompressionArtifacts {
+                // The 720p benchmark includes motion-softened fur that x4 smoothed further.
+                return [.esr2, .esr4]
+            }
             return target2K ? [.esr4, .esr2, .piper] : [.esr4, .esr2]
         }
         if quality?.needsRestoration == true { return [.esr2, .piper] }
@@ -95,10 +99,12 @@ struct UpscaleSourceQuality {
     let noise: Double
     let motion: Double
 
-    var needsRestoration: Bool { artifacts >= 0.30 || (softness >= 0.64 && motion < 0.48 && noise < 0.54) }
+    var hasCompressionArtifacts: Bool { artifacts >= 0.30 }
+
+    var needsRestoration: Bool { hasCompressionArtifacts || (softness >= 0.64 && motion < 0.48 && noise < 0.54) }
 
     var description: String {
-        if artifacts >= 0.30 { return "заметное сжатие" }
+        if hasCompressionArtifacts { return "заметное сжатие" }
         if motion >= 0.48 { return "много движения" }
         if noise >= 0.54 { return "заметный шум" }
         if softness >= 0.64 { return "мягкие детали" }
