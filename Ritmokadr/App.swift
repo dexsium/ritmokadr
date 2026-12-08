@@ -2037,7 +2037,9 @@ struct Editor: View {
     }
 
     private func previewTitle(_ line: Caption, canvas: CGRect, elapsed: Double, duration: Double, word: CaptionWord?) -> some View {
-        let artwork = TitleArtwork.image(line, canvas: project.canvasSize, word: word)
+        let motion = line.appearance(elapsed: elapsed, duration: duration)
+        let bitmap = TitleArtwork.image(line, canvas: project.canvasSize, word: word)
+        let artwork = TitleArtwork.animated(bitmap, motion: motion)
         let ratio = canvas.width / project.canvasSize.width
         let size = CGSize(width: artwork.size.width * ratio, height: artwork.size.height * ratio)
         let base = TitleArtwork.frame(line, artwork: size, canvas: canvas.size)
@@ -2046,7 +2048,6 @@ struct Editor: View {
         let scale = titleScale((line.canvasScale ?? 1) * (change?.magnification ?? 1))
         let rotation = (line.canvasRotation ?? 0) + (change?.degrees ?? 0)
         let rect = TitleArtwork.frame(line, artwork: size, canvas: canvas.size, position: position)
-        let motion = line.appearance(elapsed: elapsed, duration: duration)
         let selected = selectedCaption == line.id
         let motionOffset = motion.offset * canvas.height
         let image = Image(uiImage: artwork)
@@ -4659,7 +4660,7 @@ private struct TitleStudio: View {
             TimelineView(.animation(paused: tab != .animation)) { context in
                 let age = tab == .animation ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) : 1
                 let motion = draft.appearance(elapsed: age, duration: 1.6)
-                renderedSample(draft, height: 85)
+                renderedSample(draft, height: 85, motion: motion)
                     .mask(alignment: .leading) { GeometryReader { proxy in Rectangle().frame(width: proxy.size.width * motion.reveal) } }
                     .scaleEffect(motion.scale)
                     .rotationEffect(.degrees(motion.degrees))
@@ -4731,7 +4732,7 @@ private struct TitleStudio: View {
                         TimelineView(.animation(minimumInterval: 0.083)) { context in
                             let time = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5) / 1.5
                             let motion = phase == .loop ? material.loop(time) : material.motion(phase == .exit ? 1 - time : time)
-                            Text(sampleText).font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.45)
+                            renderedSample(draft, height: 31, motion: motion)
                                 .mask(alignment: .leading) { GeometryReader { proxy in Rectangle().frame(width: proxy.size.width * motion.reveal) } }
                                 .rotationEffect(.degrees(motion.degrees)).scaleEffect(motion.scale)
                                 .opacity(motion.opacity).offset(x: motion.x * 52, y: -motion.offset * 60)
@@ -4848,11 +4849,11 @@ private struct TitleStudio: View {
             .contextMenu { favoriteAction(material.id) }
     }
 
-    private func renderedSample(_ caption: Caption, height: CGFloat) -> some View {
+    private func renderedSample(_ caption: Caption, height: CGFloat, motion: TextMotion = TextMotion()) -> some View {
         var sample = caption
         if sample.text.isEmpty { sample.text = "Аа Aa" }
         let bitmap = TitleArtwork.image(sample, canvas: CGSize(width: 420, height: 250))
-        return Image(uiImage: bitmap).resizable().scaledToFit().frame(maxHeight: height)
+        return Image(uiImage: TitleArtwork.animated(bitmap, motion: motion)).resizable().scaledToFit().frame(maxHeight: height)
     }
 
     private var styleControls: some View {

@@ -348,6 +348,15 @@ enum TextAnimationPhase: String, CaseIterable, Identifiable {
 }
 
 struct TextMotion {
+    struct Detail {
+        enum Kind { case particles, cursor, flare, flame, smoke, wires, split, echoes, chromatic }
+        let kind: Kind
+        let color: UInt32
+        let progress: Double
+        var strength: Double { sin(progress * .pi) }
+    }
+
+    var detail: Detail?
     var opacity = 1.0
     var offset = 0.0
     var scale = 1.0
@@ -362,6 +371,7 @@ struct TextMotion {
         x += other.x
         degrees += other.degrees
         reveal = min(reveal, other.reveal)
+        if let detail = other.detail { self.detail = detail }
     }
 }
 
@@ -374,6 +384,31 @@ struct TitleMotionPreset: Identifiable {
     let direction: Double
 
     func motion(_ progress: Double) -> TextMotion {
+        let t = min(1, max(0, progress))
+        var result = basicMotion(t)
+        if let detail = Self.details[id], t > 0, t < 1 {
+            result.detail = .init(kind: detail.0, color: detail.1, progress: t)
+        }
+        return result
+    }
+
+    private static let details: [String: (TextMotion.Detail.Kind, UInt32)] = [
+        "particles": (.particles, 0xd7e9ff), "neon-yellow": (.cursor, 0xf8ef48),
+        "dream": (.flare, 0xf5ebff), "flame-flash": (.flame, 0xf97038),
+        "smoke": (.smoke, 0xe9ebf2), "shine-slide": (.flare, 0xb9e8ff),
+        "ray-cursor": (.cursor, 0xaaaaff), "soft-entry": (.smoke, 0xc3c5cf),
+        "glitch-swing": (.chromatic, 0xef68a7), "typewriter": (.cursor, 0xffffff),
+        "burn": (.flame, 0xffc241), "phantom": (.flare, 0xd8d3fb),
+        "cyber": (.chromatic, 0x52eeec), "dust": (.particles, 0xffce73),
+        "fire-lunge": (.flame, 0xfc3e32), "bracket": (.cursor, 0xf4f2ff),
+        "amber-line": (.cursor, 0xffb455), "stripe": (.flare, 0x82c9ff),
+        "gold-wire": (.wires, 0xffb843), "silk-fire": (.wires, 0xffe6ba),
+        "both-sides": (.split, 0xe8edff), "progression": (.echoes, 0x908ba5),
+        "spam": (.echoes, 0xfff9f2), "moire": (.chromatic, 0xcd88fb),
+        "layer-shadow": (.echoes, 0xaf5aff)
+    ]
+
+    private func basicMotion(_ progress: Double) -> TextMotion {
         let t = min(1, max(0, progress))
         let ease = 1 - pow(1 - t, 3)
         let tail = 1 - ease
@@ -411,9 +446,9 @@ struct TitleMotionPreset: Identifiable {
 
     static let entrance: [Self] = [
         make("single", "По одному", .steps, 5), make("type-two", "Тип 2", .steps, 12, -1),
-        make("particles", "Появление частиц", .glitch, 5.2), make("letters", "Буква за буквой", .steps, 18),
+        make("particles", "Появление частиц", .wipe, 1.18), make("letters", "Буква за буквой", .steps, 18),
         make("dark-fade", "Затемнение", .fade, 1.9), make("wipe-right", "Стирание вправо", .wipe, 1),
-        make("unfold", "Разворачивающийся…", .turn, 28), make("neon-yellow", "Жёлтый неон", .flash, 10),
+        make("unfold", "Разворачивающийся…", .turn, 28), make("neon-yellow", "Жёлтый неон", .wipe, 0.62),
         make("dream", "Свет мечты", .flash, 2), make("flame-flash", "Вспышка пламени", .flash, 5),
         make("smoke", "Дымовой поток", .wave, 1.4), make("shine-slide", "Слайд с сиянием", .side, 0.12),
         make("zoom-in", "Приближение и раз…", .scale, 0.42), make("lift-a", "Подъём", .rise, 0.10, -1),
@@ -430,7 +465,7 @@ struct TitleMotionPreset: Identifiable {
         make("fire-lunge", "Огненный рывок", .scale, 0.65), make("bracket", "Курсор-скобка", .steps, 9),
         make("amber-line", "Янтарная линия", .wipe, 1.6), make("stripe", "Полосный удар-I", .wipe, 2.2),
         make("gold-wire", "Золотые проволоки", .wave, 4.8), make("stun", "Ошеломляющее по…", .scale, 0.6, -1),
-        make("silk-fire", "Шелковистый огонь", .wave, 3.4, -1), make("both-sides", "Из разных сторон", .side, 0.32),
+        make("silk-fire", "Шелковистый огонь", .wave, 3.4, -1), make("both-sides", "Из разных сторон", .fade, 0.82),
         make("manifest", "Манифестация", .turn, 16, -1), make("progression", "Прогрессия", .wipe, 0.4),
         make("spam", "Спам текста", .glitch, 7.4), make("moire", "Муаровый глитч", .glitch, 9.2, -1),
         make("lift-b", "Подъём · волна", .wave, 6, -1), make("layer-shadow", "Многослойные тени", .scale, 0.28),

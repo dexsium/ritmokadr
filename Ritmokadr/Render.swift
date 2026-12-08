@@ -411,11 +411,12 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let bitmap = TitleArtwork.image(caption, canvas: canvas.size, word: cue.word(at: compositionTime))
                     if let cgImage = bitmap.cgImage {
                         let rect = TitleArtwork.frame(caption, artwork: bitmap.size, canvas: canvas.size)
-                        let title = CIImage(cgImage: cgImage).transformed(by: CGAffineTransform(
-                            translationX: canvas.minX + rect.minX, y: canvas.maxY - rect.maxY))
                         let age = compositionTime - cue.range.lowerBound
                         let length = cue.range.upperBound - cue.range.lowerBound
                         let motion = caption.appearance(elapsed: age, duration: length)
+                        let painted = TitleArtwork.animated(bitmap, motion: motion)
+                        let title = CIImage(cgImage: painted.cgImage ?? cgImage).transformed(by: CGAffineTransform(
+                            translationX: canvas.minX + rect.minX, y: canvas.maxY - rect.maxY))
                         let center = title.extent
                         let scale = motion.scale * (caption.canvasScale ?? 1)
                         let angle = -((caption.canvasRotation ?? 0) + motion.degrees) * .pi / 180
@@ -711,6 +712,80 @@ enum TitleArtwork {
         }
         cache.setObject(bitmap, forKey: key, cost: Int(bitmap.size.width * bitmap.size.height) * 4)
         return bitmap
+    }
+
+    static func animated(_ bitmap: UIImage, motion: TextMotion) -> UIImage {
+        guard let detail = motion.detail, detail.strength > 0.01,
+              bitmap.size.width >= 1, bitmap.size.height >= 1 else { return bitmap }
+        let size = bitmap.size
+        let w = size.width
+        let h = size.height
+        let t = CGFloat(detail.progress)
+        let strength = CGFloat(detail.strength)
+        let color = TitleTreatment.color(detail.color)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+            let context = renderer.cgContext
+            let bounds = CGRect(origin: .zero, size: size)
+            switch detail.kind {
+            case .particles, .smoke, .flame:
+                let smoke = detail.kind == .smoke
+                let flame = detail.kind == .flame
+                let origin = flame ? 0.82 : 0.55
+                for index in 0..<24 {
+                    let seed = CGFloat((index * 37) % 97) / 97
+                    let phase = (t + CGFloat(index % 5) * 0.13).truncatingRemainder(dividingBy: 1)
+                    let radius = h * (smoke ? 0.08 + seed * 0.14 : 0.014 + seed * 0.045)
+                    let x = w * ((seed + (smoke ? t * 0.43 : t * 0.08)).truncatingRemainder(dividingBy: 1))
+                    let y = h * (origin - phase * (flame ? 0.56 : 0.32))
+                    let ink = flame && index.isMultiple(of: 3) ? TitleTreatment.color(0xffda73) : color
+                    context.setShadow(offset: .zero, blur: radius * 2, color: ink.cgColor)
+                    ink.withAlphaComponent(strength * (1 - phase) * (smoke ? 0.21 : 0.85)).setFill()
+                    let length = flame ? radius * 3.8 : radius * 2
+                    UIBezierPath(ovalIn: CGRect(x: x, y: y, width: radius * 2, height: length)).fill()
+                }
+                context.setShadow(offset: .zero, blur: 0, color: nil)
+            case .wires:
+                let path = UIBezierPath()
+                for row in 0..<5 {
+                    for point in 0...22 {
+                        let u = CGFloat(point) / 22
+                        let wave = sin(u * 15 + CGFloat(row) * 0.8 - t * 12)
+                        let y = h * (0.50 + wave * (0.06 + t * 0.12))
+                        let p = CGPoint(x: w * u, y: y)
+                        if point == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                    }
+                }
+                color.withAlphaComponent(strength * 0.86).setStroke()
+                path.lineWidth = max(1, h * 0.019)
+                path.stroke()
+            case .echoes, .chromatic, .split:
+                let copies = detail.kind == .echoes ? 7 : 2
+                for copy in 0..<copies {
+                    let side: CGFloat = copy.isMultiple(of: 2) ? -1 : 1
+                    let x = side * w * (1 - t) * (0.035 + CGFloat(copy) * 0.028)
+                    let y = side * h * (1 - t) * (0.04 + CGFloat(copy) * 0.04)
+                    context.saveGState()
+                    if detail.kind == .split {
+                        context.clip(to: CGRect(x: copy == 0 ? 0 : w / 2, y: 0, width: w / 2, height: h))
+                    }
+                    let echo = detail.kind == .chromatic && copy == 1 ? TitleTreatment.color(0x5ee8ff) : color
+                    bitmap.withTintColor(echo, renderingMode: .alwaysOriginal)
+                        .draw(in: bounds.offsetBy(dx: x, dy: y), blendMode: .normal, alpha: strength * 0.52)
+                    context.restoreGState()
+                }
+            case .cursor, .flare:
+                let x = w * (0.08 + 0.84 * t)
+                let radius = h * (detail.kind == .cursor ? 0.025 : 0.24)
+                context.setShadow(offset: .zero, blur: h * 0.13, color: color.cgColor)
+                color.withAlphaComponent(strength * 0.84).setFill()
+                let rect = CGRect(x: x - radius / 2, y: h * 0.21, width: max(1, radius), height: h * 0.56)
+                UIBezierPath(roundedRect: rect, cornerRadius: radius / 2).fill()
+                context.setShadow(offset: .zero, blur: 0, color: nil)
+            }
+            bitmap.draw(in: bounds)
+        }
     }
 
     private static func textShadow(_ color: UIColor, blur: CGFloat, offset: CGSize = .zero) -> NSShadow {

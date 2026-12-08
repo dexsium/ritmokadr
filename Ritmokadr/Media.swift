@@ -1861,6 +1861,22 @@ enum ExportSmoke {
             try require(samples[0].opacity < 0.8 && samples.last?.opacity == 1 &&
                         samples.allSatisfy { $0.reveal >= 0 && $0.reveal <= 1 && $0.scale.isFinite && $0.scale > 0 },
                         "Invalid motion preset: " + material.id)
+            let baseTitle = TitleArtwork.image(label, canvas: CGSize(width: 360, height: 240))
+            let basePNG = baseTitle.pngData()
+            let active = label.appearance(elapsed: 0.20, duration: 0.7)
+            let animated = TitleArtwork.animated(baseTitle, motion: active).pngData()
+            try require(basePNG != nil && animated != nil &&
+                        (active.detail == nil || animated != basePNG) &&
+                        TitleArtwork.animated(baseTitle, motion: samples[12]).pngData() == basePNG,
+                        "Entrance detail did not render or did not clear: " + material.id)
+            label.titleExitID = TitleMotionPreset.exits[0].id
+            label.titleLoopID = TitleMotionPreset.loops[0].id
+            label.titleEntranceDuration = 1
+            label.titleExitDuration = 1
+            let short = (0...6).map { label.appearance(elapsed: Double($0) * 0.02, duration: 0.12) }
+            try require(short.first?.opacity == 0 && short.last?.opacity == 0 &&
+                        short.allSatisfy { $0.opacity.isFinite && $0.scale > 0 },
+                        "Entrance, exit and loop conflict on a short title: " + material.id)
         }
         var templateText = Caption(clipID: source.id, text: "Свой текст Aa", start: 0, end: 1)
         templateText.titleSecondaryText = "Дополнительная строка"
