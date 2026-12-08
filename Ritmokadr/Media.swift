@@ -1346,7 +1346,8 @@ enum ExportSmoke {
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
             try await verifyTextEffectExport(in: folder, source: raw)
-            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries through the shared renderer and credits pixels in MP4, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            try await verifyAnimatedTitleExport(in: folder, source: raw)
+            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries, eight effect variants in MP4, animated title in 1080p and 4K H.264, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
@@ -2131,6 +2132,46 @@ enum ExportSmoke {
             let baseline = try await cleanFrames.image(at: time).image
             try verifyVisibleTreatment(reference: reference, delivered: delivered, baseline: baseline,
                                        name: material.id)
+        }
+    }
+
+    private static func verifyAnimatedTitleExport(in folder: URL, source: Clip) async throws {
+        var project = EditProject()
+        project.canvas = .landscape
+        project.primary = [source]
+        var caption = Caption(clipID: source.id, text: "Свет ART", start: 0, end: 0.25)
+        caption.size = 94
+        caption.canvasPosition = .init(x: 0.5, y: 0.5)
+        caption.placement = TitlePlacement(start: 0, end: 0.25)
+        caption.titleEntranceID = "flame-flash"
+        caption.titleMaterialID = "text-effect-077"
+        project.captions = [caption]
+        let time = timelineTime(2.0 / 30)
+        for profile in [OutputProfile.compatible, .ultraH264] {
+            let preview = try await RenderPlan.make(project, media: folder, profile: profile, preview: true)
+            let previewFrames = AVAssetImageGenerator(asset: preview.asset)
+            previewFrames.videoComposition = preview.video
+            var clean = project
+            clean.captions.removeAll()
+            let baseline = try await RenderPlan.make(clean, media: folder, profile: profile, preview: true)
+            let cleanFrames = AVAssetImageGenerator(asset: baseline.asset)
+            cleanFrames.videoComposition = baseline.video
+            let plan = try await RenderPlan.make(project, media: folder, profile: profile)
+            let url = folder.appendingPathComponent("animated-title-\(profile.outputResolution).mp4")
+            try await Exporter.write(plan, to: url) { _ in }
+            let actualFrames = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            for generator in [previewFrames, actualFrames, cleanFrames] {
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+            }
+            let reference = try await previewFrames.image(at: time).image
+            let actual = try await actualFrames.image(at: time).image
+            let cleanFrame = try await cleanFrames.image(at: time).image
+            let expectedSize = profile.dimensions(canvas: project.canvasSize)
+            try require(actual.width == Int(expectedSize.width) && actual.height == Int(expectedSize.height),
+                        "Incorrect animated title export dimensions: " + profile.outputResolution)
+            try verifyVisibleTreatment(reference: reference, delivered: actual, baseline: cleanFrame,
+                                       name: "Animated title " + profile.outputResolution)
         }
     }
 
