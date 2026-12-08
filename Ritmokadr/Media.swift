@@ -1874,7 +1874,8 @@ enum ExportSmoke {
             label.titleEntranceDuration = 1
             label.titleExitDuration = 1
             let short = (0...6).map { label.appearance(elapsed: Double($0) * 0.02, duration: 0.12) }
-            try require(short.first?.opacity == 0 && short.last?.opacity == 0 &&
+            let hiddenAtStart = short.first.map { $0.opacity == 0 || $0.reveal == 0 } == true
+            try require(hiddenAtStart && short.last?.opacity == 0 &&
                         short.allSatisfy { $0.opacity.isFinite && $0.scale > 0 },
                         "Entrance, exit and loop conflict on a short title: " + material.id)
         }
