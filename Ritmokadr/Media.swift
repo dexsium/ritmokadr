@@ -1168,6 +1168,7 @@ enum ExportSmoke {
                         "Comparison did not clamp the divider to the video edge")
             let source = folder.appendingPathComponent("source.mov")
             try await fixtureVideo(to: source)
+            try await verifySourceSlipExport(in: folder)
             let wideSource = folder.appendingPathComponent("wide.mov")
             try await fixtureVideo(to: wideSource, width: 320, height: 136)
             let wideClip = try await Media.ingest(wideSource, into: folder, audioOnly: false)
@@ -1442,6 +1443,38 @@ enum ExportSmoke {
         let size = try await track.load(.naturalSize)
         try require(size == CGSize(width: 2560, height: 1440) && project.requestedModel(for: clip) == .esr2,
                     "2K export changed the output dimensions or the saved AI choice")
+    }
+
+    private static func verifySourceSlipExport(in folder: URL) async throws {
+        let clip = Clip(file: "source.mov", name: "Slip fixture", kind: .video, sourceLength: 1, sourceEnd: 0.25)
+        var first = clip
+        first.id = UUID()
+        first.transition = 0.05
+        var middle = clip
+        middle.id = UUID()
+        middle.transition = 0.05
+        var last = clip
+        last.id = UUID()
+        var project = EditProject()
+        project.canvas = .landscape
+        project.primary = [first, middle, last]
+        let changed = try project.slippingSource(of: middle.id, by: 0.6)
+        let time = timelineTime((project.offset(of: middle.id) ?? 0) + 0.125)
+        let before = try await RenderPlan.make(project, media: folder, profile: .compact, preview: true)
+        let reference = AVAssetImageGenerator(asset: before.asset)
+        reference.videoComposition = before.video
+        reference.requestedTimeToleranceBefore = .zero
+        reference.requestedTimeToleranceAfter = .zero
+        let original = pixel(try await reference.image(at: time).image)
+        let plan = try await RenderPlan.make(changed, media: folder, profile: .compact)
+        let file = folder.appendingPathComponent("source-slip.mp4")
+        try await Exporter.write(plan, to: file) { _ in }
+        let result = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+        result.requestedTimeToleranceBefore = .zero
+        result.requestedTimeToleranceAfter = .zero
+        let exported = pixel(try await result.image(at: time).image)
+        try require(original[0] > original[2] + 40 && exported[2] > exported[0] + 40,
+                    "Source slip did not export the newly selected source frames")
     }
 
     private static func verifySourceSlip() throws {
