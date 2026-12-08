@@ -329,6 +329,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var position = 0.0
     var speed = 1.0
     var speedCurve: SpeedCurve?
+    var speedCurveSourceOffset: Double?
     var gain = 1.0
     var fade = 0.0
     var transition: Double?
@@ -384,11 +385,20 @@ struct Clip: Identifiable, Codable, Equatable {
         guard sourceLength > 0, let speedCurve else {
             return [SpeedSegment(start: sourceStart, end: sourceEnd, rate: speed)]
         }
+        if let offset = speedCurveSourceOffset, offset != 0 {
+            var reference = self
+            reference.speedCurveSourceOffset = nil
+            reference.sourceStart -= offset
+            reference.sourceEnd -= offset
+            return reference.speedSegments.map {
+                SpeedSegment(start: $0.start + offset, end: $0.end + offset, rate: $0.rate)
+            }
+        }
         if let knots = speedCurve.customPoints, knots.count > 1 {
             let window = speedCurve.sourceWindow
             let startTime = window?.first ?? 0
             let span = max(0.001, (window?.last ?? sourceLength) - startTime)
-            var times = [0.0]
+            var times = sourceStart < 0 ? [sourceStart, 0] : [0.0]
             for (left, right) in zip(knots, knots.dropFirst()) {
                 let interval = (right.time - left.time) / 6
                 for step in 0..<6 {
@@ -400,6 +410,7 @@ struct Clip: Identifiable, Codable, Equatable {
             let windowEnd = startTime + span
             if windowEnd > 0.000001 && windowEnd < sourceLength - 0.000001 { times.append(windowEnd) }
             times.append(sourceLength)
+            if sourceEnd > sourceLength { times.append(sourceEnd) }
             return zip(times, times.dropFirst()).compactMap { start, end in
                 let visibleStart = max(sourceStart, start)
                 let visibleEnd = min(sourceEnd, end)
@@ -415,7 +426,7 @@ struct Clip: Identifiable, Codable, Equatable {
         let points = [sourceStart] + cuts + [sourceEnd]
         return zip(points, points.dropFirst()).map { start, end in
             let cell = floor((start + end) * Double(count) / (2 * sourceLength))
-            let rate = speed * speedCurve.multiplier(at: (cell + 0.5) / Double(count))
+            let rate = speed * speedCurve.multiplier(at: min(1, max(0, (cell + 0.5) / Double(count))))
             return SpeedSegment(start: start, end: end, rate: max(0.125, min(8, rate)))
         }
     }
@@ -892,6 +903,7 @@ struct EditProject: Identifiable, Codable, Equatable {
         audioClip.position = offset(of: id) ?? source.position
         audioClip.speed = source.speed
         audioClip.speedCurve = source.speedCurve
+        audioClip.speedCurveSourceOffset = source.speedCurveSourceOffset
         audioClip.preservePitch = source.preservePitch
         audioClip.gain = source.gain > 0 ? source.gain : 1
         audioClip.fade = source.fade
@@ -1114,6 +1126,73 @@ struct ProjectHistory {
 }
 
 extension EditProject {
+    private func slipTargets(_ id: UUID) throws -> [Clip] {
+        let visuals = primary + overlays
+        guard let clip = visuals.first(where: { $0.id == id }), clip.kind == .video else {
+            throw EditError.message("Выберите видеоклип.")
+        }
+        let linked = try audio.filter { sound in
+            if let link = sound.linkedVideoID { return link == id }
+            guard clip.sourceAudioDetached == true, sound.isDialogue == true,
+                  sound.name.hasPrefix("Звук · "), sound.file == clip.file else { return false }
+            let candidates = visuals.filter { $0.sourceAudioDetached == true && $0.file == sound.file }
+            if candidates.count == 1 { return true }
+            let aligned = candidates.filter { abs((offset(of: $0.id) ?? $0.position) - sound.position) < frameStep }
+            guard aligned.count == 1 else {
+                throw EditError.message("У старой отделённой дорожки несколько возможных исходников. Сдвиг остановлен, чтобы звук не потерял синхронизацию.")
+            }
+            return aligned[0].id == id
+        }
+        return [clip] + linked
+    }
+
+    func sourceSlipBounds(for id: UUID) throws -> ClosedRange<Double> {
+        let targets = try slipTargets(id)
+        let lower = max(0, targets.map(\.sourceStart).min() ?? 0)
+        let upper = max(0, targets.map { $0.sourceLength - $0.sourceEnd }.min() ?? 0)
+        return -lower...upper
+    }
+
+    func slippingSource(of id: UUID, by delta: Double) throws -> EditProject {
+        let targets = try slipTargets(id)
+        let bounds = try sourceSlipBounds(for: id)
+        guard delta.isFinite && bounds.contains(delta) else {
+            throw EditError.message("Сдвиг выходит за пределы исходника или связанного звука.")
+        }
+        guard abs(delta) > 0.000001 else { return self }
+        func shifted(_ old: Clip) -> Clip {
+            var clip = old
+            clip.sourceStart += delta
+            clip.sourceEnd += delta
+            if clip.speedCurve != nil { clip.speedCurveSourceOffset = (clip.speedCurveSourceOffset ?? 0) + delta }
+            clip.motion = clip.motion?.map {
+                var key = $0
+                key.sourceTime += delta
+                return key
+            }
+            if var effect = clip.videoEffect {
+                effect.sourceStart += delta
+                effect.sourceEnd += delta
+                effect.keys = effect.keys?.map {
+                    var key = $0
+                    key.time += delta
+                    return key
+                }
+                clip.videoEffect = effect
+            }
+            return clip
+        }
+        var result = self
+        result.updateVisualClip(id) { $0 = shifted($0) }
+        let linked = Set(targets.dropFirst().map(\.id))
+        for i in result.audio.indices where linked.contains(result.audio[i].id) {
+            result.audio[i] = shifted(result.audio[i])
+            result.audio[i].linkedVideoID = id
+        }
+        try validateTrackLocks(in: result)
+        return result
+    }
+
     func isLocked(_ track: RippleTrack) -> Bool { lockedTracks?.contains(track) == true }
 
     func validateTrackLocks(in result: EditProject) throws {

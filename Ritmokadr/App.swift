@@ -428,6 +428,12 @@ private struct SpeedStudioDraft {
     var point = 0
 }
 
+private struct SourceSlipDraft {
+    let clipID: UUID
+    let bounds: ClosedRange<Double>
+    var delta = 0.0
+}
+
 private struct MotionStudioDraft {
     let clipID: UUID
     let pairs: [(UUID, UUID)]
@@ -513,6 +519,7 @@ struct Editor: View {
     @State private var deletingTitle: Caption?
     @State private var inspector: InspectorRoute?
     @State private var speedStudio: SpeedStudioDraft?
+    @State private var sourceSlip: SourceSlipDraft?
     @State private var motionStudio: MotionStudioDraft?
     @State private var curveAutoplay = false
     @State private var curveLoopSeeking = false
@@ -562,7 +569,9 @@ struct Editor: View {
                 timelineViewport
             }
             statusPanel
-            if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
+            if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
+                sourceSlipPanel(sourceSlip, clip: clip)
+            } else if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
                 speedStudioPanel(speedStudio, clip: clip)
             } else if let motionStudio {
                 motionStudioPanel(motionStudio)
@@ -857,6 +866,9 @@ struct Editor: View {
             textAction("Закрыть зазор", icon: "scissors") { openRippleDeletion() }
                 .disabled(project.timelineDuration <= 0)
             inspectorAction("Обрезка", icon: "arrow.left.and.right", tool: tool, mode: .trim)
+            if let active, active.kind == .video {
+                textAction("Сдвиг исходника", icon: "arrow.left.and.right.square") { openSourceSlip(active) }
+            }
             textAction("Скорость", icon: "speedometer") {
                 if let active, active.kind == .video { openSpeedStudio(active) }
                 else { inspector = InspectorRoute(tool: .audio, title: "Скорость", mode: .speed) }
@@ -1967,9 +1979,10 @@ struct Editor: View {
                     let start = project.offset(of: item.id) ?? 0
                     return titleTime >= start && titleTime < start + item.length
                 }
-                ForEach(project.captions) { line in
+                let titleProject = sourceSlipProject ?? project
+                ForEach(titleProject.captions) { line in
                     if (line.placement != nil || line.clipID == front?.id || project.audio.contains(where: { $0.id == line.clipID })),
-                       let cue = project.titleCue(line), titleTime >= cue.range.lowerBound, titleTime < cue.range.upperBound {
+                       let cue = titleProject.titleCue(line), titleTime >= cue.range.lowerBound, titleTime < cue.range.upperBound {
                         previewTitle(line, canvas: canvas, elapsed: titleTime - cue.range.lowerBound,
                                      duration: cue.range.upperBound - cue.range.lowerBound, word: cue.word(at: titleTime))
                     }
@@ -2972,6 +2985,63 @@ struct Editor: View {
         playCurveInterval(restart: true)
     }
 
+    private var sourceSlipProject: EditProject? {
+        guard let sourceSlip else { return nil }
+        return try? project.slippingSource(of: sourceSlip.clipID, by: sourceSlip.delta)
+    }
+
+    private func openSourceSlip(_ clip: Clip) {
+        do {
+            let bounds = try project.sourceSlipBounds(for: clip.id)
+            guard bounds.upperBound - bounds.lowerBound > 0.00001 else {
+                throw EditError.message("Обрежьте клип, чтобы появился запас исходника для сдвига.")
+            }
+            player.pause()
+            let start = project.offset(of: clip.id) ?? clip.position
+            seekInside(start...(start + clip.length))
+            sourceSlip = SourceSlipDraft(clipID: clip.id, bounds: bounds)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func sourceSlipPanel(_ draft: SourceSlipDraft, clip: Clip) -> some View {
+        let proposal = Result { try project.slippingSource(of: clip.id, by: draft.delta) }
+        let offset = project.offset(of: clip.id) ?? clip.position
+        let sourceRate = Double(clip.sourceFPS ?? Float(project.fps))
+        let frame = sourceRate.isFinite && sourceRate > 0 ? 1 / sourceRate : project.frameStep
+        return VStack(spacing: 8) {
+            HStack {
+                Button("Отмена") { player.pause(); sourceSlip = nil }
+                Spacer()
+                Text("Сдвиг исходника").font(.headline)
+                Spacer()
+                Button("Применить") {
+                    if case .success(let update) = proposal {
+                        player.pause()
+                        sourceSlip = nil
+                        edit { $0 = update }
+                    }
+                }.fontWeight(.semibold).disabled(abs(draft.delta) < 0.000001 || (try? proposal.get()) == nil)
+            }
+            Text("Исходник \(stamp(clip.sourceStart + draft.delta)) – \(stamp(clip.sourceEnd + draft.delta))")
+                .font(.subheadline.monospacedDigit())
+            Text("На таймлайне \(stamp(offset)) · длительность \(stamp(clip.length))")
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            HStack {
+                Button {
+                    sourceSlip?.delta = max(draft.bounds.lowerBound, draft.delta - frame)
+                } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Сдвинуть исходник на кадр назад")
+                Slider(value: Binding(get: { draft.delta }, set: { sourceSlip?.delta = $0 }), in: draft.bounds)
+                    .accessibilityLabel("Сдвиг внутри исходника")
+                Button {
+                    sourceSlip?.delta = min(draft.bounds.upperBound, draft.delta + frame)
+                } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Сдвинуть исходник на кадр вперёд")
+            }
+            if case .failure(let issue) = proposal {
+                Text(issue.localizedDescription).font(.caption).foregroundStyle(.orange)
+            }
+        }.padding(12).background(surface)
+    }
+
     private func applyMotionStudio(_ draft: MotionStudioDraft, to project: inout EditProject) {
         project.updateVisualClip(draft.clipID) { clip in
             for change in draft.changes {
@@ -3092,7 +3162,8 @@ struct Editor: View {
 
     private func studioCurve(_ rates: [Double], for clip: Clip) -> SpeedCurve {
         var curve = SpeedCurve.custom(rates)
-        curve.sourceWindow = [clip.sourceStart, clip.sourceEnd]
+        let offset = clip.speedCurveSourceOffset ?? 0
+        curve.sourceWindow = [clip.sourceStart - offset, clip.sourceEnd - offset]
         return curve
     }
 
@@ -3212,8 +3283,9 @@ struct Editor: View {
         player.pause()
         var candidate = clip
         candidate.speedCurve = curve
-        let start = curve.sourceWindow?.first ?? clip.sourceStart
-        let end = curve.sourceWindow?.last ?? clip.sourceEnd
+        let referenceOffset = clip.speedCurveSourceOffset ?? 0
+        let start = curve.sourceWindow?.first.map { $0 + referenceOffset } ?? clip.sourceStart
+        let end = curve.sourceWindow?.last.map { $0 + referenceOffset } ?? clip.sourceEnd
         let source = min(clip.sourceEnd, max(clip.sourceStart, start + (end - start) * fraction))
         let offset = project.offset(of: clip.id) ?? clip.position
         let installed = displayedSpeedClip ?? clip
@@ -3254,6 +3326,7 @@ struct Editor: View {
             reversed.sourceStart = mapped(clip.sourceEnd)
             reversed.sourceEnd = mapped(clip.sourceStart)
             reversed.speedCurve = clip.speedCurve?.reversed(sourceLength: clip.sourceLength)
+            reversed.speedCurveSourceOffset = clip.speedCurveSourceOffset.map { -$0 }
             reversed.isReversed = clip.isReversed != true
             reversed.cleanAudioFile = nil
             if var effect = reversed.videoEffect {
@@ -3414,7 +3487,7 @@ struct Editor: View {
     }
 
     private var previewRequest: PreviewRequest {
-        var video = project
+        var video = sourceSlipProject ?? project
         materialDraft?.apply(to: &video)
         if let motionStudio { applyMotionStudio(motionStudio, to: &video) }
         if let speedStudio {
@@ -3480,8 +3553,11 @@ struct Editor: View {
             let points = curve.points
             guard points.count > 1 else { return nil }
             let index = min(speedStudio.point, points.count - 2)
-            let start = curve.sourceWindow?.first ?? (curve.customPoints == nil ? 0 : clip.sourceStart)
-            let end = curve.sourceWindow?.last ?? (curve.customPoints == nil ? clip.sourceLength : clip.sourceEnd)
+            let referenceOffset = clip.speedCurveSourceOffset ?? 0
+            let start = curve.sourceWindow?.first.map { $0 + referenceOffset }
+                ?? (curve.customPoints == nil ? referenceOffset : clip.sourceStart)
+            let end = curve.sourceWindow?.last.map { $0 + referenceOffset }
+                ?? (curve.customPoints == nil ? clip.sourceLength + referenceOffset : clip.sourceEnd)
             let segment = (0..<(points.count - 1)).min { a, b in
                 func distance(_ i: Int) -> Int {
                     let lower = start + (end - start) * points[i].time
@@ -3521,7 +3597,7 @@ struct Editor: View {
     }
 
     private func refresh(_ request: PreviewRequest) async {
-        if speedStudio?.editingGraph == true {
+        if speedStudio?.editingGraph == true || sourceSlip != nil {
             try? await Task.sleep(for: .milliseconds(90))
             guard !Task.isCancelled, request == previewRequest else { return }
         }

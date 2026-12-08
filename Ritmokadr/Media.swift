@@ -1190,6 +1190,7 @@ enum ExportSmoke {
             try verifyMotionCurves(using: clip)
             try verifyRippleDeletion()
             try verifyGroupedTimeline()
+            try verifySourceSlip()
             var customSpeed = SpeedCurve.ramp
             customSpeed.middlePosition = 0.3
             try require(abs(customSpeed.multiplier(at: 0.3) - customSpeed.middle) < 0.001 &&
@@ -1441,6 +1442,63 @@ enum ExportSmoke {
         let size = try await track.load(.naturalSize)
         try require(size == CGSize(width: 2560, height: 1440) && project.requestedModel(for: clip) == .esr2,
                     "2K export changed the output dimensions or the saved AI choice")
+    }
+
+    private static func verifySourceSlip() throws {
+        var project = EditProject()
+        var before = Clip(file: "before.mov", name: "Before", kind: .video, sourceLength: 4, sourceEnd: 4)
+        before.transition = 0.3
+        var item = Clip(file: "slip.mov", name: "Slip", kind: .video, sourceLength: 9, sourceStart: 2, sourceEnd: 6)
+        item.transition = 0.4
+        item.transitionMaterial = .slide
+        item.transitionDirection = .right
+        item.speedCurve = .custom([0.6, 1.7, 0.5, 1])
+        item.motion = [MotionKey(sourceTime: 3, x: 0, y: 0, zoom: 1, opacity: 1),
+                       MotionKey(sourceTime: 5, x: 0.1, y: 0, zoom: 1.5, opacity: 1)]
+        let after = Clip(file: "after.mov", name: "After", kind: .video, sourceLength: 4, sourceEnd: 4)
+        project.primary = [before, item, after]
+        guard let sound = project.detachSourceAudio(of: item.id) else { throw EditError.message("Could not link slip audio") }
+        let subtitle = Caption(clipID: sound, text: "Связанная речь", start: 3.5, end: 4.5)
+        var title = Caption(clipID: item.id, text: "Титр проекта", start: 0, end: 1)
+        title.placement = TitlePlacement(start: 4.5, end: 5.5)
+        project.captions = [subtitle, title]
+        let bounds = try project.sourceSlipBounds(for: item.id)
+        let moved = try project.slippingSource(of: item.id, by: 1)
+        let shifted = moved.primary[1]
+        let epsilon = 0.00001
+        try require(bounds == -2...3 && shifted.sourceStart == 3 && shifted.sourceEnd == 7 &&
+                    abs(shifted.length - item.length) < epsilon && abs(moved.duration - project.duration) < epsilon &&
+                    moved.offset(of: item.id) == project.offset(of: item.id) &&
+                    abs((moved.offset(of: after.id) ?? 0) - (project.offset(of: after.id) ?? 0)) < epsilon,
+                    "Source slip changed the clip length or position")
+        try require(moved.crossfade(after: 0) == project.crossfade(after: 0) &&
+                    moved.crossfade(after: 1) == project.crossfade(after: 1) &&
+                    shifted.transitionMaterial == .slide && shifted.transitionDirection == .right,
+                    "Source slip changed the adjacent transitions")
+        guard let audio = moved.audio.first(where: { $0.id == sound }),
+              let subtitleCue = moved.titleCue(subtitle) else { throw EditError.message("Slip lost audio or subtitles") }
+        let samples = (0...20).map { item.length * Double($0) / 20 }
+        try require(audio.sourceStart == shifted.sourceStart &&
+                    samples.allSatisfy { t in
+                        abs(shifted.sourceTime(at: t) - audio.sourceTime(at: t)) < epsilon &&
+                        abs(shifted.sourceTime(at: t) - item.sourceTime(at: t) - 1) < epsilon
+                    } &&
+                    abs(subtitleCue.range.lowerBound - audio.position - audio.elapsed(at: subtitle.start)) < epsilon &&
+                    moved.titleRange(title) == project.titleRange(title),
+                    "Slip retimed linked audio or lost source- and project-based subtitle alignment")
+        var history = ProjectHistory()
+        history.record(project)
+        let undone = history.stepBack(from: moved, save: { _ in true })
+        let redone = history.stepForward(from: project, save: { _ in true })
+        try require(undone == project && redone == moved, "Source slip was not a single undoable operation")
+        var locked = project
+        locked.lockedTracks = [.audio]
+        do {
+            _ = try locked.slippingSource(of: item.id, by: 1)
+            throw EditError.message("Slip went through a locked source-audio lane")
+        } catch {
+            try require(error.localizedDescription.contains("заблокирована"), "Unexpected slip conflict")
+        }
     }
 
     private static func verifyGroupedTimeline() throws {
