@@ -1178,8 +1178,10 @@ extension EditProject {
                 insertion = targetIndex > last ? index + 1 : index
             } else {
                 let expected = (offset(of: moving[0].id) ?? 0) + delta
+                var compacted = self
+                compacted.primary = remaining
                 insertion = remaining.firstIndex { clip in
-                    (offset(of: clip.id) ?? 0) + clip.length / 2 >= expected
+                    (compacted.offset(of: clip.id) ?? 0) + clip.length / 2 >= expected
                 } ?? remaining.count
             }
             remaining.insert(contentsOf: moving, at: insertion)

@@ -1460,7 +1460,9 @@ enum ExportSmoke {
         try require(grouped.expandedTimelineSelection([a.id]) == [a.id, b.id, overlay.id],
                     "Grouping did not survive re-opening")
         let moved = try grouped.movingTimelineClips([a.id], anchor: a.id, to: 4, before: c.id)
+        let toCursor = try grouped.movingTimelineClips([a.id], anchor: a.id, to: 4)
         try require(moved.primary.map(\.id) == [c.id, a.id, b.id] &&
+                    toCursor == moved &&
                     moved.overlays.first?.position == 3.5 && moved.audio.first?.position == 3 &&
                     moved.captions.first.flatMap { moved.titleRange($0) } == 3.25...4.5,
                     "Group movement separated image, overlay, voice or subtitles")
