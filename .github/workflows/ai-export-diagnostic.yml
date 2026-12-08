@@ -5,7 +5,7 @@ on:
     inputs:
       fixture:
         type: choice
-        options: [both, only1080]
+        options: [both, only1080, flower]
         default: both
 
 permissions:
@@ -35,9 +35,15 @@ jobs:
           xcrun simctl bootstatus "$DEVICE" -b
           xcrun simctl install "$DEVICE" "$RUNNER_TEMP/derived/Build/Products/Debug-iphonesimulator/Ritmokadr.app"
           args=(--upscale-diagnostic)
+          DOCS="$(xcrun simctl get_app_container "$DEVICE" com.dexsium.ritmokadr data)/Documents"
           if [[ "$DIAGNOSTIC_FIXTURE" == only1080 ]]; then args+=(--1080-only); fi
+          if [[ "$DIAGNOSTIC_FIXTURE" == flower ]]; then
+            args+=(--flower-only)
+            mkdir -p "$DOCS"
+            curl --fail --location --retry 3 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4' -o "$DOCS/AI-diagnostic-flower.mp4"
+          fi
           xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr "${args[@]}"
-          APP="$(xcrun simctl get_app_container "$DEVICE" com.dexsium.ritmokadr data)/Documents/UpscaleDiagnostic"
+          APP="$DOCS/UpscaleDiagnostic"
           trap 'if [[ -d "$APP" ]]; then cp -R "$APP"/. "$DATA"/; fi' EXIT
           for _ in {1..180}; do
             if [[ -f "$APP/Report.txt" ]]; then

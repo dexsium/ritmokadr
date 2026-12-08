@@ -2209,11 +2209,17 @@ enum ExportSmoke {
         let root = URL.documentsDirectory.appendingPathComponent("UpscaleDiagnostic")
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let only1080 = ProcessInfo.processInfo.arguments.contains("--1080-only")
-            if !only1080 { try await diagnosticPair(root: root, height: 720, model: .esr4, frameCount: 4, fps: 30) }
-            try await diagnosticPair(root: root, height: 1080, model: .esr2,
-                                     frameCount: only1080 ? 2 : 4, fps: only1080 ? 20 : 30)
-            try "PASS: real Core ML models, same-PTS marker, 4K encoder and MP4 comparison\n"
+            let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--flower-only") {
+                let flower = URL.documentsDirectory.appendingPathComponent("AI-diagnostic-flower.mp4")
+                try await diagnosticPair(root: root, height: 540, model: .esr4, frameCount: 6, fps: 12, external: flower)
+            } else {
+                let only1080 = arguments.contains("--1080-only")
+                if !only1080 { try await diagnosticPair(root: root, height: 720, model: .esr4, frameCount: 4, fps: 30) }
+                try await diagnosticPair(root: root, height: 1080, model: .esr2,
+                                         frameCount: only1080 ? 2 : 4, fps: only1080 ? 20 : 30)
+            }
+            try "PASS: real Core ML inference, 4K encoder and same-PTS MP4 comparison\n"
                 .write(to: root.appendingPathComponent("Report.txt"), atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)\n"
@@ -2221,44 +2227,51 @@ enum ExportSmoke {
         }
     }
 
-    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel, frameCount: Int, fps: Int) async throws {
+    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel, frameCount: Int, fps: Int, external: URL? = nil) async throws {
         let folder = root.appendingPathComponent("\(height)p")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let size = CGSize(width: height * 16 / 9, height: height)
         let fixture = folder.appendingPathComponent("input.mp4")
-        try await writeDiagnosticVideo(to: fixture, size: size, frames: frameCount, fps: fps,
+        if let external {
+            try FileManager.default.copyItem(at: external, to: fixture)
+        } else {
+            try await writeDiagnosticVideo(to: fixture, size: size, frames: frameCount, fps: fps,
                                        bitrate: height == 720 ? 380_000 : 18_000_000) { index in
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                let w = size.width
-                let h = size.height
-                for (offset, level) in [0.07, 0.26, 0.58, 0.90].enumerated() {
-                    UIColor(white: level, alpha: 1).setFill()
-                    UIBezierPath(rect: CGRect(x: 0, y: CGFloat(offset) * h / 4, width: w, height: h / 4)).fill()
-                }
-                for row in 0..<18 {
-                    let x = w / 2 - 125 + CGFloat(index * 9)
-                    let y = h / 2 - 95 + CGFloat(row * 10)
-                    let luma: CGFloat = row.isMultiple(of: 2) ? 0.89 : 0.17
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: UIFont.monospacedSystemFont(ofSize: 8 + CGFloat(row % 5), weight: .medium),
-                        .foregroundColor: UIColor(white: luma, alpha: 1)
-                    ]
-                    ("\(row) A8C-1  ДЕТАЛИ / texture lines / 720–1080" as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: attrs)
-                    for column in 0..<80 {
-                        UIColor(white: (row + column).isMultiple(of: 2) ? 0.24 : 0.72, alpha: 1).setFill()
-                        UIBezierPath(rect: CGRect(x: x + 250 + CGFloat(column * 2), y: y,
-                                                  width: 2, height: 4)).fill()
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    let w = size.width
+                    let h = size.height
+                    for (offset, level) in [0.07, 0.26, 0.58, 0.90].enumerated() {
+                        UIColor(white: level, alpha: 1).setFill()
+                        UIBezierPath(rect: CGRect(x: 0, y: CGFloat(offset) * h / 4, width: w, height: h / 4)).fill()
+                    }
+                    for row in 0..<18 {
+                        let x = w / 2 - 125 + CGFloat(index * 9)
+                        let y = h / 2 - 95 + CGFloat(row * 10)
+                        let luma: CGFloat = row.isMultiple(of: 2) ? 0.89 : 0.17
+                        let attrs: [NSAttributedString.Key: Any] = [
+                            .font: UIFont.monospacedSystemFont(ofSize: 8 + CGFloat(row % 5), weight: .medium),
+                            .foregroundColor: UIColor(white: luma, alpha: 1)
+                        ]
+                        ("\(row) A8C-1  ДЕТАЛИ / texture lines / 720–1080" as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: attrs)
+                        for column in 0..<80 {
+                            UIColor(white: (row + column).isMultiple(of: 2) ? 0.24 : 0.72, alpha: 1).setFill()
+                            UIBezierPath(rect: CGRect(x: x + 250 + CGFloat(column * 2), y: y,
+                                                      width: 2, height: 4)).fill()
+                        }
                     }
                 }
+                guard let cg = image.cgImage else { throw EditError.message("Fixture has no bitmap") }
+                return CIImage(cgImage: cg)
             }
-            guard let cg = image.cgImage else { throw EditError.message("Fixture has no bitmap") }
-            return CIImage(cgImage: cg)
         }
+        let sourceStart = external == nil ? 0.0 : 0.9
+        let sourceLength = external == nil ? Double(frameCount) / Double(fps) : 5.005
         try require(model.isBundled, "Missing real model " + model.auditIdentity)
         let middle = timelineTime(1.0 / Double(fps))
-        let crop = CGRect(x: 1680, y: 945, width: 480, height: 270)
+        let crop = external == nil ? CGRect(x: 1680, y: 945, width: 480, height: 270)
+                                   : CGRect(x: 1665, y: 980, width: 480, height: 270)
         let ci = CIContext(options: [.cacheIntermediates: false])
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         func writeCrop(_ image: CIImage, name: String) throws {
@@ -2276,7 +2289,8 @@ enum ExportSmoke {
             project.exportBitrate = 55
             // Use the same saved per-clip model selection and RenderPlan/Exporter used by the editor.
             var clip = Clip(file: fixture.lastPathComponent, name: "\(height)p fixture", kind: .video,
-                            sourceLength: Double(frameCount) / Double(fps), sourceEnd: Double(frameCount) / Double(fps))
+                            sourceLength: sourceLength, sourceEnd: sourceStart + Double(frameCount) / Double(fps))
+            clip.sourceStart = sourceStart
             clip.aiModelOverride = variant == "ordinary" ? .off : model
             clip.aiStrength = 1
             project.primary = [clip]
