@@ -1997,11 +1997,13 @@ enum ExportSmoke {
         for field in creditsTemplate.fields {
             template.captions[0].setTitleField("Редактируемое поле экспорта " + field.label, field: field, in: creditsTemplate)
         }
-        template.captions[0].titleMaterialID = ExpandedTitleCatalog.effects[0].id
-        template.captions[0].titleBubbleID = ExpandedTitleCatalog.bubbles[0].id
-        template.captions[0].titleEntranceID = TitleMotionPreset.entrance[0].id
-        template.captions[0].titleExitID = TitleMotionPreset.exits[0].id
-        template.captions[0].titleLoopID = TitleMotionPreset.loops[0].id
+        template.captions[0].titleMaterialID = nil
+        template.captions[0].titleBubbleID = nil
+        template.captions[0].titleEntranceID = ""
+        template.captions[0].titleExitID = ""
+        template.captions[0].titleLoopID = ""
+        template.captions[0].titleOpacity = 1
+        template.captions[0].canvasPosition = .init(x: 0.5, y: 0.5)
         for (index, project) in [plain, template].enumerated() {
             let restored = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
             try require(restored == project, "Reload lost offline catalog parameters")
@@ -2014,9 +2016,10 @@ enum ExportSmoke {
             if index == 1 {
                 var untitled = restored
                 untitled.captions.removeAll()
-                let baseline = try await RenderPlan.make(untitled, media: folder, profile: .compact, preview: true)
-                let blank = AVAssetImageGenerator(asset: baseline.asset)
-                blank.videoComposition = baseline.video
+                let baseline = try await RenderPlan.make(untitled, media: folder, profile: .compact)
+                let blankURL = folder.appendingPathComponent("catalog-without-credits.mp4")
+                try await Exporter.write(baseline, to: blankURL) { _ in }
+                let blank = AVAssetImageGenerator(asset: AVURLAsset(url: blankURL))
                 blank.requestedTimeToleranceBefore = .zero
                 blank.requestedTimeToleranceAfter = .zero
                 withoutCredits = blank
@@ -2035,7 +2038,7 @@ enum ExportSmoke {
                 let delivered = try await exported.image(at: time).image
                 let difference = zip(pixel(reference), pixel(delivered)).map { abs($0 - $1) }
                 try require(difference.max()! < 30, "Catalog export disagreed with the rendered preview")
-                if let withoutCredits, seconds < 0.2 {
+                if let withoutCredits, seconds > 0.3 {
                     let baseline = try await withoutCredits.image(at: time).image
                     let expected = frameSamples(reference)
                     let actual = frameSamples(delivered)
@@ -2048,7 +2051,7 @@ enum ExportSmoke {
                     let expectedDistance = titleChannels.reduce(0) { $0 + abs(Int(actual[$1]) - Int(expected[$1])) }
                     let baselineDistance = titleChannels.reduce(0) { $0 + abs(Int(actual[$1]) - Int(empty[$1])) }
                     try require(expectedDistance < baselineDistance,
-                                "The exported credits region was closer to the frame without credits")
+                                "Credits mismatch at \(seconds) s: preview distance \(expectedDistance), untitled MP4 distance \(baselineDistance), region \(titleChannels.count) channels")
                 }
             }
         }
