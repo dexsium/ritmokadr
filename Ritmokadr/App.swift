@@ -428,6 +428,13 @@ private struct SpeedStudioDraft {
     var point = 0
 }
 
+private struct MotionStudioDraft {
+    let clipID: UUID
+    let leftID: UUID
+    let rightID: UUID
+    var curve: MotionCurve
+}
+
 private struct PreviewRequest: Equatable {
     let project: EditProject
     let comparison: Bool
@@ -500,6 +507,10 @@ struct Editor: View {
     @State private var deletingTitle: Caption?
     @State private var inspector: InspectorRoute?
     @State private var speedStudio: SpeedStudioDraft?
+    @State private var motionStudio: MotionStudioDraft?
+    @State private var curveAutoplay = false
+    @State private var curveLoopSeeking = false
+    @State private var curveDragActive = false
     @State private var displayedSpeedClip: Clip?
     @State private var showingMaterials = false
     @State private var materialDraft: MaterialDraft?
@@ -547,6 +558,8 @@ struct Editor: View {
             statusPanel
             if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
                 speedStudioPanel(speedStudio, clip: clip)
+            } else if let motionStudio {
+                motionStudioPanel(motionStudio)
             } else if let materialDraft { materialPanel(materialDraft) }
             else if let tool {
                 if tool == .text { textShelf }
@@ -695,6 +708,10 @@ struct Editor: View {
             }
         }
         .task(id: previewRequest) { await refresh(previewRequest) }
+        .task(id: curveLoopRange) {
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled && curveAutoplay && !curveDragActive { playCurveInterval(restart: true) }
+        }
         .task(id: previewProxySources) { await preparePreviewProxies() }
         .onChange(of: clipCanvasGesture == nil) { _, ended in
             if ended {
@@ -2104,13 +2121,24 @@ struct Editor: View {
         let duration = speedStudio == nil ? project.timelineDuration : previewRequest.project.timelineDuration
         return ZStack {
             Button {
-                if player.rate != 0 { player.pause() }
+                if speedStudio != nil || motionStudio != nil {
+                    if curveAutoplay {
+                        curveAutoplay = false
+                        player.pause()
+                    } else {
+                        curveAutoplay = true
+                        playCurveInterval(restart: true)
+                    }
+                } else if player.rate != 0 { player.pause() }
                 else {
                     if time >= duration - 0.02 { seek(0) }
                     do { try EditorAudioPlayback.play(player) }
                     catch { self.error = "Не удалось включить воспроизведение: \(error.localizedDescription)" }
                 }
-            } label: { Image(systemName: player.rate == 0 ? "play.fill" : "pause.fill") }
+            } label: {
+                let playing = speedStudio != nil || motionStudio != nil ? curveAutoplay : player.rate != 0
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+            }
             .accessibilityLabel("Воспроизведение")
             HStack(spacing: 13) {
             Button { fullscreenPreview = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
@@ -2118,21 +2146,12 @@ struct Editor: View {
             Text("\(stamp(time)) / \(stamp(duration))").font(.caption.monospacedDigit())
             Spacer()
             keyframeButton
-            if let clip = selectedVisualClip, let key = motionCurveKey(clip) {
-                Menu {
-                    ForEach(MotionCurve.allCases) { curve in
-                        Button {
-                            edit { draft in
-                                draft.updateVisualClip(clip.id) { target in
-                                    guard let index = target.motion?.firstIndex(where: { $0.id == key.id }) else { return }
-                                    target.motion?[index].outgoingCurve = curve
-                                }
-                            }
-                        } label: {
-                            if (key.outgoingCurve ?? .smooth) == curve { Label(curve.rawValue, systemImage: "checkmark") }
-                            else { Text(curve.rawValue) }
-                        }
-                    }
+            if let clip = selectedVisualClip, let pair = motionCurvePair(clip), motionStudio == nil {
+                Button {
+                    motionStudio = MotionStudioDraft(clipID: clip.id, leftID: pair.0.id,
+                                                    rightID: pair.1.id, curve: pair.0.outgoingCurve ?? .smooth)
+                    curveAutoplay = true
+                    playCurveInterval(restart: true)
                 } label: {
                     Image(systemName: "waveform.path")
                         .foregroundStyle(accent)
@@ -2156,13 +2175,13 @@ struct Editor: View {
         return time >= start - 0.001 && time <= min(project.duration, start + clip.length) + 0.001
     }
 
-    private func motionCurveKey(_ clip: Clip) -> MotionKey? {
+    private func motionCurvePair(_ clip: Clip) -> (MotionKey, MotionKey)? {
         guard canSetMotionKey(clip), let keys = clip.motion else { return nil }
         let cursor = cursorSourceTime(clip)
         guard clip.keyframe(at: cursor) == nil,
               let right = keys.firstIndex(where: { $0.sourceTime > cursor }), right > 0 else { return nil }
         let left = keys[right - 1]
-        return left.sourceTime >= clip.sourceStart && keys[right].sourceTime <= clip.sourceEnd ? left : nil
+        return left.sourceTime >= clip.sourceStart && keys[right].sourceTime <= clip.sourceEnd ? (left, keys[right]) : nil
     }
 
     private var keyframeButton: some View {
@@ -2785,9 +2804,54 @@ struct Editor: View {
 
     private func openSpeedStudio(_ clip: Clip) {
         player.pause()
+        motionStudio = nil
         displayedSpeedClip = clip
         speedStudio = SpeedStudioDraft(clipID: clip.id, curve: clip.speedCurve)
-        seekInside((project.offset(of: clip.id) ?? clip.position)...((project.offset(of: clip.id) ?? clip.position) + clip.length))
+        curveAutoplay = true
+        playCurveInterval(restart: true)
+    }
+
+    private func applyMotionStudio(_ draft: MotionStudioDraft, to project: inout EditProject) {
+        project.updateVisualClip(draft.clipID) { clip in
+            guard let index = clip.motion?.firstIndex(where: { $0.id == draft.leftID }) else { return }
+            clip.motion?[index].outgoingCurve = draft.curve
+        }
+    }
+
+    private func motionStudioPanel(_ draft: MotionStudioDraft) -> some View {
+        VStack(spacing: 10) {
+            HStack {
+                Button("Отмена") { closeCurveStudio() }
+                Spacer()
+                Text("Кривые движения").font(.headline)
+                Spacer()
+                Button("Готово") {
+                    closeCurveStudio()
+                    edit { applyMotionStudio(draft, to: &$0) }
+                }.fontWeight(.semibold)
+            }
+            ScrollView(.horizontal) {
+                HStack(spacing: 10) {
+                    ForEach(MotionCurve.allCases) { curve in
+                        Button {
+                            motionStudio?.curve = curve
+                            curveAutoplay = true
+                            playCurveInterval(restart: true)
+                        } label: { MotionCurveCard(curve: curve, selected: curve == draft.curve) }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(curve == draft.curve ? .isSelected : [])
+                    }
+                }
+            }.scrollIndicators(.hidden)
+        }.padding(12).background(surface)
+    }
+
+    private func closeCurveStudio() {
+        curveAutoplay = false
+        curveDragActive = false
+        player.pause()
+        speedStudio = nil
+        motionStudio = nil
     }
 
     private func studioCurve(_ rates: [Double], for clip: Clip) -> SpeedCurve {
@@ -2803,13 +2867,12 @@ struct Editor: View {
         let newDuration = candidate.length.formatted(.number.precision(.fractionLength(2)))
         return VStack(spacing: 10) {
             HStack {
-                Button("Отмена") { player.pause(); speedStudio = nil }
+                Button("Отмена") { closeCurveStudio() }
                 Spacer()
                 Text(draft.editingGraph ? "График скорости" : "Кривые скорости").font(.headline)
                 Spacer()
                 Button("Готово") {
-                    player.pause()
-                    speedStudio = nil
+                    closeCurveStudio()
                     edit { $0.updateVisualClip(clip.id) { $0.speedCurve = draft.curve } }
                     seek(time)
                 }.fontWeight(.semibold)
@@ -2823,7 +2886,12 @@ struct Editor: View {
                         speedStudio?.point = 0
                     }
                 }.font(.caption)
-                SpeedCurveGraph(curve: curve, selected: draft.point) { points, selection in
+                SpeedCurveGraph(curve: curve, selected: draft.point, finish: {
+                    curveDragActive = false
+                    curveAutoplay = true
+                    playCurveInterval(restart: true)
+                }) { points, selection in
+                    curveDragActive = true
                     var edited = curve
                     edited.customPoints = points
                     speedStudio?.curve = edited
@@ -2875,7 +2943,7 @@ struct Editor: View {
                     }.buttonStyle(.plain)
                 }.scrollIndicators(.hidden)
                 Button("Обычная скорость", systemImage: "speedometer") {
-                    speedStudio = nil
+                    closeCurveStudio()
                     inspector = InspectorRoute(tool: .edit, title: "Скорость", mode: .speed)
                 }.font(.caption)
             }
@@ -3102,6 +3170,7 @@ struct Editor: View {
     private var previewRequest: PreviewRequest {
         var video = project
         materialDraft?.apply(to: &video)
+        if let motionStudio { applyMotionStudio(motionStudio, to: &video) }
         if let speedStudio {
             video.updateVisualClip(speedStudio.clipID) { $0.speedCurve = speedStudio.curve }
         }
@@ -3138,7 +3207,69 @@ struct Editor: View {
 
     private func observePlayback(_ source: AVPlayer) {
         observer = source.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { value in
+            if curveAutoplay, !curveDragActive, let range = curveLoopRange,
+               value.seconds >= range.upperBound - min(project.frameStep, (range.upperBound - range.lowerBound) / 3) {
+                playCurveInterval(restart: true)
+                return
+            }
             if source.rate != 0 { time = value.seconds }
+        }
+    }
+
+    private var curveLoopRange: ClosedRange<Double>? {
+        guard let id = motionStudio?.clipID ?? speedStudio?.clipID else { return nil }
+        guard var clip = clips.first(where: { $0.id == id }) else { return nil }
+        let offset = project.offset(of: id) ?? clip.position
+        let left: Double
+        let right: Double
+        if let motionStudio,
+           let first = clip.motion?.first(where: { $0.id == motionStudio.leftID }),
+           let second = clip.motion?.first(where: { $0.id == motionStudio.rightID }) {
+            left = first.sourceTime
+            right = second.sourceTime
+        } else if let speedStudio {
+            clip.speedCurve = speedStudio.curve
+            let curve = speedStudio.curve ?? .custom([1, 1, 1, 1, 1])
+            let points = curve.points
+            guard points.count > 1 else { return nil }
+            let index = min(speedStudio.point, points.count - 2)
+            let start = curve.sourceWindow?.first ?? (curve.customPoints == nil ? 0 : clip.sourceStart)
+            let end = curve.sourceWindow?.last ?? (curve.customPoints == nil ? clip.sourceLength : clip.sourceEnd)
+            let segment = (0..<(points.count - 1)).min { a, b in
+                func distance(_ i: Int) -> Int {
+                    let lower = start + (end - start) * points[i].time
+                    let upper = start + (end - start) * points[i + 1].time
+                    return lower < clip.sourceEnd && upper > clip.sourceStart ? abs(i - index) : Int.max
+                }
+                return distance(a) < distance(b)
+            } ?? index
+            left = max(clip.sourceStart, start + (end - start) * points[segment].time)
+            right = min(clip.sourceEnd, start + (end - start) * points[segment + 1].time)
+        } else {
+            return nil
+        }
+        let start = max(0, offset + clip.elapsed(at: left))
+        let end = offset + clip.elapsed(at: right)
+        guard end > start else { return nil }
+        return start...end
+    }
+
+    private func playCurveInterval(restart: Bool) {
+        guard curveAutoplay, !curveDragActive, !curveLoopSeeking, let range = curveLoopRange else { return }
+        let source = player
+        if !restart, range.contains(source.currentTime().seconds) {
+            source.play()
+            return
+        }
+        curveLoopSeeking = true
+        time = range.lowerBound
+        source.seek(to: timelineTime(range.lowerBound), toleranceBefore: .zero, toleranceAfter: .zero) { reached in
+            DispatchQueue.main.async {
+                curveLoopSeeking = false
+                guard reached, source === player, curveAutoplay, !curveDragActive else { return }
+                do { try EditorAudioPlayback.play(source) }
+                catch { self.error = error.localizedDescription }
+            }
         }
     }
 
@@ -3204,7 +3335,12 @@ struct Editor: View {
         self.preparedPreview = nil
         if abs(time - preparedPreview.time) > 0.001 { seek(time) }
         else { time = min(time, preparedPreview.request.project.timelineDuration) }
-        if playing { source.play() }
+        if curveAutoplay && !curveDragActive {
+            curveLoopSeeking = false
+            playCurveInterval(restart: true)
+        } else if playing && speedStudio == nil && motionStudio == nil {
+            source.play()
+        }
     }
 
     private func edit(_ modify: (inout EditProject) -> Void) {
@@ -3653,9 +3789,37 @@ struct Editor: View {
     }
 }
 
+private struct MotionCurveCard: View {
+    let curve: MotionCurve
+    let selected: Bool
+
+    var body: some View {
+        VStack(spacing: 5) {
+            TimelineView(.animation(minimumInterval: 1.0 / 24)) { context in
+                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8
+                let point = CGPoint(x: 6 + 49 * phase, y: 29 - 23 * curve.progress(phase))
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.06))
+                    Path { path in
+                        let points = (0...32).map { index -> CGPoint in
+                            let t = Double(index) / 32
+                            return CGPoint(x: 6 + 49 * t, y: 29 - 23 * curve.progress(t))
+                        }
+                        path.addLines(points)
+                    }.stroke(accent, lineWidth: 1.5)
+                    Circle().fill(accent).frame(width: 6, height: 6).position(point)
+                }
+            }.frame(width: 62, height: 36)
+                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? accent : .clear) }
+            Text(curve.rawValue).font(.caption2).multilineTextAlignment(.center).lineLimit(2)
+        }.frame(width: 75)
+    }
+}
+
 private struct SpeedCurveGraph: View {
     let curve: SpeedCurve
     let selected: Int
+    let finish: () -> Void
     let update: ([SpeedCurvePoint], Int) -> Void
     @State private var handle: Int?
 
@@ -3707,7 +3871,10 @@ private struct SpeedCurveGraph: View {
                         }
                     }
                     update(edited, handle)
-                }.onEnded { _ in handle = nil })
+                }.onEnded { _ in
+                    handle = nil
+                    finish()
+                })
         }.frame(height: 154).accessibilityLabel("График скорости")
     }
 
