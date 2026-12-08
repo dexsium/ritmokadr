@@ -1958,6 +1958,16 @@ enum ExportSmoke {
         template.primary[1].sourceEnd = 0.4
         template.primary[2].sourceEnd = 0.4
         template.captions[0].placement = TitlePlacement(start: 0.02, end: 0.5)
+        guard let twoLineTitle = ExpandedTitleCatalog.templates.first(where: { $0.secondary }) else {
+            throw EditError.message("The text catalog has no editable two-line templates")
+        }
+        twoLineTitle.apply(to: &template.captions[0])
+        template.captions[0].titleSecondaryText = "Длинная дополнительная строка для экспорта Aa"
+        template.captions[0].titleMaterialID = ExpandedTitleCatalog.effects[0].id
+        template.captions[0].titleBubbleID = ExpandedTitleCatalog.bubbles[0].id
+        template.captions[0].titleEntranceID = TitleMotionPreset.entrance[0].id
+        template.captions[0].titleExitID = TitleMotionPreset.exits[0].id
+        template.captions[0].titleLoopID = TitleMotionPreset.loops[0].id
         for (index, project) in [plain, template].enumerated() {
             let restored = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
             try require(restored == project, "Reload lost offline catalog parameters")
