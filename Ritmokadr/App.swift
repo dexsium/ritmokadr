@@ -44,6 +44,8 @@ struct RitmokadrApp: App {
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--export-smoke") {
                         await ExportSmoke.run()
+                    } else if ProcessInfo.processInfo.arguments.contains("--upscale-diagnostic") {
+                        await ExportSmoke.runUpscaleDiagnostic()
                     }
                     #endif
                 }
@@ -1264,7 +1266,7 @@ struct Editor: View {
                         Button("Загрузить системную модель") { Task { await prepareAppleModel(only: clip.id) } }
                     }
                 }
-                control("Сила ИИ для клипа", clip.aiStrength ?? project.projectAI ?? 0.65, 0...1) {
+                control("Сила ИИ для клипа", project.upscaleStrength(for: clip), 0...1) {
                     set(clip.id, \.aiStrength, Optional($0))
                 }
                 Button("До / После в движении") { comparingModels = true }.disabled(!profile.allowsAI)
@@ -1747,7 +1749,7 @@ struct Editor: View {
                 .font(.footnote).foregroundStyle(.secondary)
             if model != .off || clips.contains(where: project.appliesAI) {
                 if !profile.allowsAI {
-                    Text("Экспорт \(profile.shortLabel) пройдёт без ИИ-увеличения. Выбор модели сохранится для 2K и 4K SDR.")
+                    Text("Ручная модель требует 2K или 4K SDR. Для обычного экспорта без ИИ выключите выбранную модель.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(profile.hdr ? "Перейти на 4K SDR с ИИ" : "Перейти на 4K с ИИ") { profile = .main10SDR }
                 }
@@ -1768,7 +1770,7 @@ struct Editor: View {
                         Text("\(clip.name) · \(summary)").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Toggle("Оставлять несовместимые клипы без ИИ", isOn: Binding(get: { project.aiSkipIncompatible == true },
+                Toggle("В режиме «Авто» оставлять несовместимые клипы без ИИ", isOn: Binding(get: { project.aiSkipIncompatible == true },
                     set: { value in edit { $0.aiSkipIncompatible = value } }))
                 Toggle("Ускоренная ИИ-обработка", isOn: Binding(get: { project.aiFastProcessing == true },
                     set: { value in edit { $0.aiFastProcessing = value } }))

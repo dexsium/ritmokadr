@@ -164,10 +164,11 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let backgroundSafe: Bool
     let forceSoftware: Bool
     let cancellation: ExportCancellation?
+    let audit: UpscaleAudit?
 
     init(range: CMTimeRange, layers: [FrameLayer], captions: [EditProject.TitleCue], effects: [TimelineVideoEffect], comparison: Bool,
          profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool,
-         forceSoftware: Bool, cancellation: ExportCancellation?, comparisonSplit: ComparisonSplit? = nil) {
+         forceSoftware: Bool, cancellation: ExportCancellation?, comparisonSplit: ComparisonSplit? = nil, audit: UpscaleAudit? = nil) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
@@ -180,6 +181,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.backgroundSafe = backgroundSafe
         self.forceSoftware = forceSoftware
         self.cancellation = cancellation
+        self.audit = audit
         requiredSourceTrackIDs = layers.flatMap { layer in
             [layer.track, layer.flow?.track].compactMap { $0.map { NSNumber(value: $0) } }
         }
@@ -256,9 +258,17 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                                     width: width, height: height)
                 let compositionTime = request.compositionTime.seconds
                 var frame = CIImage(color: .black).cropped(to: outputBounds)
+                var frameSources: [String] = []
                 for layer in instruction.layers {
                     let source = layer.still ?? layer.track.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
-                    guard var image = source else { continue }
+                    guard var image = source else {
+                        if layer.aiModel != nil {
+                            instruction.audit?.note("missing source buffer for \(layer.clip.id) pts=\(compositionTime)")
+                            request.finish(with: EditError.message("Не получен исходный кадр для выбранной ИИ-модели."))
+                            return
+                        }
+                        continue
+                    }
                     let clip = layer.clip
                     let elapsed = compositionTime - layer.position
                     let sourceTime = clip.sourceTime(at: elapsed)
@@ -298,21 +308,41 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
                     }
                     let original = image.transformed(by: transform)
+                    var rasterTransform = transform
                     if layer.aiStrength > 0, let model = layer.aiModel {
                         do {
+                            let began = ProcessInfo.processInfo.systemUptime
                             let processor = needsCPU ? self.softwareResolution : self.acceleratedResolution
                             image = try processor.apply(image, model: model, clip: clip.id, time: request.compositionTime.seconds,
                                                                    strength: layer.aiStrength, fast: layer.aiFastProcessing) {
                                 started != self.currentGeneration() || instruction.cancellation?.isCancelled == true
                             }
+                            let raster = image.extent
+                            guard raster.width.isFinite, raster.height.isFinite, raster.width > 0, raster.height > 0 else {
+                                throw EditError.message("Модель вернула пустой выходной кадр.")
+                            }
+                            rasterTransform = SuperResolution.mapping(from: raster, to: bounds).concatenating(transform)
+                            instruction.audit?.inferred(clip: clip, model: model, dimensions: raster.size,
+                                                        elapsedSeconds: ProcessInfo.processInfo.systemUptime - began)
+                            if instruction.audit != nil { frameSources.append("AI:" + model.auditIdentity) }
+                            #if DEBUG
+                            if let marker = instruction.audit?.markerTime, timelineTime(marker) == timelineTime(compositionTime) {
+                                let rect = CGRect(x: raster.midX - raster.width * 0.13, y: raster.midY - raster.height * 0.13,
+                                                  width: raster.width * 0.26, height: raster.height * 0.26)
+                                image = CIImage(color: CIColor(red: 0.06, green: 1, blue: 0.06)).cropped(to: rect).composited(over: image)
+                                frameSources.append("DEBUG-marker")
+                            }
+                            #endif
                         } catch is CancellationError {
                             request.finishCancelledRequest()
                             return
                         } catch {
+                            instruction.audit?.note("AI error clip=\(clip.id) model=\(model.auditIdentity): \(error.localizedDescription)")
                             request.finish(with: EditError.message("«\(clip.name)» · \(model.rawValue). \(error.localizedDescription)"))
                             return
                         }
                     }
+                    if instruction.audit != nil && (layer.aiModel == nil || layer.aiStrength <= 0) { frameSources.append("resample") }
                     if clip.isolatePerson == true {
                         do { image = try self.isolatePerson(image, backgroundSafe: needsCPU) }
                         catch {
@@ -320,7 +350,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             return
                         }
                     }
-                    image = image.transformed(by: transform)
+                    image = image.transformed(by: rasterTransform)
                     if instruction.comparison && layer.aiModel != nil && layer.aiStrength > 0 {
                         let processed = instruction.comparisonSplit?.processedRegion(in: canvas)
                             ?? CGRect(x: canvas.midX, y: canvas.minY, width: canvas.width / 2, height: canvas.height)
@@ -440,6 +470,7 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 let context = needsCPU ? self.softwareContext : self.context
                 context.render(frame.cropped(to: outputBounds), to: output, bounds: outputBounds, colorSpace: instruction.color.space)
                 if started == self.currentGeneration() && instruction.cancellation?.isCancelled != true {
+                    instruction.audit?.composed(at: compositionTime, sources: frameSources)
                     request.finish(withComposedVideoFrame: output)
                 }
                 else { request.finishCancelledRequest() }
@@ -972,6 +1003,67 @@ final class HDRCompositor: Main10Compositor, @unchecked Sendable {
     override var supportsHDRSourceFrames: Bool { true }
 }
 
+// Optional per-job trace. The encoder records the actual frame it receives, keyed by PTS.
+final class UpscaleAudit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+    private var origins: [Int64: [String]] = [:]
+    private var counts: [String: Int] = [:]
+    private var elapsed: [String: Double] = [:]
+    let captureFrame: ((CMSampleBuffer) -> Void)?
+    #if DEBUG
+    let markerTime: Double?
+
+    init(markerTime: Double? = nil, captureFrame: ((CMSampleBuffer) -> Void)? = nil) {
+        self.markerTime = markerTime
+        self.captureFrame = captureFrame
+    }
+    #else
+    init() { captureFrame = nil }
+    #endif
+
+    func note(_ text: String) {
+        lock.lock()
+        events.append(text)
+        lock.unlock()
+    }
+
+    func composed(at time: Double, sources: [String]) {
+        lock.lock()
+        origins[timelineTime(time).value] = sources
+        lock.unlock()
+    }
+
+    func inferred(clip: Clip, model: UpscaleModel, dimensions: CGSize, elapsedSeconds: Double) {
+        lock.lock()
+        let key = "\(clip.id) \(model.auditIdentity)"
+        if counts[key] == nil {
+            events.append("modelOutput clip=\(clip.name) model=\(model.auditIdentity) raster=\(Int(dimensions.width))x\(Int(dimensions.height))")
+        }
+        counts[key, default: 0] += 1
+        elapsed[key, default: 0] += elapsedSeconds
+        lock.unlock()
+    }
+
+    func appended(_ buffer: CMSampleBuffer) {
+        let ts = buffer.presentationTimeStamp.seconds
+        lock.lock()
+        let sources = origins.removeValue(forKey: timelineTime(ts).value) ?? ["unattributed"]
+        events.append("encoder pts=\(String(format: "%.6f", ts)) source=\(sources.joined(separator: ","))")
+        lock.unlock()
+        captureFrame?(buffer)
+    }
+
+    var report: String {
+        lock.lock()
+        defer { lock.unlock() }
+        let totals = counts.keys.sorted().map {
+            "inference model=\($0) frames=\(counts[$0, default: 0]) seconds=\(elapsed[$0, default: 0])"
+        }
+        return (events + totals).joined(separator: "\n") + "\n"
+    }
+}
+
 struct UpscaleDecision {
     var model: UpscaleModel?
     var error: String?
@@ -986,6 +1078,8 @@ struct RenderPlan {
     let color: VideoColor
     let bitrate: Int
     let cancellation: ExportCancellation?
+
+    var audit: UpscaleAudit? = nil
 
     var usesAppleUpscale: Bool {
         video.instructions.contains { instruction in
@@ -1005,15 +1099,21 @@ struct RenderPlan {
                                 size: CGSize, quality: UpscaleSourceQuality? = nil,
                                 modelAvailable: (UpscaleModel) -> Bool = { $0.isBundled }) -> UpscaleDecision {
         guard project.appliesAI(to: clip) else { return UpscaleDecision() }
+        let configuredModel = project.requestedModel(for: clip)
         guard profile.allowsAI else {
-            return UpscaleDecision(note: "Экспорт \(profile.shortLabel) с исходным видео")
+            let reason = "Для \(configuredModel.rawValue) выберите 2K или 4K SDR либо выключите модель для этого экспорта."
+            return configuredModel == .automatic
+                ? UpscaleDecision(note: "Экспорт \(profile.shortLabel) с исходным видео")
+                : UpscaleDecision(error: reason)
+        }
+        guard project.upscaleStrength(for: clip) > 0 else {
+            return UpscaleDecision(note: "Сила ИИ 0% · обычное масштабирование")
         }
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
             return UpscaleDecision(error: "Не удалось определить размеры кадра.")
         }
         let shortEdge = min(size.width, size.height)
         let longEdge = max(size.width, size.height)
-        let configuredModel = project.requestedModel(for: clip)
         if configuredModel == .automatic {
             guard needsUpscale(size, canvas: project.canvasSize, profile: profile) else {
                 return UpscaleDecision(note: "Авто · разрешения исходника достаточно. Для улучшения деталей выберите модель вручную.")
@@ -1086,7 +1186,7 @@ struct RenderPlan {
                      profile: OutputProfile = .compatible, preview: Bool = false,
                      interactiveTitles: Bool = false, previewProxies: [String: URL] = [:],
                      backgroundSafe: Bool = false, forceSoftware: Bool = false, cancellation: ExportCancellation? = nil,
-                     comparisonSplit: ComparisonSplit? = nil) async throws -> RenderPlan {
+                     comparisonSplit: ComparisonSplit? = nil, audit: UpscaleAudit? = nil) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
@@ -1222,7 +1322,12 @@ struct RenderPlan {
                     let quality = await sourceQuality(project, clip: clip, profile: profile, url: url, size: size)
                     try Task.checkCancellation()
                     let decision = upscaleDecision(project, clip: clip, profile: profile, size: size, quality: quality)
-                    if let reason = decision.error, !preview, project.aiSkipIncompatible != true {
+                    if let audit {
+                        let fast = project.aiFastProcessing == true && decision.model != .apple
+                        let inputScale = fast ? SuperResolution.fastInputScale(for: size) : 1
+                        audit.note("clip=\(clip.id) \(clip.name) requested=\(project.requestedModel(for: clip).rawValue) resolved=\(decision.model?.auditIdentity ?? "resample") input=\(Int(size.width))x\(Int(size.height)) inputScale=\(inputScale) strength=\(project.upscaleStrength(for: clip)) reason=\(decision.error ?? decision.note ?? "selected")")
+                    }
+                    if let reason = decision.error, project.requestedModel(for: clip) != .automatic || project.aiSkipIncompatible != true {
                         throw EditError.message("«\(clip.name)»: \(reason)")
                     }
                     model = decision.model
@@ -1268,7 +1373,7 @@ struct RenderPlan {
                     mixes.append(mix)
                 }
             }
-            let strength = model == nil ? 0 : (clip.aiStrength ?? project.projectAI ?? 0.65)
+            let strength = model == nil ? 0 : project.upscaleStrength(for: clip)
             return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
                               aiStrength: strength, aiModel: model, aiFastProcessing: project.aiFastProcessing == true,
                               position: position, dissolve: fadeIn, naturalSize: naturalSize, flow: flow)
@@ -1326,7 +1431,7 @@ struct RenderPlan {
                 },
                 effects: project.timelineEffects ?? [], comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvasSize, backgroundSafe: backgroundSafe,
-                forceSoftware: forceSoftware, cancellation: cancellation, comparisonSplit: comparisonSplit))
+                forceSoftware: forceSoftware, cancellation: cancellation, comparisonSplit: comparisonSplit, audit: audit))
         }
         if preview && !mainClips.isEmpty && duration > project.duration {
             let tail = CMTimeRange(start: timelineTime(project.duration), end: timelineTime(duration))
@@ -1339,7 +1444,7 @@ struct RenderPlan {
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
         }
-        if !preview && !forceSoftware && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
+        if audit == nil && !preview && !forceSoftware && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
            let native = nativeInstructions(mainClips, project: project, composition: asset, size: video.renderSize) {
             video.customVideoCompositorClass = nil
             video.instructions = native
@@ -1347,9 +1452,10 @@ struct RenderPlan {
             video.instructions = instructions
         }
         audio.inputParameters = mixes
+        audit?.note("output=\(Int(video.renderSize.width))x\(Int(video.renderSize.height)) profile=\(profile.rawValue) fps=\(1 / video.frameDuration.seconds) frameCache=none")
         let bitrate = Int((project.exportBitrate ?? profile.suggestedBitrate) * 1_000_000)
         return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color, bitrate: bitrate,
-                          cancellation: cancellation)
+                          cancellation: cancellation, audit: audit)
     }
 
     private static func nativeInstructions(_ layers: [(FrameLayer, Double, Double)], project: EditProject,

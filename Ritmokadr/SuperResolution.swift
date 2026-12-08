@@ -21,6 +21,16 @@ enum UpscaleModel: String, Codable, CaseIterable {
         }
     }
 
+    var auditIdentity: String {
+        switch self {
+        case .esr2: "RealESRGAN_x2plus@v0.2.1:x2"
+        case .esr4: "realesr_general_x4v3@v0.2.5.0:x4"
+        case .piper: Self.videoPiperAvailable ? "PiperSR_video@7bc566a6:x2" : "PiperSR@8a57d041:x2"
+        case .apple: "VideoToolbox@\(ProcessInfo.processInfo.operatingSystemVersionString):x2"
+        default: rawValue
+        }
+    }
+
     var note: String {
         switch self {
         case .off: "Обычное масштабирование."
@@ -276,11 +286,11 @@ final class AppleVideoUpscale {
         }
         if let error = result.error { throw error }
         previous = (clip, time, source, destination)
-        let enhanced = CIImage(cvPixelBuffer: output).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
-            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+        let enhanced = CIImage(cvPixelBuffer: output)
         if strength >= 0.999 { return enhanced }
-        return image.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: enhanced, kCIInputTimeKey: strength])
-            .cropped(to: extent)
+        let baseline = SuperResolution.reframe(image, in: enhanced.extent)
+        return baseline.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: enhanced, kCIInputTimeKey: strength])
+            .cropped(to: enhanced.extent)
     }
 
     private func buffer(_ raw: [String: any Sendable], width: Int, height: Int) throws -> CVPixelBuffer {
@@ -328,11 +338,13 @@ final class SuperResolution {
             vec3 weights = vec3(0.2126, 0.7152, 0.0722);
             float oldLuma = dot(original.rgb, weights);
             float newLuma = dot(inferred.rgb, weights);
-            float guardHighlights = smoothstep(0.0, 0.14, oldLuma) * (1.0 - smoothstep(0.76, 1.0, oldLuma));
+            float guardHighlights = mix(0.32, 1.0, smoothstep(0.0, 0.14, oldLuma) * (1.0 - smoothstep(0.76, 1.0, oldLuma)));
             float limit = mix(0.07, 0.16, recovery);
             float shift = clamp(newLuma - oldLuma, -limit, limit) * strength * guardHighlights;
-            vec3 result = oldLuma > 0.001 ? original.rgb * ((oldLuma + shift) / oldLuma) : original.rgb;
-            return vec4(clamp(result, 0.0, 1.0), original.a);
+            vec3 originalChroma = original.rgb - vec3(oldLuma);
+            vec3 inferredChroma = inferred.rgb - vec3(newLuma);
+            vec3 chromaDelta = clamp(inferredChroma - originalChroma, -0.035, 0.035);
+            return vec4(clamp(original.rgb + vec3(shift) + chromaDelta * strength * 0.22, 0.0, 1.0), original.a);
         }
         """)
     private let mergeDetail = CIColorKernel(source: """
@@ -369,21 +381,31 @@ final class SuperResolution {
             .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: sy, kCIInputAspectRatioKey: sx / sy])
             .clampedToExtent().cropped(to: inputBounds)
         let enhanced = try infer(input, model: selected, clip: clip, time: time, strength: strength, cancelled: cancelled)
-        let restore = CGAffineTransform(scaleX: 1 / sx, y: 1 / sy)
-            .concatenating(CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
-        guard let output = mergeDetail?.apply(extent: bounds, arguments: [
-            image, input.clampedToExtent().transformed(by: restore),
-            enhanced.clampedToExtent().transformed(by: restore)
+        let resultBounds = enhanced.extent
+        guard let output = mergeDetail?.apply(extent: resultBounds, arguments: [
+            Self.reframe(image, in: resultBounds), Self.reframe(input, in: resultBounds), enhanced
         ]) else {
             throw EditError.message("Не удалось совместить ИИ-улучшение с исходным кадром.")
         }
         return output
     }
 
+    /// The raster stays in its own pixel coordinates until the compositor places it on the canvas.
+    static func mapping(from source: CGRect, to target: CGRect) -> CGAffineTransform {
+        let sx = target.width / source.width
+        let sy = target.height / source.height
+        return CGAffineTransform(a: sx, b: 0, c: 0, d: sy,
+                                 tx: target.minX - source.minX * sx, ty: target.minY - source.minY * sy)
+    }
+
+    static func reframe(_ image: CIImage, in bounds: CGRect) -> CIImage {
+        image.transformed(by: mapping(from: image.extent, to: bounds))
+    }
+
     private func infer(_ image: CIImage, model selected: UpscaleModel, clip: UUID, time: Double, strength: Double,
                cancelled: () -> Bool) throws -> CIImage {
         let extent = image.extent.integral
-        guard extent.width > 0, extent.height > 0 else { return image }
+        guard extent.width > 0, extent.height > 0 else { throw EditError.message("Пустой вход ИИ-модели.") }
         #if !targetEnvironment(simulator)
         if selected == .apple, #available(iOS 26.0, *) {
             guard !backgroundSafe else {
@@ -399,7 +421,7 @@ final class SuperResolution {
             return try processor.apply(image, clip: clip, time: time, strength: strength, cancelled: cancelled)
         }
         #endif
-        guard let modelName = selected.fileName else { return image }
+        guard let modelName = selected.fileName else { throw EditError.message("Выбранная модель недоступна на этом устройстве.") }
         if selected == .piper && UpscaleModel.videoPiperAvailable {
             return try applyVideoPiper(image, clip: clip, time: time, strength: strength, cancelled: cancelled)
         }
@@ -460,8 +482,7 @@ final class SuperResolution {
         guard let mixed = matchLuma.apply(extent: joined.extent, arguments: [baseline, joined, adjusted, recovery]) else {
             throw EditError.message("Не удалось объединить результат Core ML.")
         }
-        return mixed.transformed(by: CGAffineTransform(scaleX: 1 / magnification, y: 1 / magnification))
-            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+        return mixed
     }
 
     private func load(_ name: String) throws -> MLModel {
@@ -549,9 +570,8 @@ final class SuperResolution {
                 }
             }
         }
-        let output = try mergeVideoTiles(blocks, over: origin, strength: scene.strength * strength)
-        return output.transformed(by: CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
-            .transformed(by: rotation.inverted()).cropped(to: original)
+        let output = try mergeVideoTiles(blocks, over: origin, strength: strength * max(scene.strength, 0.58))
+        return output.transformed(by: rotation.inverted())
     }
 
     private func videoTile(_ tensor: MLMultiArray, crop: CGRect, offsetX: Int, offsetY: Int) throws -> CIImage {
@@ -595,7 +615,7 @@ final class SuperResolution {
         guard let result = matchLuma.apply(extent: joined.extent, arguments: [enlarged, joined, strength, 0.0]) else {
             throw EditError.message("Не удалось применить улучшение яркости.")
         }
-        return result.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+        return result
     }
 
     private func pixelBuffer(width: Int, height: Int) throws -> CVPixelBuffer {

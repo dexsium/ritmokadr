@@ -1124,6 +1124,7 @@ enum Exporter {
                 guard stream.1.append(sample) else { throw writer.error ?? EditError.message("Не удалось записать данные.") }
                 if index == 0 {
                     wroteVideo = true
+                    plan.audit?.appended(sample)
                     progress(min(0.99, sample.presentationTimeStamp.seconds / duration.seconds))
                 }
             }
@@ -1433,8 +1434,14 @@ enum ExportSmoke {
         try require(portrait.model == .esr2 && unsupported.error != nil && autoNative.model == nil && autoNative.note != nil,
                     "Manual portrait AI, input limits, or automatic native-resolution bypass failed")
         project.canvas = .landscape
-        // The small synthetic fixture and simulator build have no usable Core ML model.
         project.aiSkipIncompatible = true
+        do {
+            _ = try await RenderPlan.make(project, media: folder, profile: .compatible)
+            throw EditError.message("Manual selection silently switched to ordinary scaling")
+        } catch {
+            try require(error.localizedDescription.contains("2K"), "Manual model did not report an incompatible profile")
+        }
+        project.primary[0].aiModelOverride = .automatic
         let plan = try await RenderPlan.make(project, media: folder, profile: .qhd)
         let output = folder.appendingPathComponent("qhd-with-saved-ai.mp4")
         try await Exporter.write(plan, to: output) { _ in }
@@ -2189,6 +2196,158 @@ enum ExportSmoke {
         let baselineDistance = changed.reduce(0) { $0 + abs(Int(actual[$1]) - Int(empty[$1])) }
         try require(expectedDistance < baselineDistance,
                     "\(name): preview distance \(expectedDistance), clean MP4 distance \(baselineDistance), region \(changed.count)")
+    }
+
+    static func runUpscaleDiagnostic() async {
+        let root = URL.documentsDirectory.appendingPathComponent("UpscaleDiagnostic")
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            for (height, model) in [(720, UpscaleModel.esr4), (1080, UpscaleModel.esr2)] {
+                try await diagnosticPair(root: root, height: height, model: model)
+            }
+            try "PASS: real Core ML models, same-PTS marker, 4K encoder and MP4 comparison\n"
+                .write(to: root.appendingPathComponent("Report.txt"), atomically: true, encoding: .utf8)
+        } catch {
+            try? "FAIL: \(error.localizedDescription)\n"
+                .write(to: root.appendingPathComponent("Report.txt"), atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel) async throws {
+        let folder = root.appendingPathComponent("\(height)p")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let size = CGSize(width: height * 16 / 9, height: height)
+        let fixture = folder.appendingPathComponent("input.mp4")
+        let frameCount = 4
+        try await writeDiagnosticVideo(to: fixture, size: size, frames: frameCount,
+                                       bitrate: height == 720 ? 380_000 : 18_000_000) { index in
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                let w = size.width
+                let h = size.height
+                for (offset, level) in [0.07, 0.26, 0.58, 0.90].enumerated() {
+                    UIColor(white: level, alpha: 1).setFill()
+                    UIBezierPath(rect: CGRect(x: 0, y: CGFloat(offset) * h / 4, width: w, height: h / 4)).fill()
+                }
+                for row in 0..<18 {
+                    let x = w / 2 - 125 + CGFloat(index * 9)
+                    let y = h / 2 - 95 + CGFloat(row * 10)
+                    let luma: CGFloat = row.isMultiple(of: 2) ? 0.89 : 0.17
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.monospacedSystemFont(ofSize: 8 + CGFloat(row % 5), weight: .medium),
+                        .foregroundColor: UIColor(white: luma, alpha: 1)
+                    ]
+                    ("\(row) A8C-1  ДЕТАЛИ / texture lines / 720–1080" as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: attrs)
+                    for column in 0..<80 {
+                        UIColor(white: (row + column).isMultiple(of: 2) ? 0.24 : 0.72, alpha: 1).setFill()
+                        UIBezierPath(rect: CGRect(x: x + 250 + CGFloat(column * 2), y: y,
+                                                  width: 2, height: 4)).fill()
+                    }
+                }
+            }
+            guard let cg = image.cgImage else { throw EditError.message("Fixture has no bitmap") }
+            return CIImage(cgImage: cg)
+        }
+        try require(model.isBundled, "Missing real model " + model.auditIdentity)
+        let middle = timelineTime(1.0 / 30)
+        let crop = CGRect(x: 1680, y: 945, width: 480, height: 270)
+        let ci = CIContext(options: [.cacheIntermediates: false])
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        func writeCrop(_ image: CIImage, name: String) throws {
+            guard let cg = ci.createCGImage(image, from: crop, format: .RGBA8, colorSpace: srgb),
+                  let data = UIImage(cgImage: cg).pngData() else { throw EditError.message("Could not write 1:1 crop") }
+            try data.write(to: folder.appendingPathComponent(name))
+        }
+        let profile = OutputProfile.ultraH264
+        for variant in ["ordinary", "ai", "marker"] where variant != "marker" || height == 720 {
+            var project = EditProject()
+            project.canvas = .landscape
+            project.fps = 30
+            project.preserveSourceFPS = false
+            project.aiFastProcessing = false
+            project.exportBitrate = 55
+            // Use the same saved per-clip model selection and RenderPlan/Exporter used by the editor.
+            var clip = Clip(file: fixture.lastPathComponent, name: "\(height)p fixture", kind: .video,
+                            sourceLength: Double(frameCount) / 30, sourceEnd: Double(frameCount) / 30)
+            clip.aiModelOverride = variant == "ordinary" ? .off : model
+            clip.aiStrength = 1
+            project.primary = [clip]
+            let audit = UpscaleAudit(markerTime: variant == "marker" ? middle.seconds : nil) { buffer in
+                guard timelineTime(buffer.presentationTimeStamp.seconds) == middle,
+                      let imageBuffer = buffer.imageBuffer else { return }
+                try? writeCrop(CIImage(cvPixelBuffer: imageBuffer), name: variant + "-before-encoder.png")
+            }
+            let trace = folder.appendingPathComponent(variant + "-trace.txt")
+            defer { try? audit.report.write(to: trace, atomically: true, encoding: .utf8) }
+            let plan = try await RenderPlan.make(project, media: folder, profile: profile, audit: audit)
+            let file = folder.appendingPathComponent(variant + ".mp4")
+            try await Exporter.write(plan, to: file) { _ in }
+            if variant != "ordinary" {
+                try require(audit.report.contains("encoder pts=0.033333 source=AI:" + model.auditIdentity),
+                            "Encoder did not receive the selected model at the target PTS")
+            }
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            let decoded = try await generator.image(at: middle)
+            try require(decoded.actualTime == middle && decoded.image.width == 3840 && decoded.image.height == 2160,
+                        "Decoded frame or PTS differs from the fixture")
+            try writeCrop(CIImage(cgImage: decoded.image), name: variant + "-decoded.png")
+            if variant == "marker" {
+                for index in 0..<frameCount {
+                    let frame = try await generator.image(at: timelineTime(Double(index) / 30)).image
+                    guard let target = frame.cropping(to: CGRect(x: 1900, y: 1060, width: 40, height: 40)) else {
+                        throw EditError.message("Missing marker area")
+                    }
+                    let color = pixel(target)
+                    let green = color[1] > color[0] + 85 && color[1] > color[2] + 85
+                    try require(green == (index == 1), "Marker absent or leaked to frame \(index)")
+                }
+            }
+        }
+        for stage in ["before-encoder", "decoded"] {
+            let a = try Data(contentsOf: folder.appendingPathComponent("ordinary-" + stage + ".png"))
+            let b = try Data(contentsOf: folder.appendingPathComponent("ai-" + stage + ".png"))
+            try require(a != b, "Selected model did not change pixels at stage " + stage)
+        }
+    }
+
+    private static func writeDiagnosticVideo(to url: URL, size: CGSize, frames: Int, bitrate: Int,
+                                             image: (Int) throws -> CIImage) async throws {
+        let width = Int(size.width)
+        let height = Int(size.height)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate, AVVideoExpectedSourceFrameRateKey: 30,
+                                              AVVideoMaxKeyFrameIntervalKey: 1]
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height
+        ])
+        writer.add(input)
+        try require(writer.startWriting(), "Could not start writing the fixture")
+        writer.startSession(atSourceTime: .zero)
+        let context = CIContext(options: [.cacheIntermediates: false])
+        for index in 0..<frames {
+            while !input.isReadyForMoreMediaData {
+                if writer.status == .failed { throw writer.error ?? EditError.message("Fixture encoder failed") }
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            guard let pool = adaptor.pixelBufferPool else { throw EditError.message("Missing fixture pixel buffer pool") }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
+            guard let buffer else { throw EditError.message("Could not allocate fixture frame") }
+            context.render(try image(index), to: buffer)
+            try require(adaptor.append(buffer, withPresentationTime: timelineTime(Double(index) / 30)),
+                        "Could not append diagnostic frame")
+        }
+        writer.endSession(atSourceTime: timelineTime(Double(frames) / 30))
+        input.markAsFinished()
+        await writer.finishWriting()
+        try require(writer.status == .completed, "Fixture writer did not finish")
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {

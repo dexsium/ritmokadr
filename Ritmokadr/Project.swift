@@ -939,6 +939,13 @@ struct EditProject: Identifiable, Codable, Equatable {
         return requestedModel
     }
 
+    func upscaleStrength(for clip: Clip) -> Double {
+        // An explicitly selected clip need not inherit a disabled project's zero slider.
+        let inherited = projectAI ?? 0
+        let value = clip.aiStrength ?? (clip.aiModelOverride != nil && inherited == 0 ? 0.65 : projectAI ?? 0.65)
+        return min(1, max(0, value.isFinite ? value : 0))
+    }
+
     func appliesAI(to clip: Clip) -> Bool {
         requestedModel(for: clip) != .off
     }
