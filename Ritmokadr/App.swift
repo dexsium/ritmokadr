@@ -430,9 +430,12 @@ private struct SpeedStudioDraft {
 
 private struct MotionStudioDraft {
     let clipID: UUID
-    let leftID: UUID
-    let rightID: UUID
-    var curve: MotionCurve
+    let pairs: [(UUID, UUID)]
+    var segment = 0
+    var property: MotionProperty = .position
+    var changes: [MotionInterval] = []
+    var leftID: UUID { pairs[segment].0 }
+    var rightID: UUID { pairs[segment].1 }
 }
 
 private struct PreviewRequest: Equatable {
@@ -2146,10 +2149,11 @@ struct Editor: View {
             Text("\(stamp(time)) / \(stamp(duration))").font(.caption.monospacedDigit())
             Spacer()
             keyframeButton
-            if let clip = selectedVisualClip, let pair = motionCurvePair(clip), motionStudio == nil {
+            if let clip = selectedVisualClip, !motionCurvePairs(clip).isEmpty, motionStudio == nil {
                 Button {
-                    motionStudio = MotionStudioDraft(clipID: clip.id, leftID: pair.0.id,
-                                                    rightID: pair.1.id, curve: pair.0.outgoingCurve ?? .smooth)
+                    let pairs = motionCurvePairs(clip)
+                    guard !pairs.isEmpty else { return }
+                    motionStudio = MotionStudioDraft(clipID: clip.id, pairs: pairs)
                     curveAutoplay = true
                     playCurveInterval(restart: true)
                 } label: {
@@ -2175,13 +2179,17 @@ struct Editor: View {
         return time >= start - 0.001 && time <= min(project.duration, start + clip.length) + 0.001
     }
 
-    private func motionCurvePair(_ clip: Clip) -> (MotionKey, MotionKey)? {
-        guard canSetMotionKey(clip), let keys = clip.motion else { return nil }
+    private func motionCurvePairs(_ clip: Clip) -> [(UUID, UUID)] {
+        guard canSetMotionKey(clip), let allKeys = clip.motion else { return [] }
+        let keys = allKeys.filter { $0.sourceTime >= clip.sourceStart && $0.sourceTime <= clip.sourceEnd }
+        guard keys.count > 1 else { return [] }
         let cursor = cursorSourceTime(clip)
-        guard clip.keyframe(at: cursor) == nil,
-              let right = keys.firstIndex(where: { $0.sourceTime > cursor }), right > 0 else { return nil }
-        let left = keys[right - 1]
-        return left.sourceTime >= clip.sourceStart && keys[right].sourceTime <= clip.sourceEnd ? (left, keys[right]) : nil
+        if let key = clip.keyframe(at: cursor), let index = keys.firstIndex(where: { $0.id == key.id }) {
+            return [index - 1, index].filter { $0 >= 0 && $0 + 1 < keys.count }
+                .map { (keys[$0].id, keys[$0 + 1].id) }
+        }
+        guard let right = keys.firstIndex(where: { $0.sourceTime > cursor }), right > 0 else { return [] }
+        return [(keys[right - 1].id, keys[right].id)]
     }
 
     private var keyframeButton: some View {
@@ -2555,6 +2563,15 @@ struct Editor: View {
         }
         return ZStack(alignment: .topLeading) {
             Color.clear.allowsHitTesting(false)
+            if let draft = motionStudio, draft.clipID == clip.id,
+               let left = keys.first(where: { $0.id == draft.leftID }),
+               let right = keys.first(where: { $0.id == draft.rightID }) {
+                let start = clip.elapsed(at: left.sourceTime) * scale
+                let end = clip.elapsed(at: right.sourceTime) * scale
+                RoundedRectangle(cornerRadius: 3).fill(accent.opacity(0.35))
+                    .frame(width: max(1, end - start), height: 24).offset(x: start)
+                    .allowsHitTesting(false)
+            }
             ForEach(keys) { key in
                 let time = range.lowerBound + clip.elapsed(at: key.sourceTime)
                 let atKey = selected && canSetMotionKey(clip) && clip.keyframe(at: cursorSourceTime(clip))?.id == key.id
@@ -2571,6 +2588,20 @@ struct Editor: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .highPriorityGesture(LongPressGesture(minimumDuration: 0.25).sequenced(before: DragGesture(coordinateSpace: .global))
+                    .onEnded { value in
+                        guard case .second(true, let drag?) = value else { return }
+                        player.pause()
+                        selectCanvasClip(clip)
+                        let requested = clip.sourceTime(at: time - range.lowerBound + drag.translation.width / scale)
+                        edit { draft in
+                            draft.updateVisualClip(clip.id) { $0.moveMotionKey(key.id, to: requested) }
+                        }
+                        if let updated = clips.first(where: { $0.id == clip.id }),
+                           let moved = updated.motion?.first(where: { $0.id == key.id }) {
+                            seek(range.lowerBound + updated.elapsed(at: moved.sourceTime))
+                        }
+                    })
                 .offset(x: (time - range.lowerBound) * scale - 10)
                 .accessibilityLabel("Ключевой кадр \(stamp(time))")
             }
@@ -2813,37 +2844,77 @@ struct Editor: View {
 
     private func applyMotionStudio(_ draft: MotionStudioDraft, to project: inout EditProject) {
         project.updateVisualClip(draft.clipID) { clip in
-            guard let index = clip.motion?.firstIndex(where: { $0.id == draft.leftID }) else { return }
-            clip.motion?[index].outgoingCurve = draft.curve
+            for change in draft.changes {
+                clip.setMotionCurve(change.curve, left: change.left, right: change.right, property: change.property)
+            }
         }
     }
 
     private func motionStudioPanel(_ draft: MotionStudioDraft) -> some View {
-        VStack(spacing: 10) {
+        let clip = clips.first { $0.id == draft.clipID }
+        let left = clip?.motion?.first { $0.id == draft.leftID }
+        let right = clip?.motion?.first { $0.id == draft.rightID }
+        let saved = left.flatMap { start in right.flatMap { end in clip?.motionInterval(start, end, draft.property) } }
+        let current = draft.changes.last {
+            $0.left == draft.leftID && $0.right == draft.rightID && $0.property == draft.property
+        }?.curve ?? saved?.curve ?? .linear
+        return VStack(spacing: 10) {
             HStack {
                 Button("Отмена") { closeCurveStudio() }
                 Spacer()
                 Text("Кривые движения").font(.headline)
                 Spacer()
-                Button("Готово") {
+                Button("Применить") {
                     closeCurveStudio()
                     edit { applyMotionStudio(draft, to: &$0) }
                 }.fontWeight(.semibold)
             }
+            Picker("Свойство", selection: Binding(get: { draft.property }, set: { motionStudio?.property = $0 })) {
+                ForEach(MotionProperty.allCases) { Text($0.title).tag($0) }
+            }.pickerStyle(.segmented)
+            if draft.pairs.count == 2 {
+                Picker("Участок", selection: Binding(get: { draft.segment }, set: { motionStudio?.segment = $0 })) {
+                    Text("Слева от точки").tag(0)
+                    Text("Справа от точки").tag(1)
+                }.pickerStyle(.segmented)
+            }
             ScrollView(.horizontal) {
-                HStack(spacing: 10) {
-                    ForEach(MotionCurve.allCases) { curve in
-                        Button {
-                            motionStudio?.curve = curve
-                            curveAutoplay = true
-                            playCurveInterval(restart: true)
-                        } label: { MotionCurveCard(curve: curve, selected: curve == draft.curve) }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(curve == draft.curve ? .isSelected : [])
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Сброс").font(.caption2).foregroundStyle(.secondary)
+                        motionPreset(.linear, current: current, draft: draft)
+                    }
+                    ForEach(Array(MotionCurve.groups.enumerated()), id: \.offset) { _, group in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(group.0).font(.caption2).foregroundStyle(.secondary)
+                            HStack(alignment: .top, spacing: 6) {
+                                ForEach(group.1) { motionPreset($0, current: current, draft: draft) }
+                            }
+                        }
+                    }
+                    if current == .smooth || current == .strong {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Сохранённая").font(.caption2).foregroundStyle(.secondary)
+                            MotionCurveCard(curve: current, selected: true)
+                        }
                     }
                 }
             }.scrollIndicators(.hidden)
         }.padding(12).background(surface)
+    }
+
+    private func motionPreset(_ curve: MotionCurve, current: MotionCurve, draft: MotionStudioDraft) -> some View {
+        Button {
+            motionStudio?.changes.removeAll {
+                $0.left == draft.leftID && $0.right == draft.rightID && $0.property == draft.property
+            }
+            motionStudio?.changes.append(MotionInterval(left: draft.leftID, right: draft.rightID,
+                                                       property: draft.property, curve: curve))
+            curveAutoplay = true
+            playCurveInterval(restart: true)
+        } label: { MotionCurveCard(curve: curve, selected: curve == current) }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(curve == current ? .isSelected : [])
     }
 
     private func closeCurveStudio() {
@@ -3037,6 +3108,7 @@ struct Editor: View {
                 key.outgoingCurve = index > 0 ? clip.motion?[index - 1].outgoingCurve?.reversed : nil
                 return key
             }
+            reversed.motionIntervals = clip.reversedMotionIntervals()
             reversed.stabilization = clip.stabilization?.reversed().map {
                 MotionSample(time: mapped($0.time), x: $0.x, y: $0.y)
             }
@@ -3102,6 +3174,7 @@ struct Editor: View {
                 still.speedCurve = nil
                 still.cleanAudioFile = nil
                 still.motion = nil
+                still.motionIntervals = nil
                 still.stabilization = nil
                 still.stabilizationStrength = nil
                 still.tracking = nil
@@ -3412,17 +3485,7 @@ struct Editor: View {
         player.pause()
         if let key = clip.keyframe(at: sourceTime) {
             edit { draft in
-                draft.updateVisualClip(clip.id) { target in
-                    let remaining = (target.motion ?? []).filter { $0.id != key.id }
-                    if remaining.isEmpty {
-                        target.x = key.x
-                        target.y = key.y
-                        target.zoom = key.zoom
-                        target.opacity = key.opacity
-                        target.freeRotation = key.rotation ?? target.freeRotation
-                    }
-                    target.motion = remaining.isEmpty ? nil : remaining
-                }
+                draft.updateVisualClip(clip.id) { $0.removeMotionKey(key) }
             }
         } else {
             storeMotion(clip, clip.motion(at: sourceTime))
@@ -3797,13 +3860,13 @@ private struct MotionCurveCard: View {
         VStack(spacing: 5) {
             TimelineView(.animation(minimumInterval: 1.0 / 24)) { context in
                 let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8
-                let point = CGPoint(x: 6 + 49 * phase, y: 29 - 23 * curve.progress(phase))
+                let point = CGPoint(x: 6 + 49 * phase, y: 29 - 19 * curve.progress(phase))
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.06))
                     Path { path in
                         let points = (0...32).map { index -> CGPoint in
                             let t = Double(index) / 32
-                            return CGPoint(x: 6 + 49 * t, y: 29 - 23 * curve.progress(t))
+                            return CGPoint(x: 6 + 49 * t, y: 29 - 19 * curve.progress(t))
                         }
                         path.addLines(points)
                     }.stroke(accent, lineWidth: 1.5)
@@ -3811,7 +3874,7 @@ private struct MotionCurveCard: View {
                 }
             }.frame(width: 62, height: 36)
                 .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? accent : .clear) }
-            Text(curve.rawValue).font(.caption2).multilineTextAlignment(.center).lineLimit(2)
+            Text(curve.title).font(.caption2).multilineTextAlignment(.center).lineLimit(2)
         }.frame(width: 75)
     }
 }

@@ -1187,6 +1187,7 @@ enum ExportSmoke {
                             MotionKey(sourceTime: duration, x: 1, y: 0, zoom: 2, opacity: 1)]
             try require(abs(keyed.motion(at: duration / 2).x - 0.125) < 0.001 && keyed.motion(at: duration).zoom == 2,
                         "A keyframe curve did not affect interpolation or moved its endpoint")
+            try verifyMotionCurves(using: clip)
             var customSpeed = SpeedCurve.ramp
             customSpeed.middlePosition = 0.3
             try require(abs(customSpeed.multiplier(at: 0.3) - customSpeed.middle) < 0.001 &&
@@ -1438,6 +1439,49 @@ enum ExportSmoke {
         let size = try await track.load(.naturalSize)
         try require(size == CGSize(width: 2560, height: 1440) && project.requestedModel(for: clip) == .esr2,
                     "2K export changed the output dimensions or the saved AI choice")
+    }
+
+    private static func verifyMotionCurves(using original: Clip) throws {
+        let presets = MotionCurve.groups.flatMap { $0.1 }
+        let shapes = Set(presets.map { curve in (1..<16).map { curve.progress(Double($0) / 16) } })
+        try require(presets.count == 15 && shapes.count == 15 &&
+                    presets.allSatisfy { $0.progress(0) == 0 && $0.progress(1) == 1 },
+                    "Motion preset shapes or their exact endpoints are incorrect")
+        try require(MotionCurve.bounceStrong.progress(0.5) > MotionCurve.bounceMedium.progress(0.5) &&
+                    MotionCurve.bounceMedium.progress(0.5) > MotionCurve.bounceSoft.progress(0.5),
+                    "Bounce amplitudes are not distinct")
+        var clip = original
+        let end = original.sourceEnd
+        let a = MotionKey(sourceTime: 0, x: 0, y: 0, zoom: 1, opacity: 1)
+        let b = MotionKey(sourceTime: end / 2, x: 0.5, y: 0, zoom: 1.5, opacity: 0.65)
+        let c = MotionKey(sourceTime: end, x: 1, y: 0, zoom: 2, opacity: 0.2)
+        clip.motion = [a, b, c]
+        clip.setMotionCurve(.easeIn, left: a.id, right: b.id, property: .scale)
+        clip.setMotionCurve(.bounceStrong, left: b.id, right: c.id, property: .scale)
+        clip.setMotionCurve(.outQuad, left: a.id, right: b.id, property: .opacity)
+        let first = clip.motion(at: end / 4)
+        try require(abs(first.zoom - 1.0625) < 0.00001 && abs(first.x - 0.25) < 0.00001 &&
+                    abs(first.opacity - 0.7375) < 0.00001 && clip.motion(at: end * 0.75).zoom > c.zoom,
+                    "Curve changes leaked across properties or intervals")
+        let times = (0...60).map { end * Double($0) / 60 }
+        let expected = times.map { clip.motion(at: $0).zoom }
+        let insertion = end * 0.77
+        clip.setMotionKey(clip.motion(at: insertion), at: insertion)
+        let differences = zip(times, expected).map { abs(clip.motion(at: $0).zoom - $1) }
+        try require((differences.max() ?? 1) < 0.00001, "Inserting a key changed the bounce shape")
+        guard let inserted = clip.keyframe(at: insertion) else { throw EditError.message("Inserted key is missing") }
+        clip.removeMotionKey(inserted)
+        try require(clip.motionInterval(b, c, .scale).curve == .linear &&
+                    clip.motionInterval(a, b, .scale).curve == .easeIn, "Removing a key reset the wrong interval")
+        clip.moveMotionKey(b.id, to: end * 0.55)
+        let reopened = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(clip))
+        try require(reopened.motion?[1].id == b.id && reopened.motionInterval(a, b, .opacity).curve == .outQuad,
+                    "Moving or reopening the key lost its independent interval")
+        var legacyJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any] ?? [:]
+        legacyJSON.removeValue(forKey: "linearMotionDefault")
+        var legacy = try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
+        legacy.motion = [a, c]
+        try require(legacy.motionInterval(a, c, .scale).curve == .smooth, "Legacy drafts lost their original easing")
     }
 
     private static func verifyAutomaticUpscalePolicy() throws {

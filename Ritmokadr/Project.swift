@@ -35,17 +35,69 @@ enum MotionCurve: String, Codable, CaseIterable, Identifiable {
     case easeOut = "Плавный финиш"
     case smooth = "Плавная S-кривая"
     case strong = "Крутая S-кривая"
+    case inSine, inQuart, inQuad
+    case inOutSine, inOutQuart, inOutQuad, inOutCubic
+    case outSine, outQuart, outQuad
+    case bounceSoft, bounceMedium, bounceStrong
+
+    static let groups: [(String, [Self])] = [
+        ("Плавный старт", [.inSine, .inQuart, .inQuad, .easeIn]),
+        ("Плавный старт и финиш", [.inOutSine, .inOutQuart, .inOutQuad, .inOutCubic]),
+        ("Плавный финиш", [.outSine, .outQuart, .outQuad, .easeOut]),
+        ("Отскок", [.bounceSoft, .bounceMedium, .bounceStrong])
+    ]
 
     var id: Self { self }
+    var title: String {
+        switch self {
+        case .inSine, .inOutSine, .outSine: "Обычный"
+        case .inQuart, .inOutQuart, .outQuart: "Плавный"
+        case .inQuad, .inOutQuad, .outQuad: "Квадратичный"
+        case .easeIn, .inOutCubic, .easeOut: "Кубический"
+        case .bounceSoft: "Мягкий"
+        case .bounceMedium: "Средний"
+        case .bounceStrong: "Сильный"
+        default: rawValue
+        }
+    }
 
     func progress(_ t: Double) -> Double {
-        switch self {
+        if t <= 0 { return 0 }
+        if t >= 1 { return 1 }
+        return switch self {
         case .linear: t
         case .easeIn: t * t * t
         case .easeOut: 1 - pow(1 - t, 3)
         case .smooth: t * t * (3 - 2 * t)
         case .strong: t * t * t * (10 + t * (-15 + 6 * t))
+        case .inSine: 1 - cos(t * .pi / 2)
+        case .outSine: sin(t * .pi / 2)
+        case .inOutSine: (1 - cos(t * .pi)) / 2
+        case .inQuad: t * t
+        case .inQuart: pow(t, 4)
+        case .outQuad: 1 - pow(1 - t, 2)
+        case .outQuart: 1 - pow(1 - t, 4)
+        case .inOutQuad: symmetric(t, power: 2)
+        case .inOutCubic: symmetric(t, power: 3)
+        case .inOutQuart: symmetric(t, power: 4)
+        case .bounceSoft: bounce(t, amplitude: 0.08)
+        case .bounceMedium: bounce(t, amplitude: 0.17)
+        case .bounceStrong: bounce(t, amplitude: 0.30)
         }
+    }
+
+    private func symmetric(_ t: Double, power: Double) -> Double {
+        t < 0.5 ? pow(2 * t, power) / 2 : 1 - pow(2 * (1 - t), power) / 2
+    }
+
+    private func bounce(_ t: Double, amplitude: Double) -> Double {
+        let arrival = 0.44
+        if t <= arrival {
+            let phase = t / arrival
+            return phase * phase * (3 - 2 * phase)
+        }
+        let phase = (t - arrival) / (1 - arrival)
+        return 1 + amplitude * pow(1 - phase, 2) * sin(phase * 5 * .pi)
     }
 
     var reversed: Self {
@@ -54,6 +106,47 @@ enum MotionCurve: String, Codable, CaseIterable, Identifiable {
         case .easeOut: .easeIn
         default: self
         }
+    }
+}
+
+enum MotionProperty: String, Codable, CaseIterable, Identifiable {
+    case position, scale, rotation, opacity
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .position: "Позиция"
+        case .scale: "Масштаб"
+        case .rotation: "Вращение"
+        case .opacity: "Непрозрачность"
+        }
+    }
+}
+
+struct MotionInterval: Codable, Equatable {
+    var left: UUID
+    var right: UUID
+    var property: MotionProperty
+    var curve: MotionCurve
+    var domainStart = 0.0
+    var domainEnd = 1.0
+    var origin: MotionKey?
+    var destination: MotionKey?
+
+    func value(at t: Double, left: Double, right: Double,
+               component: (MotionKey) -> Double, bounded: (Double) -> Double, angular: Bool = false) -> Double {
+        func delta(_ from: Double, _ to: Double) -> Double {
+            let difference = to - from
+            return angular ? difference.remainder(dividingBy: 360) : difference
+        }
+        if let origin, let destination {
+            let start = component(origin)
+            let difference = delta(start, component(destination))
+            func sample(_ phase: Double) -> Double { bounded(start + difference * curve.progress(phase)) }
+            let base = sample(domainStart + (domainEnd - domainStart) * t)
+            let adjustment = delta(sample(domainStart), left) * (1 - t) + delta(sample(domainEnd), right) * t
+            return bounded(base + adjustment)
+        }
+        return bounded(left + delta(left, right) * curve.progress(t))
     }
 }
 
@@ -254,6 +347,8 @@ struct Clip: Identifiable, Codable, Equatable {
     var sourceFrameSize: CGSize?
     var isDialogue: Bool?
     var motion: [MotionKey]?
+    var motionIntervals: [MotionInterval]?
+    var linearMotionDefault: Bool? = true
     var speedSegments: [SpeedSegment] {
         guard sourceLength > 0, let speedCurve else {
             return [SpeedSegment(start: sourceStart, end: sourceEnd, rate: speed)]
@@ -349,6 +444,21 @@ struct Clip: Identifiable, Codable, Equatable {
         motion?.first { abs($0.sourceTime - sourceTime) < Self.motionKeyTolerance }
     }
 
+    func motionInterval(_ left: MotionKey, _ right: MotionKey, _ property: MotionProperty) -> MotionInterval {
+        motionIntervals?.first { $0.left == left.id && $0.right == right.id && $0.property == property }
+            ?? MotionInterval(left: left.id, right: right.id, property: property,
+                              curve: left.outgoingCurve ?? (linearMotionDefault == true ? .linear : .smooth))
+    }
+
+    mutating func setMotionCurve(_ curve: MotionCurve, left: UUID, right: UUID, property: MotionProperty) {
+        guard let motion, let index = motion.firstIndex(where: { $0.id == left }),
+              index + 1 < motion.count, motion[index + 1].id == right else { return }
+        var records = motionIntervals ?? []
+        records.removeAll { $0.left == left && $0.right == right && $0.property == property }
+        records.append(MotionInterval(left: left, right: right, property: property, curve: curve))
+        motionIntervals = records
+    }
+
     mutating func setMotionKey(_ value: MotionKey, at sourceTime: Double) {
         let existing = keyframe(at: sourceTime)
         var key = value
@@ -356,7 +466,89 @@ struct Clip: Identifiable, Codable, Equatable {
         key.sourceTime = existing?.sourceTime ?? sourceTime
         key.outgoingCurve = existing?.outgoingCurve
         let remaining = (motion ?? []).filter { abs($0.sourceTime - sourceTime) >= Self.motionKeyTolerance }
+        if existing == nil, let rightIndex = remaining.firstIndex(where: { $0.sourceTime > sourceTime }), rightIndex > 0 {
+            let left = remaining[rightIndex - 1]
+            let right = remaining[rightIndex]
+            let phase = motionPhase(sourceTime, left: left, right: right)
+            var records = (motionIntervals ?? []).filter { $0.left != left.id || $0.right != right.id }
+            for property in MotionProperty.allCases {
+                var interval = motionInterval(left, right, property)
+                if interval.origin == nil {
+                    interval.origin = left
+                    interval.destination = right
+                }
+                let cut = interval.domainStart + (interval.domainEnd - interval.domainStart) * phase
+                var first = interval
+                first.right = key.id
+                first.domainEnd = cut
+                interval.left = key.id
+                interval.domainStart = cut
+                records.append(first)
+                records.append(interval)
+            }
+            motionIntervals = records
+        } else if existing == nil, let neighbor = remaining.last, sourceTime > neighbor.sourceTime {
+            var records = motionIntervals ?? []
+            for property in MotionProperty.allCases {
+                records.append(MotionInterval(left: neighbor.id, right: key.id, property: property, curve: .linear))
+            }
+            motionIntervals = records
+        } else if existing == nil, let neighbor = remaining.first {
+            var records = motionIntervals ?? []
+            for property in MotionProperty.allCases {
+                records.append(MotionInterval(left: key.id, right: neighbor.id, property: property, curve: .linear))
+            }
+            motionIntervals = records
+        }
         motion = (remaining + [key]).sorted { $0.sourceTime < $1.sourceTime }
+    }
+
+    mutating func removeMotionKey(_ key: MotionKey) {
+        guard var keys = motion, let index = keys.firstIndex(where: { $0.id == key.id }) else { return }
+        var records = (motionIntervals ?? []).filter { $0.left != key.id && $0.right != key.id }
+        keys.remove(at: index)
+        if index > 0 && index < keys.count {
+            for property in MotionProperty.allCases {
+                records.append(MotionInterval(left: keys[index - 1].id, right: keys[index].id, property: property, curve: .linear))
+            }
+        }
+        motionIntervals = records.isEmpty ? nil : records
+        motion = keys.isEmpty ? nil : keys
+        if keys.isEmpty {
+            x = key.x
+            y = key.y
+            zoom = key.zoom
+            opacity = key.opacity
+            freeRotation = key.rotation ?? freeRotation
+        }
+    }
+
+    mutating func moveMotionKey(_ id: UUID, to sourceTime: Double) {
+        guard let keys = motion, let index = keys.firstIndex(where: { $0.id == id }) else { return }
+        let spacing = 2 * Self.motionKeyTolerance
+        let lower = index > 0 ? max(sourceStart, keys[index - 1].sourceTime + spacing) : sourceStart
+        let upper = index + 1 < keys.count ? min(sourceEnd, keys[index + 1].sourceTime - spacing) : sourceEnd
+        guard lower <= upper else { return }
+        motion?[index].sourceTime = min(upper, max(lower, sourceTime))
+    }
+
+    func reversedMotionIntervals() -> [MotionInterval]? {
+        guard let motion, motion.count > 1 else { return nil }
+        return zip(motion, motion.dropFirst()).flatMap { left, right in
+            MotionProperty.allCases.map { property in
+                var record = motionInterval(left, right, property)
+                record.left = right.id
+                record.right = left.id
+                if record.origin == nil {
+                    record.origin = left
+                    record.destination = right
+                }
+                let start = record.domainStart
+                record.domainStart = record.domainEnd
+                record.domainEnd = start
+                return record
+            }
+        }
     }
 
     func motion(at time: Double) -> MotionKey {
@@ -366,6 +558,24 @@ struct Clip: Identifiable, Codable, Equatable {
         guard let index = motion.firstIndex(where: { $0.sourceTime > time }), index > 0 else { return last }
         let left = motion[index - 1]
         let right = motion[index]
+        if time == left.sourceTime { return left }
+        let t = motionPhase(time, left: left, right: right)
+        func value(_ property: MotionProperty, _ component: (MotionKey) -> Double,
+                   bounds: ClosedRange<Double>? = nil, angular: Bool = false) -> Double {
+            let interval = motionInterval(left, right, property)
+            return interval.value(at: t, left: component(left), right: component(right), component: component, bounded: {
+                guard let bounds else { return $0 }
+                return min(bounds.upperBound, max(bounds.lowerBound, $0))
+            }, angular: angular)
+        }
+        return MotionKey(sourceTime: time, x: value(.position, { $0.x }, bounds: -1...1),
+                         y: value(.position, { $0.y }, bounds: -1...1),
+                         zoom: value(.scale, { $0.zoom }, bounds: 0.4...3),
+                         opacity: value(.opacity, { $0.opacity }, bounds: 0...1),
+                         rotation: value(.rotation, { $0.rotation ?? freeRotation ?? 0 }, angular: true))
+    }
+
+    private func motionPhase(_ time: Double, left: MotionKey, right: MotionKey) -> Double {
         let start = elapsed(at: left.sourceTime)
         let end = elapsed(at: right.sourceTime)
         // Keys outside a trimmed source still define its animation at the new edge.
@@ -375,14 +585,7 @@ struct Clip: Identifiable, Codable, Equatable {
         } else {
             fraction = (time - left.sourceTime) / (right.sourceTime - left.sourceTime)
         }
-        let t = min(1, max(0, fraction))
-        let weight = (left.outgoingCurve ?? .smooth).progress(t)
-        func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * weight }
-        let angle = left.rotation ?? freeRotation ?? 0
-        let destination = right.rotation ?? freeRotation ?? 0
-        let rotation = angle + (destination - angle).remainder(dividingBy: 360) * weight
-        return MotionKey(sourceTime: time, x: mix(left.x, right.x), y: mix(left.y, right.y),
-                         zoom: mix(left.zoom, right.zoom), opacity: mix(left.opacity, right.opacity), rotation: rotation)
+        return min(1, max(0, fraction))
     }
 }
 
