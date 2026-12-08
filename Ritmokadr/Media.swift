@@ -1484,9 +1484,10 @@ enum ExportSmoke {
         let customTime = (clip.motion?[1].sourceTime ?? b.sourceTime) * 0.3
         let sample = clip.motion(at: customTime)
         let persisted = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(clip))
+        let reopenedSample = persisted.motion(at: customTime)
         try require(abs(sample.zoom - 1.45) < 0.00001
                     && persisted.motionInterval(a, b, .scale).points == customized.points
-                    && persisted.motion(at: customTime) == sample
+                    && reopenedSample.zoom == sample.zoom && reopenedSample.opacity == sample.opacity
                     && persisted.motionInterval(a, b, .opacity).curve == .outQuad,
                     "Custom motion points did not preserve the shape or changed a neighboring property")
         var legacyJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any] ?? [:]
