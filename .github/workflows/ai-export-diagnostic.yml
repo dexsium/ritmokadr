@@ -5,7 +5,7 @@ on:
     inputs:
       fixture:
         type: choice
-        options: [both, only1080, flower]
+        options: [both, only1080, flower, dog-piper]
         default: both
 
 permissions:
@@ -41,6 +41,14 @@ jobs:
             args+=(--flower-only)
             mkdir -p "$DOCS"
             curl --fail --location --retry 3 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4' -o "$DOCS/AI-diagnostic-flower.mp4"
+          fi
+          if [[ "$DIAGNOSTIC_FIXTURE" == dog-piper ]]; then
+            args+=(--dog-piper)
+            mkdir -p "$DOCS"
+            command -v ffmpeg >/dev/null || brew install ffmpeg
+            curl --fail --location --retry 3 'https://upload.wikimedia.org/wikipedia/commons/9/94/Yorkie_Dance.webm' -o "$DATA/dog.webm"
+            ffmpeg -v error -ss 7 -i "$DATA/dog.webm" -vf 'fps=12,scale=1280:720:flags=lanczos' -frames:v 6 -an -c:v libx264 -crf 12 -pix_fmt yuv420p "$DOCS/AI-diagnostic-dog.mp4"
+            rm "$DATA/dog.webm"
           fi
           xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr "${args[@]}"
           APP="$DOCS/UpscaleDiagnostic"

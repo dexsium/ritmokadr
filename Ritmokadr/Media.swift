@@ -2210,7 +2210,12 @@ enum ExportSmoke {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let arguments = ProcessInfo.processInfo.arguments
-            if arguments.contains("--flower-only") {
+            if arguments.contains("--dog-piper") {
+                let dog = URL.documentsDirectory.appendingPathComponent("AI-diagnostic-dog.mp4")
+                try await diagnosticPair(root: root, height: 720, model: .piper, frameCount: 6, fps: 12, external: dog,
+                                         externalRange: 0..<0.5,
+                                         externalCrop: CGRect(x: 1600, y: 710, width: 760, height: 530))
+            } else if arguments.contains("--flower-only") {
                 let flower = URL.documentsDirectory.appendingPathComponent("AI-diagnostic-flower.mp4")
                 try await diagnosticPair(root: root, height: 540, model: .esr4, frameCount: 6, fps: 12, external: flower)
             } else {
@@ -2227,7 +2232,7 @@ enum ExportSmoke {
         }
     }
 
-    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel, frameCount: Int, fps: Int, external: URL? = nil) async throws {
+    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel, frameCount: Int, fps: Int, external: URL? = nil, externalRange: Range<Double> = 0.9..<5.905, externalCrop: CGRect? = nil) async throws {
         let folder = root.appendingPathComponent("\(height)p")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let size = CGSize(width: height * 16 / 9, height: height)
@@ -2266,12 +2271,12 @@ enum ExportSmoke {
                 return CIImage(cgImage: cg)
             }
         }
-        let sourceStart = external == nil ? 0.0 : 0.9
-        let sourceLength = external == nil ? Double(frameCount) / Double(fps) : 5.005
+        let sourceStart = external == nil ? 0.0 : externalRange.lowerBound
+        let sourceLength = external == nil ? Double(frameCount) / Double(fps) : externalRange.upperBound - externalRange.lowerBound
         try require(model.isBundled, "Missing real model " + model.auditIdentity)
         let middle = timelineTime(1.0 / Double(fps))
         let crop = external == nil ? CGRect(x: 1680, y: 945, width: 480, height: 270)
-                                   : CGRect(x: 1665, y: 980, width: 480, height: 270)
+                                   : (externalCrop ?? CGRect(x: 1665, y: 980, width: 480, height: 270))
         let ci = CIContext(options: [.cacheIntermediates: false])
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         func writeCrop(_ image: CIImage, name: String) throws {
