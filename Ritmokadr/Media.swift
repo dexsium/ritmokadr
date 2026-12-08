@@ -1345,7 +1345,7 @@ enum ExportSmoke {
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled Latin fonts with Cyrillic coverage checks, 50 text entrances, template and text treatment rendering, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries through the shared renderer and credits pixels in MP4, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
@@ -2010,6 +2010,19 @@ enum ExportSmoke {
             generator.videoComposition = preview.video
             generator.requestedTimeToleranceBefore = .zero
             generator.requestedTimeToleranceAfter = .zero
+            let withoutCredits: AVAssetImageGenerator?
+            if index == 1 {
+                var untitled = restored
+                untitled.captions.removeAll()
+                let baseline = try await RenderPlan.make(untitled, media: folder, profile: .compact, preview: true)
+                let blank = AVAssetImageGenerator(asset: baseline.asset)
+                blank.videoComposition = baseline.video
+                blank.requestedTimeToleranceBefore = .zero
+                blank.requestedTimeToleranceAfter = .zero
+                withoutCredits = blank
+            } else {
+                withoutCredits = nil
+            }
             let plan = try await RenderPlan.make(restored, media: folder, profile: .compact)
             let output = folder.appendingPathComponent("catalog-\(index).mp4")
             try await Exporter.write(plan, to: output) { _ in }
@@ -2022,12 +2035,43 @@ enum ExportSmoke {
                 let delivered = try await exported.image(at: time).image
                 let difference = zip(pixel(reference), pixel(delivered)).map { abs($0 - $1) }
                 try require(difference.max()! < 30, "Catalog export disagreed with the rendered preview")
+                if let withoutCredits, seconds < 0.2 {
+                    let baseline = try await withoutCredits.image(at: time).image
+                    let expected = frameSamples(reference)
+                    let actual = frameSamples(delivered)
+                    let empty = frameSamples(baseline)
+                    try require(!expected.isEmpty && expected.count == actual.count && actual.count == empty.count,
+                                "Could not compare the three credits frames")
+                    let channels = stride(from: 0, to: expected.count, by: 4).flatMap { [$0, $0 + 1, $0 + 2] }
+                    let titleChannels = channels.filter { abs(Int(expected[$0]) - Int(empty[$0])) >= 25 }
+                    try require(titleChannels.count >= 40, "The credits did not appear in the rendered preview")
+                    let expectedDistance = titleChannels.reduce(0) { $0 + abs(Int(actual[$1]) - Int(expected[$1])) }
+                    let baselineDistance = titleChannels.reduce(0) { $0 + abs(Int(actual[$1]) - Int(empty[$1])) }
+                    try require(expectedDistance < baselineDistance,
+                                "The exported credits region was closer to the frame without credits")
+                }
             }
         }
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {
         if !condition { throw EditError.message(message) }
+    }
+
+    private static func frameSamples(_ image: CGImage) -> [UInt8] {
+        let width = 192
+        let height = 108
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let rendered = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+            return true
+        }
+        return rendered ? pixels : []
     }
 
     private static func pixel(_ image: CGImage) -> [Int] {
