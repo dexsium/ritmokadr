@@ -1477,6 +1477,18 @@ enum ExportSmoke {
         let reopened = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(clip))
         try require(reopened.motion?[1].id == b.id && reopened.motionInterval(a, b, .opacity).curve == .outQuad,
                     "Moving or reopening the key lost its independent interval")
+        var customized = MotionInterval(left: a.id, right: b.id, property: .scale, curve: .linear)
+        customized.points = [MotionCurvePoint(time: 0, progress: 0), MotionCurvePoint(time: 0.3, progress: 0.9),
+                             MotionCurvePoint(time: 1, progress: 1)]
+        clip.setMotionInterval(customized)
+        let customTime = (clip.motion?[1].sourceTime ?? b.sourceTime) * 0.3
+        let sample = clip.motion(at: customTime)
+        let persisted = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(clip))
+        try require(abs(sample.zoom - 1.45) < 0.00001
+                    && persisted.motionInterval(a, b, .scale).points == customized.points
+                    && persisted.motion(at: customTime) == sample
+                    && persisted.motionInterval(a, b, .opacity).curve == .outQuad,
+                    "Custom motion points did not preserve the shape or changed a neighboring property")
         var legacyJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any] ?? [:]
         legacyJSON.removeValue(forKey: "linearMotionDefault")
         var legacy = try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(withJSONObject: legacyJSON))

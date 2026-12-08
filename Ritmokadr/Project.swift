@@ -122,6 +122,11 @@ enum MotionProperty: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct MotionCurvePoint: Codable, Equatable {
+    var time: Double
+    var progress: Double
+}
+
 struct MotionInterval: Codable, Equatable {
     var left: UUID
     var right: UUID
@@ -131,6 +136,22 @@ struct MotionInterval: Codable, Equatable {
     var domainEnd = 1.0
     var origin: MotionKey?
     var destination: MotionKey?
+    var points: [MotionCurvePoint]?
+
+    func progress(_ t: Double) -> Double {
+        guard let points else { return curve.progress(t) }
+        return Self.customProgress(t, points: points)
+    }
+
+    static func customProgress(_ t: Double, points: [MotionCurvePoint]) -> Double {
+        if t <= 0 { return 0 }
+        guard t < 1, let index = points.firstIndex(where: { $0.time > t }), index > 0 else { return 1 }
+        let left = points[index - 1]
+        let right = points[index]
+        let phase = (t - left.time) / (right.time - left.time)
+        let eased = phase * phase * (3 - 2 * phase)
+        return left.progress + (right.progress - left.progress) * eased
+    }
 
     func value(at t: Double, left: Double, right: Double,
                component: (MotionKey) -> Double, bounded: (Double) -> Double, angular: Bool = false) -> Double {
@@ -141,12 +162,12 @@ struct MotionInterval: Codable, Equatable {
         if let origin, let destination {
             let start = component(origin)
             let difference = delta(start, component(destination))
-            func sample(_ phase: Double) -> Double { bounded(start + difference * curve.progress(phase)) }
+            func sample(_ phase: Double) -> Double { bounded(start + difference * progress(phase)) }
             let base = sample(domainStart + (domainEnd - domainStart) * t)
             let adjustment = delta(sample(domainStart), left) * (1 - t) + delta(sample(domainEnd), right) * t
             return bounded(base + adjustment)
         }
-        return bounded(left + delta(left, right) * curve.progress(t))
+        return bounded(left + delta(left, right) * progress(t))
     }
 }
 
@@ -451,11 +472,15 @@ struct Clip: Identifiable, Codable, Equatable {
     }
 
     mutating func setMotionCurve(_ curve: MotionCurve, left: UUID, right: UUID, property: MotionProperty) {
-        guard let motion, let index = motion.firstIndex(where: { $0.id == left }),
-              index + 1 < motion.count, motion[index + 1].id == right else { return }
+        setMotionInterval(MotionInterval(left: left, right: right, property: property, curve: curve))
+    }
+
+    mutating func setMotionInterval(_ interval: MotionInterval) {
+        guard let motion, let index = motion.firstIndex(where: { $0.id == interval.left }),
+              index + 1 < motion.count, motion[index + 1].id == interval.right else { return }
         var records = motionIntervals ?? []
-        records.removeAll { $0.left == left && $0.right == right && $0.property == property }
-        records.append(MotionInterval(left: left, right: right, property: property, curve: curve))
+        records.removeAll { $0.left == interval.left && $0.right == interval.right && $0.property == interval.property }
+        records.append(interval)
         motionIntervals = records
     }
 

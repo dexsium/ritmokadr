@@ -434,6 +434,7 @@ private struct MotionStudioDraft {
     var segment = 0
     var property: MotionProperty = .position
     var changes: [MotionInterval] = []
+    var editingGraph = false
     var leftID: UUID { pairs[segment].0 }
     var rightID: UUID { pairs[segment].1 }
 }
@@ -2845,7 +2846,7 @@ struct Editor: View {
     private func applyMotionStudio(_ draft: MotionStudioDraft, to project: inout EditProject) {
         project.updateVisualClip(draft.clipID) { clip in
             for change in draft.changes {
-                clip.setMotionCurve(change.curve, left: change.left, right: change.right, property: change.property)
+                clip.setMotionInterval(change)
             }
         }
     }
@@ -2855,9 +2856,10 @@ struct Editor: View {
         let left = clip?.motion?.first { $0.id == draft.leftID }
         let right = clip?.motion?.first { $0.id == draft.rightID }
         let saved = left.flatMap { start in right.flatMap { end in clip?.motionInterval(start, end, draft.property) } }
-        let current = draft.changes.last {
+        let interval = draft.changes.last {
             $0.left == draft.leftID && $0.right == draft.rightID && $0.property == draft.property
-        }?.curve ?? saved?.curve ?? .linear
+        } ?? saved ?? MotionInterval(left: draft.leftID, right: draft.rightID, property: draft.property, curve: .linear)
+        let current = interval.points == nil ? interval.curve : nil
         return VStack(spacing: 10) {
             HStack {
                 Button("Отмена") { closeCurveStudio() }
@@ -2878,12 +2880,34 @@ struct Editor: View {
                     Text("Справа от точки").tag(1)
                 }.pickerStyle(.segmented)
             }
+            if draft.editingGraph {
+                MotionCustomGraph(points: editableMotionPoints(interval)) { points in
+                    var edited = MotionInterval(left: draft.leftID, right: draft.rightID, property: draft.property, curve: .linear)
+                    edited.points = points
+                    stageMotionInterval(edited)
+                    if !curveAutoplay {
+                        curveAutoplay = true
+                        playCurveInterval(restart: true)
+                    }
+                }.id("\(draft.leftID)-\(draft.rightID)-\(draft.property.rawValue)")
+                HStack {
+                    Button("Шаблоны") { motionStudio?.editingGraph = false }
+                    Spacer()
+                    Button("Сбросить график") {
+                        stageMotionInterval(MotionInterval(left: draft.leftID, right: draft.rightID,
+                                                           property: draft.property, curve: .linear))
+                    }
+                }.font(.caption)
+            } else {
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 16) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Сброс").font(.caption2).foregroundStyle(.secondary)
                         motionPreset(.linear, current: current, draft: draft)
                     }
+                    Button { motionStudio?.editingGraph = true } label: {
+                        toolLabel("Своя кривая", icon: "slider.horizontal.3", selected: interval.points != nil)
+                    }.buttonStyle(.plain)
                     ForEach(Array(MotionCurve.groups.enumerated()), id: \.offset) { _, group in
                         VStack(alignment: .leading, spacing: 5) {
                             Text(group.0).font(.caption2).foregroundStyle(.secondary)
@@ -2892,7 +2916,7 @@ struct Editor: View {
                             }
                         }
                     }
-                    if current == .smooth || current == .strong {
+                    if let current, current == .smooth || current == .strong {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("Сохранённая").font(.caption2).foregroundStyle(.secondary)
                             MotionCurveCard(curve: current, selected: true)
@@ -2900,16 +2924,28 @@ struct Editor: View {
                     }
                 }
             }.scrollIndicators(.hidden)
+            }
         }.padding(12).background(surface)
     }
 
-    private func motionPreset(_ curve: MotionCurve, current: MotionCurve, draft: MotionStudioDraft) -> some View {
+    private func editableMotionPoints(_ interval: MotionInterval) -> [MotionCurvePoint] {
+        if let points = interval.points, interval.domainStart == 0, interval.domainEnd == 1 { return points }
+        return (0...4).map { index in
+            let time = Double(index) / 4
+            return MotionCurvePoint(time: time, progress: interval.progress(time))
+        }
+    }
+
+    private func stageMotionInterval(_ interval: MotionInterval) {
+        motionStudio?.changes.removeAll {
+            $0.left == interval.left && $0.right == interval.right && $0.property == interval.property
+        }
+        motionStudio?.changes.append(interval)
+    }
+
+    private func motionPreset(_ curve: MotionCurve, current: MotionCurve?, draft: MotionStudioDraft) -> some View {
         Button {
-            motionStudio?.changes.removeAll {
-                $0.left == draft.leftID && $0.right == draft.rightID && $0.property == draft.property
-            }
-            motionStudio?.changes.append(MotionInterval(left: draft.leftID, right: draft.rightID,
-                                                       property: draft.property, curve: curve))
+            stageMotionInterval(MotionInterval(left: draft.leftID, right: draft.rightID, property: draft.property, curve: curve))
             curveAutoplay = true
             playCurveInterval(restart: true)
         } label: { MotionCurveCard(curve: curve, selected: curve == current) }
@@ -3410,7 +3446,7 @@ struct Editor: View {
         else { time = min(time, preparedPreview.request.project.timelineDuration) }
         if curveAutoplay && !curveDragActive {
             curveLoopSeeking = false
-            playCurveInterval(restart: true)
+            playCurveInterval(restart: motionStudio?.editingGraph != true)
         } else if playing && speedStudio == nil && motionStudio == nil {
             source.play()
         }
@@ -3850,6 +3886,95 @@ struct Editor: View {
         defer { busy = nil }
         do { try await action() } catch { self.error = error.localizedDescription }
     }
+}
+
+private struct MotionCustomGraph: View {
+    let points: [MotionCurvePoint]
+    let update: ([MotionCurvePoint]) -> Void
+    @State private var selected = 1
+    @State private var dragging: Int?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            GeometryReader { proxy in
+                let area = CGRect(x: 24, y: 10, width: max(1, proxy.size.width - 42), height: max(1, proxy.size.height - 20))
+                let markers = points.map { location($0, in: area) }
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.06))
+                    guides(in: area)
+                    Path { path in
+                        let samples = (0...96).map { index in
+                            let time = Double(index) / 96
+                            let progress = MotionInterval.customProgress(time, points: points)
+                            return location(MotionCurvePoint(time: time, progress: progress), in: area)
+                        }
+                        path.addLines(samples)
+                    }.stroke(accent, lineWidth: 2)
+                    ForEach(markers.indices, id: \.self) { index in
+                        Circle().fill(index == selected ? accent : surface)
+                            .overlay { Circle().strokeBorder(accent, lineWidth: 2) }
+                            .frame(width: 16, height: 16).position(markers[index])
+                    }
+                }.contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { gesture in
+                        if dragging == nil {
+                            dragging = markers.indices.min {
+                                distance(markers[$0], gesture.startLocation) < distance(markers[$1], gesture.startLocation)
+                            }
+                        }
+                        guard let index = dragging, points.indices.contains(index) else { return }
+                        selected = index
+                        guard index > 0, index < points.count - 1,
+                              distance(gesture.startLocation, gesture.location) > 2 else { return }
+                        var edited = points
+                        let low = points[index - 1].time
+                        let high = points[index + 1].time
+                        let gap = min(0.015, (high - low) / 4)
+                        let time = Double((gesture.location.x - area.minX) / area.width)
+                        let progress = 1.3 - 1.6 * Double((gesture.location.y - area.minY) / area.height)
+                        edited[index] = MotionCurvePoint(time: min(high - gap, max(low + gap, time)),
+                                                         progress: min(1.3, max(-0.3, progress)))
+                        update(edited)
+                    }.onEnded { _ in dragging = nil })
+            }.frame(height: 140).accessibilityLabel("График движения")
+            HStack {
+                Button("Добавить точку") {
+                    let index = min(selected, points.count - 2)
+                    let time = (points[index].time + points[index + 1].time) / 2
+                    var edited = points
+                    let progress = MotionInterval.customProgress(time, points: points)
+                    edited.insert(MotionCurvePoint(time: time, progress: progress), at: index + 1)
+                    selected = index + 1
+                    update(edited)
+                }.disabled(points.count >= 16)
+                Spacer()
+                Button("Удалить точку") {
+                    var edited = points
+                    edited.remove(at: selected)
+                    selected = min(selected, edited.count - 1)
+                    update(edited)
+                }.disabled(selected == 0 || selected >= points.count - 1)
+            }.font(.caption)
+        }
+    }
+
+    private func guides(in area: CGRect) -> some View {
+        ForEach([0.0, 1.0], id: \.self) { progress in
+            let y = location(MotionCurvePoint(time: 0, progress: progress), in: area).y
+            Path { path in
+                path.move(to: CGPoint(x: area.minX, y: y))
+                path.addLine(to: CGPoint(x: area.maxX, y: y))
+            }.stroke(.white.opacity(0.3), style: StrokeStyle(dash: [4, 4]))
+            Text(progress.formatted(.percent)).font(.caption2).foregroundStyle(.secondary)
+                .position(x: area.minX, y: y - 9)
+        }
+    }
+
+    private func location(_ point: MotionCurvePoint, in area: CGRect) -> CGPoint {
+        CGPoint(x: area.minX + area.width * point.time, y: area.minY + area.height * (1.3 - point.progress) / 1.6)
+    }
+
+    private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
 }
 
 private struct MotionCurveCard: View {
