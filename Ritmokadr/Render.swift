@@ -609,20 +609,27 @@ enum TitleArtwork {
             attributes[.foregroundColor] = ink
             attributes[.strokeWidth] = 0
             switch treatment.surface {
-            case .outline:
+            case .outline, .faintOutline, .distressedOutline:
                 attributes[.strokeColor] = accent
-                attributes[.strokeWidth] = 1.0 + treatment.intensity * 4
-            case .shadow, .glow, .metal:
-                let shadow = NSShadow()
-                let glow = treatment.surface == .glow
-                shadow.shadowColor = glow || treatment.surface == .metal ? accent : UIColor.black.withAlphaComponent(0.9)
-                shadow.shadowBlurRadius = size * treatment.intensity * (glow ? 0.32 : 0.12)
-                shadow.shadowOffset = glow ? .zero : CGSize(width: size * treatment.intensity * 0.18, height: size * 0.1)
-                attributes[.shadow] = shadow
-                if treatment.surface == .metal {
-                    attributes[.strokeColor] = accent
-                    attributes[.strokeWidth] = -2.0
+                attributes[.strokeWidth] = 0.8 + treatment.intensity * 4
+                if treatment.surface == .faintOutline { attributes[.strokeWidth] = 0.8 }
+            case .doubleOutline:
+                attributes[.strokeColor] = accent
+                attributes[.strokeWidth] = -(2.5 + treatment.intensity * 4)
+            case .shadow:
+                attributes[.shadow] = textShadow(.black, blur: size * (0.09 + 0.18 * treatment.intensity),
+                                                 offset: CGSize(width: size * 0.12 * treatment.intensity,
+                                                                height: size * 0.14 * treatment.intensity))
+            case .glow, .neon, .electric:
+                attributes[.shadow] = textShadow(accent, blur: size * (0.16 + 0.32 * treatment.intensity))
+                if treatment.surface == .neon || treatment.surface == .electric {
+                    attributes[.strokeColor] = UIColor.white.withAlphaComponent(0.94)
+                    attributes[.strokeWidth] = -(1.2 + treatment.intensity * 3)
                 }
+            case .metal:
+                attributes[.foregroundColor] = metallicInk(ink, accent: accent, size: size)
+                attributes[.shadow] = textShadow(accent, blur: size * treatment.intensity * 0.08,
+                                                 offset: CGSize(width: 0, height: size * 0.055))
             default: break
             }
         }
@@ -641,13 +648,15 @@ enum TitleArtwork {
             text.append(NSAttributedString(string: "\n", attributes: attributes))
             text.append(NSAttributedString(string: value, attributes: fieldStyle))
         }
-        let padding = max(canvas.width * 20 / 1080, treatment == nil ? 0 : size * 0.48)
-        let top = padding * 0.2
+        let ornament: CGFloat = treatment.map { [.neon, .glow, .electric, .flame, .burst, .drips].contains($0.surface) ? 0.48 : 0 } ?? 0
+        let padding = max(canvas.width * 20 / 1080, treatment == nil ? 0 : size * (0.48 + ornament))
+        let top = padding * 0.2 + size * ornament * 0.46
+        let verticalPadding = max(canvas.width * 12 / 1080, size * (0.32 + ornament))
         let maxWidth = canvas.width * 0.9
         let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
         let textWidth = max(1, maxWidth - padding)
         let measureBounds = CGSize(width: textWidth, height: .greatestFiniteMagnitude)
-        let maxTextHeight = max(1, canvas.height * 0.55 - max(canvas.width * 12 / 1080, size * 0.32))
+        let maxTextHeight = max(1, canvas.height * 0.55 - verticalPadding)
         var measure = text.boundingRect(with: measureBounds, options: options, context: nil)
         if fieldValues.contains(where: { !$0.isEmpty }), measure.height > maxTextHeight {
             let fonts: [(NSRange, UIFont)] = {
@@ -673,29 +682,150 @@ enum TitleArtwork {
         }
         let width = min(maxWidth, max(padding + 1, ceil(measure.width + padding)))
         let height = min(canvas.height * 0.55,
-                         ceil(measure.height) + max(canvas.width * 12 / 1080, size * 0.32))
+                         ceil(measure.height) + verticalPadding)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { _ in
+        let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { renderer in
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
             if let background = ExpandedTitleCatalog.bubble(for: caption) ?? treatment,
-               [.paper, .brush, .badge, .strip].contains(background.surface) {
-                drawTreatment(background, in: CGRect(x: 0, y: 0, width: width, height: height))
+               [.paper, .brush, .badge, .strip, .tape, .grain, .hatch, .burst, .flame].contains(background.surface) {
+                drawTreatment(background, in: bounds, context: renderer.cgContext)
             } else if caption.backdrop == true {
                 UIColor.black.withAlphaComponent(0.65).setFill()
                 UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height),
                              cornerRadius: padding * 0.6).fill()
             }
-            text.draw(with: CGRect(x: padding / 2, y: top, width: width - padding, height: height - top),
-                      options: options, context: nil)
+            let textBounds = CGRect(x: padding / 2, y: top, width: width - padding, height: height - top)
+            if let treatment {
+                drawDetails(treatment, in: bounds)
+                if treatment.surface == .doubleOutline {
+                    let outer = NSMutableAttributedString(attributedString: text)
+                    let range = NSRange(location: 0, length: outer.length)
+                    outer.removeAttribute(.backgroundColor, range: range)
+                    outer.addAttributes([.strokeColor: UIColor.white,
+                                         .strokeWidth: 7 + treatment.intensity * 5], range: range)
+                    outer.draw(with: textBounds, options: options, context: nil)
+                }
+            }
+            text.draw(with: textBounds, options: options, context: nil)
         }
         cache.setObject(bitmap, forKey: key, cost: Int(bitmap.size.width * bitmap.size.height) * 4)
         return bitmap
     }
 
-    private static func drawTreatment(_ style: TitleTreatment, in bounds: CGRect) {
+    private static func textShadow(_ color: UIColor, blur: CGFloat, offset: CGSize = .zero) -> NSShadow {
+        let shadow = NSShadow()
+        shadow.shadowColor = color
+        shadow.shadowBlurRadius = blur
+        shadow.shadowOffset = offset
+        return shadow
+    }
+
+    private static func metallicInk(_ ink: UIColor, accent: UIColor, size: CGFloat) -> UIColor {
+        let tileSize = CGSize(width: 4, height: max(4, size))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let tile = UIGraphicsImageRenderer(size: tileSize, format: format).image { renderer in
+            let colors = [accent.cgColor, ink.cgColor, UIColor.white.cgColor, accent.cgColor, ink.cgColor]
+            guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray,
+                                            locations: [0, 0.33, 0.48, 0.62, 1]) else { return }
+            renderer.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: tileSize.height), options: [])
+        }
+        return UIColor(patternImage: tile)
+    }
+
+    private static func drawDetails(_ style: TitleTreatment, in bounds: CGRect) {
+        let h = bounds.height
+        let w = bounds.width
+        switch style.surface {
+        case .electric:
+            let arc = UIBezierPath()
+            let bands: [CGFloat] = [0.23, 0.76]
+            for band in bands {
+                arc.move(to: CGPoint(x: w * 0.07, y: h * band))
+                for step in 1...14 {
+                    let jitter = CGFloat((step * 19) % 7 - 3) * h * 0.023
+                    arc.addLine(to: CGPoint(x: w * (0.07 + CGFloat(step) * 0.061), y: h * band + jitter))
+                }
+            }
+            arc.lineCapStyle = .round
+            arc.lineWidth = max(1, h * 0.016)
+            TitleTreatment.color(style.accent).withAlphaComponent(0.75).setStroke()
+            arc.stroke()
+        case .drips:
+            TitleTreatment.color(style.accent).withAlphaComponent(0.86).setFill()
+            for index in 0..<12 {
+                let x = w * CGFloat(index + 2) / 16
+                let length = h * CGFloat(3 + (index * 7) % 9) / 56
+                let width = max(1, h * 0.028)
+                let rect = CGRect(x: x, y: h * 0.69, width: width, height: length)
+                UIBezierPath(roundedRect: rect, cornerRadius: width / 2).fill()
+            }
+        case .distressedOutline:
+            TitleTreatment.color(style.accent).withAlphaComponent(0.5).setFill()
+            for index in 0..<54 {
+                let x = w * CGFloat((index * 47) % 97) / 97
+                let y = h * CGFloat(10 + (index * 61) % 78) / 100
+                UIBezierPath(rect: CGRect(x: x, y: y, width: max(1, h * 0.023), height: max(1, h * 0.015))).fill()
+            }
+        default: break
+        }
+    }
+
+    private static func drawTreatment(_ style: TitleTreatment, in bounds: CGRect, context: CGContext) {
         let fill = TitleTreatment.color(style.accent)
+        let w = bounds.width
+        let h = bounds.height
         fill.setFill()
-        if style.surface == .brush {
+        switch style.surface {
+        case .tape:
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: w * 0.02, y: h * 0.19))
+            path.addLine(to: CGPoint(x: w * 0.96, y: h * 0.07))
+            path.addLine(to: CGPoint(x: w * 0.99, y: h * 0.81))
+            path.addLine(to: CGPoint(x: w * 0.04, y: h * 0.96))
+            path.close()
+            path.fill()
+            return
+        case .burst:
+            let path = UIBezierPath()
+            for index in 0..<36 {
+                let theta = Double(index) * .pi / 18
+                let radius = index.isMultiple(of: 2) ? 0.49 : 0.36
+                let point = CGPoint(x: w * (0.5 + cos(theta) * radius), y: h * (0.5 + sin(theta) * radius))
+                if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+            }
+            path.close()
+            path.fill()
+            return
+        case .flame:
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 0, y: h * 0.85))
+            for index in 0..<12 {
+                let x = w * CGFloat(index) / 12
+                let step = w / 12
+                let tip = h * (0.08 + CGFloat((index * 13) % 7) * 0.065)
+                path.addQuadCurve(to: CGPoint(x: x + step * 0.56, y: tip),
+                                  controlPoint: CGPoint(x: x, y: h * 0.24))
+                path.addQuadCurve(to: CGPoint(x: x + step, y: h * 0.65),
+                                  controlPoint: CGPoint(x: x + step * 0.93, y: h * 0.33))
+            }
+            path.addQuadCurve(to: CGPoint(x: 0, y: h * 0.85), controlPoint: CGPoint(x: w * 0.52, y: h * 1.16))
+            path.close()
+            context.saveGState()
+            path.addClip()
+            let colors = [TitleTreatment.color(0xea2434).cgColor, fill.cgColor, TitleTreatment.color(0xffda49).cgColor]
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray,
+                                         locations: [0, 0.43, 1]) {
+                context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: h), options: [])
+            } else {
+                path.fill()
+            }
+            context.restoreGState()
+            return
+        default: break
+        }
+        if [.brush, .grain, .hatch].contains(style.surface) {
             let path = UIBezierPath()
             let step = bounds.width / 12
             path.move(to: CGPoint(x: 0, y: bounds.height * 0.18))
@@ -710,6 +840,19 @@ enum TitleArtwork {
             }
             path.close()
             path.fill()
+            if style.surface == .grain || style.surface == .hatch {
+                context.saveGState()
+                path.addClip()
+                UIColor.black.withAlphaComponent(style.surface == .hatch ? 0.52 : 0.22).setFill()
+                let count = style.surface == .hatch ? 31 : 112
+                for index in 0..<count {
+                    let x = w * CGFloat((index * 73) % 113) / 113
+                    let y = h * CGFloat((index * 43) % 107) / 107
+                    let width = style.surface == .hatch ? w * 0.64 : h * CGFloat(1 + index % 4) * 0.017
+                    UIBezierPath(rect: CGRect(x: x, y: y, width: width, height: max(1, h * 0.016))).fill()
+                }
+                context.restoreGState()
+            }
         } else {
             let radius = style.surface == .badge ? bounds.height * 0.28 : bounds.height * (style.surface == .paper ? 0.08 : 0.04)
             UIBezierPath(roundedRect: bounds, cornerRadius: radius).fill()

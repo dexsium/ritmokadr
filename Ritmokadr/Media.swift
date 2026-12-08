@@ -1345,6 +1345,7 @@ enum ExportSmoke {
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
+            try await verifyTextEffectExport(in: folder, source: raw)
             let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries through the shared renderer and credits pixels in MP4, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
@@ -1896,11 +1897,18 @@ enum ExportSmoke {
             try require(TitleArtwork.image(changed, canvas: titleCanvas).pngData() != referenceCredits,
                         "Editing a credits field did not reach the shared renderer: " + field.id)
         }
+        var effectTitle = Caption(clipID: source.id, text: "Эффект ART", start: 0, end: 1)
+        let cleanText = TitleArtwork.image(effectTitle, canvas: titleCanvas).pngData()
         for material in ExpandedTitleCatalog.effects {
-            templateText.titleMaterialID = material.id
-            try require(TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
-                        "Treatment cannot render: " + material.id)
+            effectTitle.titleMaterialID = material.id
+            let restored = try JSONDecoder().decode(Caption.self, from: JSONEncoder().encode(effectTitle))
+            let artwork = TitleArtwork.image(restored, canvas: titleCanvas).pngData()
+            try require(restored.titleMaterialID == material.id && artwork != nil && artwork != cleanText,
+                        "Title effect did not survive a reload or did not alter the bitmap: " + material.id)
         }
+        effectTitle.titleMaterialID = nil
+        try require(TitleArtwork.image(effectTitle, canvas: titleCanvas).pngData() == cleanText,
+                    "Removing the text effect did not restore the clean title")
         templateText.titleMaterialID = nil
         templateText.titleTemplateID = nil
         for material in ExpandedTitleCatalog.bubbles {
@@ -2040,21 +2048,79 @@ enum ExportSmoke {
                 try require(difference.max()! < 30, "Catalog export disagreed with the rendered preview")
                 if let withoutCredits, seconds > 0.3 {
                     let baseline = try await withoutCredits.image(at: time).image
-                    let expected = frameSamples(reference)
-                    let actual = frameSamples(delivered)
-                    let empty = frameSamples(baseline)
-                    try require(!expected.isEmpty && expected.count == actual.count && actual.count == empty.count,
-                                "Could not compare the three credits frames")
-                    let channels = stride(from: 0, to: expected.count, by: 4).flatMap { [$0, $0 + 1, $0 + 2] }
-                    let titleChannels = channels.filter { abs(Int(expected[$0]) - Int(empty[$0])) >= 25 }
-                    try require(titleChannels.count >= 40, "The credits did not appear in the rendered preview")
-                    let expectedDistance = titleChannels.reduce(0) { $0 + abs(Int(actual[$1]) - Int(expected[$1])) }
-                    let baselineDistance = titleChannels.reduce(0) { $0 + abs(Int(actual[$1]) - Int(empty[$1])) }
-                    try require(expectedDistance < baselineDistance,
-                                "Credits mismatch at \(seconds) s: preview distance \(expectedDistance), untitled MP4 distance \(baselineDistance), region \(titleChannels.count) channels")
+                    try verifyVisibleTreatment(reference: reference, delivered: delivered, baseline: baseline,
+                                               name: "Credits")
                 }
             }
         }
+    }
+
+    private static func verifyTextEffectExport(in folder: URL, source: Clip) async throws {
+        let materials = ExpandedTitleCatalog.effects.filter {
+            ["text-effect-054", "text-effect-075", "text-effect-081", "text-effect-082",
+             "text-effect-083", "text-effect-084", "text-effect-085", "text-effect-086"].contains($0.id)
+        }
+        try require(materials.count == 8, "Missing a text effect in the export fixture")
+        var project = EditProject()
+        project.canvas = .landscape
+        var clip = source
+        clip.sourceEnd = 1
+        project.primary = [clip]
+        let step = 1.0 / Double(materials.count)
+        for (index, material) in materials.enumerated() {
+            let start = Double(index) * step
+            var caption = Caption(clipID: clip.id, text: "ART Кириллица", start: 0, end: 1)
+            caption.size = 94
+            caption.canvasPosition = .init(x: 0.5, y: 0.5)
+            caption.placement = TitlePlacement(start: start, end: start + step)
+            caption.titleMaterialID = material.id
+            project.captions.append(caption)
+        }
+
+        let preview = try await RenderPlan.make(project, media: folder, profile: .compact, preview: true)
+        let previewFrames = AVAssetImageGenerator(asset: preview.asset)
+        previewFrames.videoComposition = preview.video
+        let exported = try await RenderPlan.make(project, media: folder, profile: .compact)
+        let output = folder.appendingPathComponent("text-effects.mp4")
+        try await Exporter.write(exported, to: output) { _ in }
+
+        var clean = project
+        for index in clean.captions.indices { clean.captions[index].titleMaterialID = nil }
+        let noEffects = try await RenderPlan.make(clean, media: folder, profile: .compact)
+        let baselineURL = folder.appendingPathComponent("text-effects-clean.mp4")
+        try await Exporter.write(noEffects, to: baselineURL) { _ in }
+
+        let actualFrames = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+        let cleanFrames = AVAssetImageGenerator(asset: AVURLAsset(url: baselineURL))
+        for generator in [previewFrames, actualFrames, cleanFrames] {
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+        }
+        for (index, material) in materials.enumerated() {
+            let frame = ((Double(index) + 0.5) * step * 30).rounded() / 30
+            let time = timelineTime(frame)
+            let reference = try await previewFrames.image(at: time).image
+            let delivered = try await actualFrames.image(at: time).image
+            let baseline = try await cleanFrames.image(at: time).image
+            try verifyVisibleTreatment(reference: reference, delivered: delivered, baseline: baseline,
+                                       name: material.id)
+        }
+    }
+
+    private static func verifyVisibleTreatment(reference: CGImage, delivered: CGImage, baseline: CGImage,
+                                               name: String) throws {
+        let expected = frameSamples(reference)
+        let actual = frameSamples(delivered)
+        let empty = frameSamples(baseline)
+        try require(!expected.isEmpty && expected.count == actual.count && actual.count == empty.count,
+                    "Could not compare frames for " + name)
+        let channels = stride(from: 0, to: expected.count, by: 4).flatMap { [$0, $0 + 1, $0 + 2] }
+        let changed = channels.filter { abs(Int(expected[$0]) - Int(empty[$0])) >= 25 }
+        try require(changed.count >= 40, "No visible treatment in the rendered preview for " + name)
+        let expectedDistance = changed.reduce(0) { $0 + abs(Int(actual[$1]) - Int(expected[$1])) }
+        let baselineDistance = changed.reduce(0) { $0 + abs(Int(actual[$1]) - Int(empty[$1])) }
+        try require(expectedDistance < baselineDistance,
+                    "\(name): preview distance \(expectedDistance), clean MP4 distance \(baselineDistance), region \(changed.count)")
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {

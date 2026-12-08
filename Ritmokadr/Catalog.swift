@@ -118,7 +118,11 @@ enum CatalogFont: String, CatalogMaterial, Codable {
 }
 
 struct TitleTreatment: Identifiable {
-    enum Surface: String { case clear, strip, paper, brush, badge, outline, glow, shadow, metal }
+    enum Surface: String {
+        case clear, strip, paper, brush, badge, outline, glow, shadow, metal
+        case faintOutline, distressedOutline, doubleOutline, neon, electric
+        case tape, grain, hatch, burst, flame, drips
+    }
     let id: String
     let title: String
     let surface: Surface
@@ -127,8 +131,8 @@ struct TitleTreatment: Identifiable {
     let intensity: Double
     var category: String {
         switch surface {
-        case .clear, .outline, .shadow: "Контуры и тени"
-        case .glow, .metal: "Свет и металл"
+        case .clear, .outline, .shadow, .faintOutline, .distressedOutline, .doubleOutline: "Контуры и тени"
+        case .glow, .metal, .neon, .electric: "Свет и металл"
         default: "Плашки и фактуры"
         }
     }
@@ -456,95 +460,101 @@ extension ExpandedTitleCatalog {
     static let effects: [TitleTreatment] = [effects1, effects2, effects3, effects4].flatMap { $0 }
 
     private static let effects1: [TitleTreatment] = [
-        .init(id: "text-effect-001", title: "Почти прозрачные тёмные буквы с тонким контуром", surface: .outline, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42),
-        .init(id: "text-effect-002", title: "Серый контур", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.49),
-        .init(id: "text-effect-003", title: "Белый текст на чёрной полосе", surface: .strip, ink: 0xffffff, accent: 0xefeff7, intensity: 0.56),
+        .init(id: "text-effect-001", title: "Почти прозрачные тёмные буквы с тонким контуром", surface: .faintOutline, ink: 0x222127, accent: 0x56545d, intensity: 0.28),
+        .init(id: "text-effect-002", title: "Серый контур", surface: .outline, ink: 0xffffff, accent: 0x9898a5, intensity: 0.52),
+        .init(id: "text-effect-003", title: "Белый текст на чёрной полосе", surface: .strip, ink: 0xffffff, accent: 0x111015, intensity: 0.56),
         .init(id: "text-effect-004", title: "Белый текст с глубокой тенью", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.63),
-        .init(id: "text-effect-005", title: "Потёртый контур", surface: .outline, ink: 0xffffff, accent: 0xff806c, intensity: 0.7),
-        .init(id: "text-effect-006", title: "Тонкий серый контур", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.77),
-        .init(id: "text-effect-007", title: "Чистый белый контур", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
+        .init(id: "text-effect-005", title: "Потёртый контур", surface: .distressedOutline, ink: 0x211f25, accent: 0xa0a0a9, intensity: 0.74),
+        .init(id: "text-effect-006", title: "Тонкий серый контур", surface: .outline, ink: 0xffffff, accent: 0x7d7e88, intensity: 0.22),
+        .init(id: "text-effect-007", title: "Чистый белый контур", surface: .outline, ink: 0xffffff, accent: 0xf5f5f8, intensity: 0.37),
         .init(id: "text-effect-008", title: "Чёрные буквы на рваном белом мазке", surface: .brush, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.91),
         .init(id: "text-effect-009", title: "Чёрные буквы в белом ореоле", surface: .glow, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.35),
-        .init(id: "text-effect-010", title: "Частично скрытые серые буквы", surface: .clear, ink: 0xffffff, accent: 0x9199af, intensity: 0.42),
-        .init(id: "text-effect-011", title: "Чёрные буквы на жёлтой фактуре", surface: .clear, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.49),
-        .init(id: "text-effect-012", title: "Чёрные буквы на белой бумажной наклейке", surface: .badge, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.56),
+        .init(id: "text-effect-010", title: "Частично скрытые серые буквы", surface: .metal, ink: 0x101017, accent: 0x676772, intensity: 0.16),
+        .init(id: "text-effect-011", title: "Чёрные буквы на жёлтой фактуре", surface: .grain, ink: 0x18151a, accent: 0xffd340, intensity: 0.55),
+        .init(id: "text-effect-012", title: "Чёрные буквы на белой бумажной наклейке", surface: .paper, ink: 0x171419, accent: 0xfaf8f3, intensity: 0.65),
         .init(id: "text-effect-013", title: "Белые буквы в красном ореоле", surface: .glow, ink: 0xffffff, accent: 0xef515c, intensity: 0.63),
-        .init(id: "text-effect-014", title: "Контур в ярком белом свечении", surface: .glow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.7),
-        .init(id: "text-effect-015", title: "Буквы в пламени", surface: .brush, ink: 0xffffff, accent: 0xef515c, intensity: 0.77),
+        .init(id: "text-effect-014", title: "Контур в ярком белом свечении", surface: .neon, ink: 0xffffff, accent: 0xffffff, intensity: 0.9),
+        .init(id: "text-effect-015", title: "Буквы в пламени", surface: .flame, ink: 0x211214, accent: 0xff9a34, intensity: 0.8),
         .init(id: "text-effect-016", title: "Тонкие буквы на белом мазке", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
-        .init(id: "text-effect-017", title: "Толстый белый контур с чёрной сердцевиной", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.91),
-        .init(id: "text-effect-018", title: "Яркое белое размытие вокруг заливки", surface: .clear, ink: 0xffffff, accent: 0xefeff7, intensity: 0.35),
-        .init(id: "text-effect-019", title: "Серый контур без выраженной заливки", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.42),
+        .init(id: "text-effect-017", title: "Толстый белый контур с чёрной сердцевиной", surface: .doubleOutline, ink: 0x1b1824, accent: 0xffffff, intensity: 0.8),
+        .init(id: "text-effect-018", title: "Яркое белое размытие вокруг заливки", surface: .glow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.94),
+        .init(id: "text-effect-019", title: "Серый контур без выраженной заливки", surface: .outline, ink: 0xffffff, accent: 0x545461, intensity: 0.51),
         .init(id: "text-effect-020", title: "Белые буквы на красной полосе", surface: .strip, ink: 0xffffff, accent: 0xef515c, intensity: 0.49),
         .init(id: "text-effect-021", title: "Белые на чёрной тени", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.56),
-        .init(id: "text-effect-022", title: "Чёрные на белой фактурной плашке", surface: .strip, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-022", title: "Чёрные на белой фактурной плашке", surface: .grain, ink: 0x1b1824, accent: 0xf4f2ee, intensity: 0.76),
         .init(id: "text-effect-023", title: "Ярко-жёлтые буквы на чёрной тени", surface: .shadow, ink: 0xffd45c, accent: 0xffd45c, intensity: 0.7),
-        .init(id: "text-effect-024", title: "Тонкий серый текст", surface: .clear, ink: 0xffffff, accent: 0x9199af, intensity: 0.77),
+        .init(id: "text-effect-024", title: "Тонкий серый текст", surface: .clear, ink: 0x96939e, accent: 0x96939e, intensity: 0.3),
     ]
 
     private static let effects2: [TitleTreatment] = [
         .init(id: "text-effect-025", title: "Чёрный текст на жёлтой бумаге", surface: .paper, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.84),
         .init(id: "text-effect-026", title: "Чёрный текст на красной дымке", surface: .glow, ink: 0x1b1824, accent: 0xef515c, intensity: 0.91),
         .init(id: "text-effect-027", title: "Белый текст в красном мазке-свечении", surface: .glow, ink: 0xffffff, accent: 0xef515c, intensity: 0.35),
-        .init(id: "text-effect-028", title: "Тёмно-красные потёки", surface: .brush, ink: 0x1b1824, accent: 0xef515c, intensity: 0.42),
-        .init(id: "text-effect-029", title: "Жёлто-красное пламя", surface: .clear, ink: 0xffffff, accent: 0xef515c, intensity: 0.49),
+        .init(id: "text-effect-028", title: "Тёмно-красные потёки", surface: .drips, ink: 0x49131f, accent: 0x8c1f32, intensity: 0.85),
+        .init(id: "text-effect-029", title: "Жёлто-красное пламя", surface: .flame, ink: 0xffda49, accent: 0xeb322b, intensity: 0.92),
         .init(id: "text-effect-030", title: "Красный текст с чёрной тенью", surface: .shadow, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.56),
-        .init(id: "text-effect-031", title: "Фиолетовый неон", surface: .glow, ink: 0xffffff, accent: 0xb28cff, intensity: 0.63),
-        .init(id: "text-effect-032", title: "Синий электрический контур", surface: .outline, ink: 0xffffff, accent: 0x65beff, intensity: 0.7),
+        .init(id: "text-effect-031", title: "Фиолетовый неон", surface: .neon, ink: 0xffffff, accent: 0xcb39ff, intensity: 0.75),
+        .init(id: "text-effect-032", title: "Синий электрический контур", surface: .electric, ink: 0xf3fbff, accent: 0x277dff, intensity: 0.86),
         .init(id: "text-effect-033", title: "Жёлтая заливка", surface: .clear, ink: 0xffd45c, accent: 0xffd45c, intensity: 0.77),
-        .init(id: "text-effect-034", title: "Белый контур с чёрной тенью", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
-        .init(id: "text-effect-035", title: "Чёрный текст на белой наклонной полосе", surface: .strip, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.91),
+        .init(id: "text-effect-034", title: "Белый контур с чёрной тенью", surface: .doubleOutline, ink: 0xf9f8ff, accent: 0x100f16, intensity: 0.58),
+        .init(id: "text-effect-035", title: "Чёрный текст на белой наклонной полосе", surface: .tape, ink: 0x19151c, accent: 0xf4f1ef, intensity: 0.7),
         .init(id: "text-effect-036", title: "Чёрный текст на жёлтой рваной ленте", surface: .brush, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.35),
         .init(id: "text-effect-037", title: "Белый текст на чёрном мазке", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42),
-        .init(id: "text-effect-038", title: "Тёмные буквы на красном тумане", surface: .clear, ink: 0x1b1824, accent: 0xef515c, intensity: 0.49),
-        .init(id: "text-effect-039", title: "Голубой ореол", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.56),
-        .init(id: "text-effect-040", title: "Чёрно-белая штриховка", surface: .brush, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.63),
-        .init(id: "text-effect-041", title: "Серый плоский текст", surface: .clear, ink: 0xffffff, accent: 0x9199af, intensity: 0.7),
-        .init(id: "text-effect-042", title: "Потёртый контур", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77),
+        .init(id: "text-effect-038", title: "Тёмные буквы на красном тумане", surface: .glow, ink: 0x2d0b10, accent: 0xa80f20, intensity: 0.63),
+        .init(id: "text-effect-039", title: "Голубой ореол", surface: .glow, ink: 0x151622, accent: 0x4acfef, intensity: 0.78),
+        .init(id: "text-effect-040", title: "Чёрно-белая штриховка", surface: .hatch, ink: 0x1b1824, accent: 0xf6f5f3, intensity: 0.84),
+        .init(id: "text-effect-041", title: "Серый плоский текст", surface: .clear, ink: 0xbfbfc6, accent: 0xbfbfc6, intensity: 0.65),
+        .init(id: "text-effect-042", title: "Светлый контур с бумажной крошкой", surface: .distressedOutline, ink: 0x221f29, accent: 0xf4f1ff, intensity: 0.55),
         .init(id: "text-effect-043", title: "Текст на бежевой крафтовой бумаге", surface: .paper, ink: 0x1b1824, accent: 0xe8c69b, intensity: 0.84),
-        .init(id: "text-effect-044", title: "Жёлтая прямоугольная плашка", surface: .strip, ink: 0xffffff, accent: 0xffd45c, intensity: 0.91),
-        .init(id: "text-effect-045", title: "Белый мягкий свет", surface: .clear, ink: 0xffffff, accent: 0xefeff7, intensity: 0.35),
-        .init(id: "text-effect-046", title: "Красно-белые потёки", surface: .brush, ink: 0xffffff, accent: 0xef515c, intensity: 0.42),
-        .init(id: "text-effect-047", title: "Белый рваный мазок", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.49),
-        .init(id: "text-effect-048", title: "Наклонная жёлтая наклейка", surface: .badge, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.56),
+        .init(id: "text-effect-044", title: "Жёлтая прямоугольная плашка", surface: .strip, ink: 0x1e1a21, accent: 0xffc634, intensity: 0.91),
+        .init(id: "text-effect-045", title: "Белый мягкий свет", surface: .glow, ink: 0xffffff, accent: 0xc3bfc9, intensity: 0.52),
+        .init(id: "text-effect-046", title: "Красно-белые потёки", surface: .drips, ink: 0xffffff, accent: 0xce243c, intensity: 0.8),
+        .init(id: "text-effect-047", title: "Белый рваный мазок", surface: .grain, ink: 0x1b1824, accent: 0xffffff, intensity: 0.94),
+        .init(id: "text-effect-048", title: "Наклонная жёлтая наклейка", surface: .tape, ink: 0x19151c, accent: 0xffd02a, intensity: 0.83),
     ]
 
     private static let effects3: [TitleTreatment] = [
         .init(id: "text-effect-049", title: "Белая скруглённая наклейка", surface: .badge, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.63),
-        .init(id: "text-effect-050", title: "Белый искристый контур", surface: .glow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.7),
+        .init(id: "text-effect-050", title: "Белый искристый контур", surface: .electric, ink: 0xf7f6ff, accent: 0xd7d1df, intensity: 0.48),
         .init(id: "text-effect-051", title: "Зелёная заливка с чёрной тенью", surface: .shadow, ink: 0x9af078, accent: 0x99ec6e, intensity: 0.77),
         .init(id: "text-effect-052", title: "Белый текст с объёмной чёрной тенью", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
-        .init(id: "text-effect-053", title: "Салатовая плашка", surface: .strip, ink: 0xffffff, accent: 0x99ec6e, intensity: 0.91),
-        .init(id: "text-effect-054", title: "Золотой градиент", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.35),
-        .init(id: "text-effect-055", title: "Белый текст на чёрной рваной полосе", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42),
-        .init(id: "text-effect-056", title: "Мягкое золото за белым текстом", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.49),
-        .init(id: "text-effect-057", title: "Красная заливка с рельефом", surface: .brush, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.56),
-        .init(id: "text-effect-058", title: "Серебристый объём", surface: .metal, ink: 0xffffff, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-053", title: "Салатовая плашка", surface: .badge, ink: 0x15121b, accent: 0xa4fc63, intensity: 0.91),
+        .init(id: "text-effect-054", title: "Золотой градиент", surface: .metal, ink: 0xffdf75, accent: 0x926023, intensity: 0.75),
+        .init(id: "text-effect-055", title: "Белый текст на чёрной рваной полосе", surface: .brush, ink: 0xffffff, accent: 0x15131a, intensity: 0.71),
+        .init(id: "text-effect-056", title: "Мягкое золото за белым текстом", surface: .glow, ink: 0xffffff, accent: 0xd8aa53, intensity: 0.57),
+        .init(id: "text-effect-057", title: "Красная заливка с рельефом", surface: .metal, ink: 0xff3f46, accent: 0x8d1d23, intensity: 0.79),
+        .init(id: "text-effect-058", title: "Серебристый объём", surface: .metal, ink: 0xf6f6ff, accent: 0x858796, intensity: 0.72),
         .init(id: "text-effect-059", title: "Жёлтая заливка с мягким свечением", surface: .glow, ink: 0xffd45c, accent: 0xffd45c, intensity: 0.7),
-        .init(id: "text-effect-060", title: "Светящийся тонкий белый контур", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.77),
-        .init(id: "text-effect-061", title: "Холодная металлическая фактура", surface: .metal, ink: 0xffffff, accent: 0x65beff, intensity: 0.84),
+        .init(id: "text-effect-060", title: "Светящийся тонкий белый контур", surface: .neon, ink: 0x24212a, accent: 0xefeff7, intensity: 0.49),
+        .init(id: "text-effect-061", title: "Холодная металлическая фактура", surface: .electric, ink: 0x202431, accent: 0x8da7c0, intensity: 0.46),
         .init(id: "text-effect-062", title: "Белый текст в синем ореоле", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.91),
-        .init(id: "text-effect-063", title: "Бумажный белый прямоугольник", surface: .clear, ink: 0xffffff, accent: 0xefeff7, intensity: 0.35),
-        .init(id: "text-effect-064", title: "Размытый белый контур", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42),
-        .init(id: "text-effect-065", title: "Зелёный неон", surface: .glow, ink: 0xffffff, accent: 0x99ec6e, intensity: 0.49),
+        .init(id: "text-effect-063", title: "Бумажный белый прямоугольник", surface: .paper, ink: 0x201c24, accent: 0xf9f6ec, intensity: 0.49),
+        .init(id: "text-effect-064", title: "Размытый белый контур", surface: .neon, ink: 0x24212a, accent: 0xcbc8d1, intensity: 0.64),
+        .init(id: "text-effect-065", title: "Зелёный неон", surface: .neon, ink: 0xffffff, accent: 0x42ff24, intensity: 0.74),
         .init(id: "text-effect-066", title: "Чёрный контур", surface: .outline, ink: 0x1b1824, accent: 0x241e28, intensity: 0.56),
-        .init(id: "text-effect-067", title: "Бежевый прямоугольник", surface: .clear, ink: 0xffffff, accent: 0xe8c69b, intensity: 0.63),
-        .init(id: "text-effect-068", title: "Голубой неон", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.7),
-        .init(id: "text-effect-069", title: "Жёлтый ореол за чёрно-белым контуром", surface: .glow, ink: 0xffffff, accent: 0xffd45c, intensity: 0.77),
-        .init(id: "text-effect-070", title: "Красный текст на чёрной плашке", surface: .strip, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.84),
+        .init(id: "text-effect-067", title: "Бежевый прямоугольник", surface: .paper, ink: 0x211a18, accent: 0xeddfc9, intensity: 0.68),
+        .init(id: "text-effect-068", title: "Голубой неон", surface: .neon, ink: 0xffffff, accent: 0x18b6ff, intensity: 0.83),
+        .init(id: "text-effect-069", title: "Жёлтый ореол за чёрно-белым контуром", surface: .neon, ink: 0x202127, accent: 0xffcf26, intensity: 0.94),
+        .init(id: "text-effect-070", title: "Красный текст на чёрной плашке", surface: .strip, ink: 0xff3f48, accent: 0x16131b, intensity: 0.92),
         .init(id: "text-effect-071", title: "Белая заливка с тёмной тенью", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.91),
-        .init(id: "text-effect-072", title: "Тёмный текст с кремовой фактурой", surface: .clear, ink: 0x1b1824, accent: 0xe8c69b, intensity: 0.35),
+        .init(id: "text-effect-072", title: "Тёмный текст с кремовой фактурой", surface: .grain, ink: 0x292022, accent: 0xe9d6bc, intensity: 0.73),
     ]
 
     private static let effects4: [TitleTreatment] = [
-        .init(id: "text-effect-073", title: "Зелёный текст на белой подложке", surface: .clear, ink: 0x9af078, accent: 0x99ec6e, intensity: 0.42),
-        .init(id: "text-effect-074", title: "Золотая заливка", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.49),
-        .init(id: "text-effect-075", title: "Ледяной блик", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.56),
-        .init(id: "text-effect-076", title: "Белый текст с красным бликом на чёрном фоне", surface: .glow, ink: 0xffffff, accent: 0xef515c, intensity: 0.63),
-        .init(id: "text-effect-077", title: "Жёлтая комиксная вспышка", surface: .glow, ink: 0xffffff, accent: 0xffd45c, intensity: 0.7),
-        .init(id: "text-effect-078", title: "Белые буквы с красной обводкой", surface: .outline, ink: 0xffffff, accent: 0xef515c, intensity: 0.77),
+        .init(id: "text-effect-073", title: "Зелёный текст на белой подложке", surface: .strip, ink: 0x4d772b, accent: 0xffffff, intensity: 0.51),
+        .init(id: "text-effect-074", title: "Золотая заливка", surface: .metal, ink: 0xffce33, accent: 0xbc6c18, intensity: 0.54),
+        .init(id: "text-effect-075", title: "Ледяной блик", surface: .electric, ink: 0xdfedff, accent: 0x78b2da, intensity: 0.73),
+        .init(id: "text-effect-076", title: "Белый текст с красным бликом на чёрном фоне", surface: .neon, ink: 0xffffff, accent: 0x90263e, intensity: 0.58),
+        .init(id: "text-effect-077", title: "Жёлтая комиксная вспышка", surface: .burst, ink: 0x180f18, accent: 0xffd139, intensity: 0.82),
+        .init(id: "text-effect-078", title: "Белые буквы с красной обводкой", surface: .neon, ink: 0xffffff, accent: 0xef293e, intensity: 0.92),
         .init(id: "text-effect-079", title: "Тёмно-красный текст с тенью", surface: .shadow, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.84),
-        .init(id: "text-effect-080", title: "Чёрно-белый контур в золотом ореоле", surface: .glow, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.91),
+        .init(id: "text-effect-080", title: "Чёрно-белый контур в золотом ореоле", surface: .neon, ink: 0xffffff, accent: 0xe5b958, intensity: 0.89),
+        .init(id: "text-effect-081", title: "Чёрный текст на белой потёртой нашивке", surface: .grain, ink: 0x18161b, accent: 0xf7f7f2, intensity: 0.89),
+        .init(id: "text-effect-082", title: "Белый текст с двойной чёрной и белой обводкой", surface: .doubleOutline, ink: 0xffffff, accent: 0x151219, intensity: 0.86),
+        .init(id: "text-effect-083", title: "Чёрный текст на оранжевых языках огня", surface: .flame, ink: 0x211012, accent: 0xf66324, intensity: 0.93),
+        .init(id: "text-effect-084", title: "Тёмные буквы с белой кромкой и зелёным ореолом", surface: .neon, ink: 0x222127, accent: 0x31ff60, intensity: 0.82),
+        .init(id: "text-effect-085", title: "Белый текст с мягкой графитовой тенью", surface: .shadow, ink: 0xf4f5f8, accent: 0x111016, intensity: 0.38),
+        .init(id: "text-effect-086", title: "Чёрные буквы в дымчато-сером ореоле", surface: .glow, ink: 0x121117, accent: 0xcacbd0, intensity: 0.76),
     ]
     static let templates: [TitleTemplateMaterial] = [templates1, templates2, templates3, templates4, templates5, templates6, templates7, reviewedTemplates].flatMap { $0 }
 
