@@ -66,7 +66,7 @@ enum UpscaleModel: String, Codable, CaseIterable {
     static func autoCandidates(shortEdge: Double, quality: UpscaleSourceQuality?, target2K: Bool = false) -> [Self] {
         if shortEdge <= 800 {
             if target2K, let quality, !quality.needsRestoration { return [.piper, .esr4, .esr2] }
-            if !target2K, let quality, !quality.hasCompressionArtifacts {
+            if !target2K, shortEdge >= 640, let quality, !quality.hasCompressionArtifacts {
                 // The 720p benchmark includes motion-softened fur that x4 smoothed further.
                 return [.esr2, .esr4]
             }
