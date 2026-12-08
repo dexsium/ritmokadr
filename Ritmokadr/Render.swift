@@ -415,16 +415,18 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             translationX: canvas.minX + rect.minX, y: canvas.maxY - rect.maxY))
                         let age = compositionTime - cue.range.lowerBound
                         let length = cue.range.upperBound - cue.range.lowerBound
-                        let motion = (caption.titleAnimation ?? .none).appearance(elapsed: age, duration: length)
+                        let motion = caption.appearance(elapsed: age, duration: length)
                         let center = title.extent
                         let scale = motion.scale * (caption.canvasScale ?? 1)
-                        let angle = -(caption.canvasRotation ?? 0) * .pi / 180
+                        let angle = -((caption.canvasRotation ?? 0) + motion.degrees) * .pi / 180
                         let transform = CGAffineTransform(translationX: -center.midX, y: -center.midY)
                             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
                             .concatenating(CGAffineTransform(rotationAngle: angle))
-                            .concatenating(CGAffineTransform(translationX: center.midX,
+                            .concatenating(CGAffineTransform(translationX: center.midX + motion.x * canvas.width,
                                                              y: center.midY + motion.offset * canvas.height))
-                        let moved = title.transformed(by: transform).cropped(to: canvas)
+                        let revealed = motion.reveal >= 1 ? title : title.cropped(to: CGRect(
+                            x: center.minX, y: center.minY, width: center.width * motion.reveal, height: center.height))
+                        let moved = revealed.transformed(by: transform).cropped(to: canvas)
                         let alpha = motion.opacity * (caption.titleOpacity ?? 1)
                         frame = moved.applyingFilter("CIColorMatrix", parameters: [
                             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)
@@ -544,7 +546,9 @@ enum TitleArtwork {
                                     caption.palette?.rawValue ?? "", caption.titleEffect?.rawValue ?? "",
                                     caption.alignment?.rawValue ?? ""]
         let layout: [String] = [String(caption.backdrop == true), String(Double(canvas.width)), String(Double(canvas.height))]
-        let variant = [caption.fontFamily?.rawValue ?? "", String(word?.location ?? -1), String(word?.length ?? 0)]
+        let variant = [caption.fontFamily?.rawValue ?? "", String(word?.location ?? -1), String(word?.length ?? 0),
+                       caption.titleMaterialID ?? "", caption.titleTemplateID ?? "", caption.titleBubbleID ?? "",
+                       caption.titleSecondaryText ?? ""]
         let key = String(reflecting: content + styleNames + layout + variant) as NSString
         if let bitmap = cache.object(forKey: key) { return bitmap }
         let style = NSMutableParagraphStyle()
@@ -569,7 +573,8 @@ enum TitleArtwork {
         case .mono: design = .monospaced
         }
         let system = base.fontDescriptor.withDesign(design).map { UIFont(descriptor: $0, size: size) } ?? base
-        let font = caption.fontFamily?.font(size: size, weight: caption.weight ?? .semibold) ?? system
+        let template = ExpandedTitleCatalog.template(for: caption)
+        let font = (caption.fontFamily ?? template?.face)?.font(size: size, weight: caption.weight ?? .semibold) ?? system
         let color: UIColor
         switch caption.palette ?? .white {
         case .white: color = .white
@@ -595,11 +600,40 @@ enum TitleArtwork {
             shadow.shadowOffset = glow ? .zero : CGSize(width: size * 0.06, height: size * 0.08)
             attributes[.shadow] = shadow
         }
+        let treatment = ExpandedTitleCatalog.treatment(for: caption)
+        if let treatment {
+            let ink = TitleTreatment.color(treatment.ink)
+            let accent = TitleTreatment.color(treatment.accent)
+            attributes[.foregroundColor] = ink
+            attributes[.strokeWidth] = 0
+            switch treatment.surface {
+            case .outline:
+                attributes[.strokeColor] = accent
+                attributes[.strokeWidth] = 1.0 + treatment.intensity * 4
+            case .shadow, .glow, .metal:
+                let shadow = NSShadow()
+                let glow = treatment.surface == .glow
+                shadow.shadowColor = glow || treatment.surface == .metal ? accent : UIColor.black.withAlphaComponent(0.9)
+                shadow.shadowBlurRadius = size * treatment.intensity * (glow ? 0.32 : 0.12)
+                shadow.shadowOffset = glow ? .zero : CGSize(width: size * treatment.intensity * 0.18, height: size * 0.1)
+                attributes[.shadow] = shadow
+                if treatment.surface == .metal {
+                    attributes[.strokeColor] = accent
+                    attributes[.strokeWidth] = -2.0
+                }
+            default: break
+            }
+        }
         let text = NSMutableAttributedString(string: caption.text, attributes: attributes)
         if let word, NSMaxRange(word.range) <= text.length {
             text.addAttribute(.foregroundColor, value: UIColor(red: 0.79, green: 0.99, blue: 0.39, alpha: 1), range: word.range)
         }
-        let padding = canvas.width * 20 / 1080
+        if template?.secondary == true, let secondary = caption.titleSecondaryText, !secondary.isEmpty {
+            var secondaryStyle = attributes
+            secondaryStyle[.font] = font.withSize(size * 0.62)
+            text.append(NSAttributedString(string: "\n" + secondary, attributes: secondaryStyle))
+        }
+        let padding = max(canvas.width * 20 / 1080, treatment == nil ? 0 : size * 0.48)
         let top = padding * 0.2
         let maxWidth = canvas.width * 0.9
         let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
@@ -611,7 +645,10 @@ enum TitleArtwork {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let bitmap = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { _ in
-            if caption.backdrop == true {
+            if let background = ExpandedTitleCatalog.bubble(for: caption) ?? treatment,
+               [.paper, .brush, .badge, .strip].contains(background.surface) {
+                drawTreatment(background, in: CGRect(x: 0, y: 0, width: width, height: height))
+            } else if caption.backdrop == true {
                 UIColor.black.withAlphaComponent(0.65).setFill()
                 UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height),
                              cornerRadius: padding * 0.6).fill()
@@ -621,6 +658,38 @@ enum TitleArtwork {
         }
         cache.setObject(bitmap, forKey: key, cost: Int(bitmap.size.width * bitmap.size.height) * 4)
         return bitmap
+    }
+
+    private static func drawTreatment(_ style: TitleTreatment, in bounds: CGRect) {
+        let fill = TitleTreatment.color(style.accent)
+        fill.setFill()
+        if style.surface == .brush {
+            let path = UIBezierPath()
+            let step = bounds.width / 12
+            path.move(to: CGPoint(x: 0, y: bounds.height * 0.18))
+            for index in 1...12 {
+                let ripple = Double((index * 7) % 5) * 0.025 * style.intensity
+                path.addLine(to: CGPoint(x: CGFloat(index) * step, y: bounds.height * ripple))
+            }
+            path.addLine(to: CGPoint(x: bounds.width, y: bounds.height * 0.82))
+            for index in (0..<12).reversed() {
+                let ripple = Double((index * 3) % 7) * 0.018 * style.intensity
+                path.addLine(to: CGPoint(x: CGFloat(index) * step, y: bounds.height * (1 - ripple)))
+            }
+            path.close()
+            path.fill()
+        } else {
+            let radius = style.surface == .badge ? bounds.height * 0.28 : bounds.height * (style.surface == .paper ? 0.08 : 0.04)
+            UIBezierPath(roundedRect: bounds, cornerRadius: radius).fill()
+            if style.surface == .paper {
+                UIColor.white.withAlphaComponent(0.17).setFill()
+                for index in 0..<38 {
+                    let x = Double((index * 79) % 101) / 101 * bounds.width
+                    let y = Double((index * 37) % 53) / 53 * bounds.height
+                    UIBezierPath(ovalIn: CGRect(x: x, y: y, width: bounds.height * 0.035, height: bounds.height * 0.025)).fill()
+                }
+            }
+        }
     }
 
     // Top-left coordinates for both the editing surface and the exported frame.

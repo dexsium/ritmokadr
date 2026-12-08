@@ -2046,12 +2046,13 @@ struct Editor: View {
         let scale = titleScale((line.canvasScale ?? 1) * (change?.magnification ?? 1))
         let rotation = (line.canvasRotation ?? 0) + (change?.degrees ?? 0)
         let rect = TitleArtwork.frame(line, artwork: size, canvas: canvas.size, position: position)
-        let motion = (line.titleAnimation ?? .none).appearance(elapsed: elapsed, duration: duration)
+        let motion = line.appearance(elapsed: elapsed, duration: duration)
         let selected = selectedCaption == line.id
         let motionOffset = motion.offset * canvas.height
         let image = Image(uiImage: artwork)
             .resizable()
             .frame(width: rect.width * scale, height: rect.height * scale)
+            .mask(alignment: .leading) { Rectangle().frame(width: rect.width * scale * motion.reveal) }
             .opacity(motion.opacity * (line.titleOpacity ?? 1))
             .scaleEffect(motion.scale)
             .overlay {
@@ -2059,7 +2060,7 @@ struct Editor: View {
             }
             .padding(8)
             .contentShape(Rectangle())
-            .rotationEffect(.degrees(rotation))
+            .rotationEffect(.degrees(rotation + motion.degrees))
             .onTapGesture {
                 if selected { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
                 else { selectPreviewTitle(line) }
@@ -2068,7 +2069,7 @@ struct Editor: View {
             .accessibilityLabel(line.text)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityAction(named: "Редактировать текст") { titleStudio = TitleStudioRequest(caption: line, tab: .style) }
-            .position(x: canvas.minX + rect.midX,
+            .position(x: canvas.minX + rect.midX + motion.x * canvas.width,
                       y: canvas.minY + rect.midY - motionOffset)
         return ZStack {
             image
@@ -4513,6 +4514,7 @@ private struct CenteredTimeline<Tracks: View>: View {
 
 private enum TitleStudioTab: String, CaseIterable {
     case templates = "Шаблоны", fonts = "Шрифты", style = "Стили", effects = "Эффекты", animation = "Анимации"
+    case bubbles = "Пузырьки", presets = "Пресеты"
 }
 
 private struct TitleStudioRequest: Identifiable {
@@ -4531,6 +4533,11 @@ private struct TitleStudio: View {
     @State private var draft: Caption
     @State private var tab: TitleStudioTab
     @State private var lastPreset: CaptionPreset?
+    @State private var query = ""
+    @State private var category: String?
+    @State private var favoritesOnly = false
+    @State private var phase: TextAnimationPhase = .enter
+    @AppStorage("title-material-favorites") private var favoriteIDs = ""
     @FocusState private var typing: Bool
     @State private var emptyText = false
     @State private var confirmingDelete = false
@@ -4559,8 +4566,9 @@ private struct TitleStudio: View {
                 HStack(spacing: 6) {
                     ForEach(TitleStudioTab.allCases, id: \.self) { item in
                         Button {
-                            typing = false
                             tab = item
+                            query = ""
+                            category = nil
                         } label: {
                             Text(item.rawValue)
                                 .font(.subheadline.weight(.semibold))
@@ -4588,7 +4596,7 @@ private struct TitleStudio: View {
             }
     }
 
-    private var entry: some View {
+    @ViewBuilder private var entry: some View {
         HStack(spacing: 9) {
             Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 38, height: 42) }
                 .buttonStyle(.plain).accessibilityLabel("Отменить правки текста")
@@ -4624,6 +4632,11 @@ private struct TitleStudio: View {
             }.buttonStyle(.plain)
                 .accessibilityLabel("Сохранить текст")
         }
+        if ExpandedTitleCatalog.template(for: draft)?.secondary == true {
+            TextField("Дополнительная строка", text: Binding(get: { draft.titleSecondaryText ?? "" },
+                                                           set: { draft.titleSecondaryText = $0 }))
+                .textFieldStyle(.roundedBorder)
+        }
     }
 
     private var sample: some View {
@@ -4632,10 +4645,12 @@ private struct TitleStudio: View {
             Color.black.opacity(0.52)
             TimelineView(.animation(paused: tab != .animation)) { context in
                 let age = tab == .animation ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) : 1
-                let motion = (draft.titleAnimation ?? .none).appearance(elapsed: age, duration: 1.6)
-                styledSample(draft, label: draft.text.isEmpty ? "Текст на видео" : draft.text, size: min(45, draft.size * 0.54))
+                let motion = draft.appearance(elapsed: age, duration: 1.6)
+                renderedSample(draft, height: 85)
+                    .mask(alignment: .leading) { GeometryReader { proxy in Rectangle().frame(width: proxy.size.width * motion.reveal) } }
                     .scaleEffect(motion.scale)
-                    .offset(y: -motion.offset * 100)
+                    .rotationEffect(.degrees(motion.degrees))
+                    .offset(x: motion.x * 240, y: -motion.offset * 100)
                     .opacity(motion.opacity * (draft.titleOpacity ?? 1))
             }.padding(.horizontal, 12)
         }.frame(height: 110).clipShape(RoundedRectangle(cornerRadius: 14))
@@ -4645,50 +4660,166 @@ private struct TitleStudio: View {
     @ViewBuilder private var tabContent: some View {
         switch tab {
         case .templates:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
-                ForEach(CaptionPreset.allCases, id: \.self) { preset in
-                    let preview = presetPreview(preset)
-                    card(preset.title, selected: lastPreset == preset) {
-                        preset.apply(to: &draft)
-                        lastPreset = preset
-                    } preview: { styledSample(preview, label: draft.text.isEmpty ? "Аа Aa" : draft.text, size: 26).lineLimit(1) }
+            catalogFilters(["С подстрочником", "Анимированные"])
+            LazyVGrid(columns: columns(4), spacing: 7) {
+                card("По умолчанию", selected: draft.titleTemplateID == nil) { draft.titleTemplateID = nil } preview: {
+                    Image(systemName: "minus.circle")
+                }
+                ForEach(ExpandedTitleCatalog.templates.filter(templateVisible)) { material in
+                    varPreviewCard(material)
                 }
             }
         case .fonts:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
-                ForEach(CatalogFont.allCases) { face in
-                    card(face.title, selected: face == draft.fontFamily) {
-                        draft.fontFamily = face
-                    } preview: {
-                        Text(draft.text.isEmpty ? "Аа Aa" : draft.text)
-                            .font(face.font(size: 27, weight: draft.weight ?? .regular).map { Font($0) } ?? .system(size: 27))
-                            .lineLimit(1).minimumScaleFactor(0.4)
-                    }
+            catalogFilters(["Кириллица", "Латиница"])
+            LazyVGrid(columns: columns(3), spacing: 7) {
+                card("Системный", selected: draft.fontFamily == nil) { draft.fontFamily = nil } preview: { Text(sampleText) }
+                ForEach(CatalogFont.allCases.filter { visible($0.title, id: "font-" + $0.id) &&
+                    (category != "Кириллица" || $0.supportsCyrillic) }) { face in
+                    let id = "font-" + face.id
+                    card(face.title, selected: face == draft.fontFamily) { draft.fontFamily = face } preview: {
+                        Text(sampleText).font(face.font(size: 23, weight: draft.weight ?? .regular).map { Font($0) } ?? .system(size: 23))
+                            .lineLimit(1).minimumScaleFactor(0.35)
+                    }.contextMenu { favoriteAction(id) }
                 }
             }
         case .style:
             styleControls
         case .effects:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
-                ForEach(CaptionEffect.allCases, id: \.self) { effect in
-                    card(effect.rawValue, selected: effect == (draft.titleEffect ?? .none)) {
-                        draft.titleEffect = effect
-                    } preview: { styledSample(effectPreview(effect), label: "Аа", size: 30) }
+            catalogFilters(["Контуры и тени", "Плашки и фактуры", "Свет и металл"])
+            LazyVGrid(columns: columns(4), spacing: 7) {
+                card("Нет", selected: draft.titleMaterialID == nil && (draft.titleEffect ?? .none) == .none) {
+                    draft.titleMaterialID = nil
+                    draft.titleEffect = CaptionEffect.none
+                } preview: { Image(systemName: "minus.circle") }
+                ForEach(ExpandedTitleCatalog.effects.filter { visible($0.title, id: $0.id) && (category == nil || category == $0.category) }) { material in
+                    treatmentCard(material, bubble: false)
                 }
             }
         case .animation:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
-                ForEach(CaptionAnimation.allCases, id: \.self) { animation in
-                    card(animation.rawValue, selected: animation == (draft.titleAnimation ?? .none)) {
-                        draft.titleAnimation = animation
-                    } preview: {
-                        Image(systemName: animation == .none ? "minus.circle" : animation == .rise ? "arrow.up" :
-                                animation == .pop ? "arrow.up.left.and.arrow.down.right" : "circle.lefthalf.filled")
-                            .font(.title2)
-                    }
+            Picker("Фаза", selection: $phase) {
+                ForEach(TextAnimationPhase.allCases) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            if phase == .enter {
+                studioSlider("Длительность ввода, с", value: Binding(get: { draft.titleEntranceDuration ?? 0.42 }, set: { draft.titleEntranceDuration = $0 }), range: 0.1...2)
+            } else if phase == .exit {
+                studioSlider("Длительность вывода, с", value: Binding(get: { draft.titleExitDuration ?? 0.32 }, set: { draft.titleExitDuration = $0 }), range: 0.1...2)
+            } else {
+                studioSlider("Темп цикла", value: Binding(get: { draft.titleLoopTempo ?? 1 }, set: { draft.titleLoopTempo = $0 }), range: 0.25...3)
+            }
+            catalogFilters([])
+            LazyVGrid(columns: columns(4), spacing: 7) {
+                card("Нет", selected: animationID == nil || animationID == "") { selectAnimation("") } preview: {
+                    Image(systemName: "minus.circle")
+                }
+                ForEach(TitleMotionPreset.materials(phase).filter { visible($0.title, id: $0.id) }) { material in
+                    card(material.title, selected: animationID == material.id) { selectAnimation(material.id) } preview: {
+                        TimelineView(.animation(minimumInterval: 0.083)) { context in
+                            let time = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5) / 1.5
+                            let motion = phase == .loop ? material.loop(time) : material.motion(phase == .exit ? 1 - time : time)
+                            Text(sampleText).font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.45)
+                                .mask(alignment: .leading) { GeometryReader { proxy in Rectangle().frame(width: proxy.size.width * motion.reveal) } }
+                                .rotationEffect(.degrees(motion.degrees)).scaleEffect(motion.scale)
+                                .opacity(motion.opacity).offset(x: motion.x * 52, y: -motion.offset * 60)
+                        }.clipped()
+                    }.contextMenu { favoriteAction(material.id) }
+                }
+            }
+        case .bubbles:
+            LazyVGrid(columns: columns(4), spacing: 7) {
+                card("Нет", selected: draft.titleBubbleID == nil) { draft.titleBubbleID = nil } preview: { Image(systemName: "minus.circle") }
+                ForEach(ExpandedTitleCatalog.bubbles) { treatmentCard($0, bubble: true) }
+            }
+        case .presets:
+            LazyVGrid(columns: columns(4), spacing: 7) {
+                ForEach(CaptionPreset.allCases, id: \.self) { preset in
+                    card(preset.title, selected: lastPreset == preset) {
+                        preset.apply(to: &draft)
+                        lastPreset = preset
+                    } preview: { renderedSample(presetPreview(preset), height: 37) }
                 }
             }
         }
+    }
+
+    private func columns(_ count: Int) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(minimum: 32), spacing: 7), count: count)
+    }
+
+    private var sampleText: String { draft.text.isEmpty ? "Аа Aa" : draft.text }
+    private var favorites: Set<String> { Set(favoriteIDs.split(separator: "|").map(String.init)) }
+    private var animationID: String? {
+        switch phase {
+        case .enter: draft.titleEntranceID
+        case .exit: draft.titleExitID
+        case .loop: draft.titleLoopID
+        }
+    }
+
+    private func selectAnimation(_ value: String) {
+        switch phase {
+        case .enter: draft.titleEntranceID = value
+        case .exit: draft.titleExitID = value
+        case .loop: draft.titleLoopID = value
+        }
+    }
+
+    private func visible(_ name: String, id: String) -> Bool {
+        (query.isEmpty || name.localizedCaseInsensitiveContains(query)) && (!favoritesOnly || favorites.contains(id))
+    }
+
+    private func templateVisible(_ material: TitleTemplateMaterial) -> Bool {
+        visible(material.title, id: material.id) && (category != "С подстрочником" || material.secondary) &&
+            (category != "Анимированные" || material.entrance != nil)
+    }
+
+    private func catalogFilters(_ categories: [String]) -> some View {
+        HStack {
+            TextField("Поиск", text: $query).textFieldStyle(.roundedBorder)
+            if !categories.isEmpty {
+                Menu(category ?? "Все") {
+                    Button("Все") { category = nil }
+                    ForEach(categories, id: \.self) { name in Button(name) { category = name } }
+                }
+            }
+            Button { favoritesOnly.toggle() } label: {
+                Image(systemName: favoritesOnly ? "star.fill" : "star")
+            }.accessibilityLabel("Избранное")
+        }.padding(.bottom, 8)
+    }
+
+    private func favoriteAction(_ id: String) -> some View {
+        Button(favorites.contains(id) ? "Убрать из избранного" : "В избранное") {
+            var updated = favorites
+            if updated.contains(id) { updated.remove(id) } else { updated.insert(id) }
+            favoriteIDs = updated.sorted().joined(separator: "|")
+        }
+    }
+
+    private func varPreviewCard(_ material: TitleTemplateMaterial) -> some View {
+        var preview = draft
+        material.apply(to: &preview)
+        return card(material.title, selected: draft.titleTemplateID == material.id) {
+            material.apply(to: &draft)
+        } preview: { renderedSample(preview, height: 37) }
+            .contextMenu { favoriteAction(material.id) }
+    }
+
+    private func treatmentCard(_ material: TitleTreatment, bubble: Bool) -> some View {
+        var preview = draft
+        if bubble { preview.titleBubbleID = material.id }
+        else { preview.titleMaterialID = material.id }
+        return card(material.title, selected: (bubble ? draft.titleBubbleID : draft.titleMaterialID) == material.id) {
+            if bubble { draft.titleBubbleID = material.id }
+            else { draft.titleMaterialID = material.id }
+        } preview: { renderedSample(preview, height: 37) }
+            .contextMenu { favoriteAction(material.id) }
+    }
+
+    private func renderedSample(_ caption: Caption, height: CGFloat) -> some View {
+        var sample = caption
+        if sample.text.isEmpty { sample.text = "Аа Aa" }
+        let bitmap = TitleArtwork.image(sample, canvas: CGSize(width: 420, height: 250))
+        return Image(uiImage: bitmap).resizable().scaledToFit().frame(maxHeight: height)
     }
 
     private var styleControls: some View {
@@ -4745,41 +4876,6 @@ private struct TitleStudio: View {
         var result = draft
         preset.apply(to: &result)
         return result
-    }
-
-    private func effectPreview(_ effect: CaptionEffect) -> Caption {
-        var result = draft
-        result.titleEffect = effect
-        return result
-    }
-
-    private func styledSample(_ caption: Caption, label: String, size: Double) -> some View {
-        let ink = color(caption.palette ?? .white)
-        let face = caption.typeface ?? (caption.serif ? .serif : .system)
-        let effect = caption.titleEffect ?? .none
-        return Text(label)
-            .font(caption.fontFamily?.font(size: size, weight: caption.weight ?? .semibold).map { Font($0) }
-                  ?? font(face, weight: caption.weight ?? .semibold, size: size))
-            .lineLimit(2)
-            .multilineTextAlignment(caption.alignment == .left ? .leading : caption.alignment == .right ? .trailing : .center)
-            .minimumScaleFactor(0.5)
-            .foregroundStyle(effect == .outline ? ink.opacity(0.65) : ink)
-            .shadow(color: effect == .glow ? ink : .black.opacity(effect == .shadow ? 0.95 : 0.8),
-                    radius: effect == .glow ? 9 : max(1, caption.outline * 0.35),
-                    x: effect == .shadow ? 3 : 0, y: effect == .shadow ? 3 : 0)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(caption.backdrop == true ? .black.opacity(0.65) : .clear, in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func font(_ type: CaptionTypeface, weight: CaptionWeight, size: Double) -> Font {
-        let design: Font.Design
-        switch type {
-        case .system: design = .default
-        case .serif: design = .serif
-        case .rounded: design = .rounded
-        case .mono: design = .monospaced
-        }
-        return .system(size: size, weight: weight == .regular ? .regular : weight == .bold ? .bold : .semibold, design: design)
     }
 
     private func color(_ choice: CaptionColor) -> Color {

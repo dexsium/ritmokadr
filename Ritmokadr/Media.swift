@@ -1836,13 +1836,38 @@ enum ExportSmoke {
     }
 
     private static func verifyCatalog(in folder: URL, source: Clip) async throws {
+        let cyrillic: Set<CatalogFont> = [.inter, .notosans, .notoserif, .comfortaa, .oswald, .playfairdisplay,
+                                         .caveat, .marckscript, .robotomono, .russoone, .rubik, .montserrat, .firasans]
         for family in CatalogFont.allCases {
             guard let font = family.font(size: 24) else { throw EditError.message("Bundled font not loaded: " + family.title) }
             let core = CTFontCreateWithName(font.fontName as CFString, 24, nil)
-            let letters = Array("AzАяЁёЩъ".utf16)
+            let letters = Array((cyrillic.contains(family) ? "AzАяЁёЩъ" : "Az").utf16)
             var glyphs = Array(repeating: CGGlyph(0), count: letters.count)
             try require(CTFontGetGlyphsForCharacters(core, letters, &glyphs, letters.count) && glyphs.allSatisfy { $0 != 0 },
                         "Missing Latin or Cyrillic glyphs: " + family.title)
+        }
+        try require(TitleMotionPreset.entrance.count == 50 && Set(TitleMotionPreset.entrance.map(\.id)).count == 50,
+                    "The entrance animation catalog is incomplete")
+        for material in TitleMotionPreset.entrance {
+            var label = Caption(clipID: source.id, text: "Скорость Aa", start: 0, end: 0.7)
+            label.titleEntranceID = material.id
+            let samples = (0...12).map { label.appearance(elapsed: Double($0) * 0.7 / 12, duration: 0.7) }
+            try require(samples[0].opacity < 0.8 && samples.last?.opacity == 1 &&
+                        samples.allSatisfy { $0.reveal >= 0 && $0.reveal <= 1 && $0.scale.isFinite && $0.scale > 0 },
+                        "Invalid motion preset: " + material.id)
+        }
+        var templateText = Caption(clipID: source.id, text: "Свой текст Aa", start: 0, end: 1)
+        templateText.titleSecondaryText = "Дополнительная строка"
+        let titleCanvas = CGSize(width: 360, height: 240)
+        for material in ExpandedTitleCatalog.templates {
+            material.apply(to: &templateText)
+            try require(templateText.text == "Свой текст Aa" && TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
+                        "Template cannot render editable text: " + material.id)
+        }
+        for material in ExpandedTitleCatalog.effects + ExpandedTitleCatalog.bubbles {
+            templateText.titleMaterialID = material.id
+            try require(TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
+                        "Treatment cannot render: " + material.id)
         }
         let bounds = CGRect(x: 0, y: 0, width: 144, height: 96)
         let backdrop = CIImage(color: CIColor(red: 0.13, green: 0.31, blue: 0.71)).cropped(to: bounds)

@@ -18,6 +18,8 @@ extension CatalogMaterial {
 
 enum CatalogFont: String, CatalogMaterial, Codable {
     case inter, notosans, notoserif, comfortaa, oswald, playfairdisplay, caveat, marckscript, robotomono, russoone
+    case rubik, montserrat, firasans, bellota, bangers, asul, jetbrainsmono, bebasneue
+    case oregano, dmsans, arvo, bitter, unbounded, alumnisans, martianmono
     static let category = "Шрифты"
     var title: String {
         switch self {
@@ -31,9 +33,33 @@ enum CatalogFont: String, CatalogMaterial, Codable {
         case .marckscript: "Marck Script"
         case .robotomono: "Roboto Mono"
         case .russoone: "Russo One"
+        case .rubik: "Rubik"
+        case .montserrat: "Montserrat"
+        case .firasans: "Fira Sans"
+        case .bellota: "Bellota"
+        case .bangers: "Bangers"
+        case .asul: "Asul"
+        case .jetbrainsmono: "JetBrains Mono"
+        case .bebasneue: "Bebas Neue"
+        case .oregano: "Oregano"
+        case .dmsans: "DM Sans"
+        case .arvo: "Arvo"
+        case .bitter: "Bitter"
+        case .unbounded: "Unbounded"
+        case .alumnisans: "Alumni Sans"
+        case .martianmono: "Martian Mono"
         }
     }
     var license: String { "OFL-1.1" }
+    var supportsCyrillic: Bool { Self.cyrillic.contains(self) }
+
+    private static let cyrillic: Set<Self> = Set(allCases.filter { face in
+        guard let font = face.font(size: 24) else { return false }
+        let core = CTFontCreateWithName(font.fontName as CFString, 24, nil)
+        let text = Array("АяЁёЩъ".utf16)
+        var glyphs = Array(repeating: CGGlyph(0), count: text.count)
+        return CTFontGetGlyphsForCharacters(core, text, &glyphs, text.count)
+    })
 
     private static let registered: [Self: String] = {
         Dictionary(uniqueKeysWithValues: allCases.compactMap { face in
@@ -53,6 +79,445 @@ enum CatalogFont: String, CatalogMaterial, Codable {
         let descriptor = base.fontDescriptor.addingAttributes([variation: [NSNumber(value: 0x77676874): weight == .bold ? 700 : 600]])
         return UIFont(descriptor: descriptor, size: size)
     }
+}
+
+struct TitleTreatment: Identifiable {
+    enum Surface: String { case clear, strip, paper, brush, badge, outline, glow, shadow, metal }
+    let id: String
+    let title: String
+    let surface: Surface
+    let ink: UInt32
+    let accent: UInt32
+    let intensity: Double
+    var category: String {
+        switch surface {
+        case .clear, .outline, .shadow: "Контуры и тени"
+        case .glow, .metal: "Свет и металл"
+        default: "Плашки и фактуры"
+        }
+    }
+
+    static func color(_ rgb: UInt32) -> UIColor {
+        UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+}
+
+struct TitleTemplateMaterial: Identifiable {
+    let id: String
+    let title: String
+    let treatment: TitleTreatment
+    let face: CatalogFont
+    let secondary: Bool
+    let entrance: String?
+
+    func apply(to caption: inout Caption) {
+        caption.titleTemplateID = id
+    }
+}
+
+enum ExpandedTitleCatalog {
+    static let bubbles = [
+        TitleTreatment(id: "bubble-note", title: "Заметка", surface: .paper, ink: 0x221b28, accent: 0xffe9ad, intensity: 0.6),
+        TitleTreatment(id: "bubble-talk", title: "Реплика", surface: .badge, ink: 0x151321, accent: 0xf1edff, intensity: 0.75),
+        TitleTreatment(id: "bubble-alert", title: "Сообщение", surface: .badge, ink: 0xffffff, accent: 0x9d1c48, intensity: 0.7),
+        TitleTreatment(id: "bubble-caption", title: "Подпись", surface: .strip, ink: 0xffffff, accent: 0x232a50, intensity: 0.5)
+    ]
+
+    static func treatment(for caption: Caption) -> TitleTreatment? {
+        if let effect = effects.first(where: { $0.id == caption.titleMaterialID }) { return effect }
+        return bubble(for: caption) ?? template(for: caption)?.treatment
+    }
+
+    static func bubble(for caption: Caption) -> TitleTreatment? { bubbles.first { $0.id == caption.titleBubbleID } }
+
+    static func template(for caption: Caption) -> TitleTemplateMaterial? {
+        templates.first { $0.id == caption.titleTemplateID }
+    }
+}
+
+enum TextAnimationPhase: String, CaseIterable, Identifiable {
+    case enter = "Ввод", exit = "Вывод", loop = "Зациклить"
+    var id: Self { self }
+}
+
+struct TextMotion {
+    var opacity = 1.0
+    var offset = 0.0
+    var scale = 1.0
+    var x = 0.0
+    var degrees = 0.0
+    var reveal = 1.0
+
+    mutating func combine(_ other: Self) {
+        opacity *= other.opacity
+        offset += other.offset
+        scale *= other.scale
+        x += other.x
+        degrees += other.degrees
+        reveal = min(reveal, other.reveal)
+    }
+}
+
+struct TitleMotionPreset: Identifiable {
+    enum Shape { case fade, wipe, steps, rise, side, scale, turn, flash, wave, glitch }
+    let id: String
+    let title: String
+    let shape: Shape
+    let amount: Double
+    let direction: Double
+
+    func motion(_ progress: Double) -> TextMotion {
+        let t = min(1, max(0, progress))
+        let ease = 1 - pow(1 - t, 3)
+        let tail = 1 - ease
+        switch shape {
+        case .fade: return TextMotion(opacity: pow(t, amount))
+        case .wipe: return TextMotion(opacity: 0.3 + ease * 0.7, reveal: pow(t, amount))
+        case .steps:
+            let count = max(2, amount)
+            return TextMotion(opacity: ease, x: direction * tail * 0.025, reveal: floor(t * count) / count)
+        case .rise: return TextMotion(opacity: ease, offset: direction * amount * tail)
+        case .side: return TextMotion(opacity: ease, x: direction * amount * tail)
+        case .scale: return TextMotion(opacity: ease, scale: 1 + direction * amount * tail)
+        case .turn: return TextMotion(opacity: ease, scale: 1 - 0.18 * tail, degrees: direction * amount * tail)
+        case .flash:
+            let pulse = sin(t * amount * .pi)
+            return TextMotion(opacity: min(1, max(0, ease + pulse * tail * 0.4)), scale: 1 + 0.11 * pulse * tail)
+        case .wave:
+            let wave = sin(t * amount * .pi) * tail
+            return TextMotion(opacity: ease, offset: direction * wave * 0.09, scale: 1 + 0.15 * wave)
+        case .glitch:
+            let jitter = sin(floor(t * 36) * amount) * tail
+            return TextMotion(opacity: ease, scale: 1 + 0.06 * jitter, x: direction * jitter * 0.1, degrees: jitter * 8)
+        }
+    }
+
+    func loop(_ phase: Double) -> TextMotion {
+        let pulse = sin(phase * 2 * .pi)
+        switch shape {
+        case .rise: return TextMotion(offset: amount * pulse * 0.25)
+        case .turn: return TextMotion(degrees: amount * pulse * 0.25)
+        case .scale: return TextMotion(scale: 1 + amount * pulse * 0.18)
+        default: return TextMotion(opacity: 0.86 + pulse * 0.14, x: amount * 0.01 * pulse)
+        }
+    }
+
+    static let entrance: [Self] = [
+        make("single", "По одному", .steps, 5), make("type-two", "Тип 2", .steps, 12, -1),
+        make("particles", "Появление частиц", .glitch, 5.2), make("letters", "Буква за буквой", .steps, 18),
+        make("dark-fade", "Затемнение", .fade, 1.9), make("wipe-right", "Стирание вправо", .wipe, 1),
+        make("unfold", "Разворачивающийся…", .turn, 28), make("neon-yellow", "Жёлтый неон", .flash, 10),
+        make("dream", "Свет мечты", .flash, 2), make("flame-flash", "Вспышка пламени", .flash, 5),
+        make("smoke", "Дымовой поток", .wave, 1.4), make("shine-slide", "Слайд с сиянием", .side, 0.12),
+        make("zoom-in", "Приближение и раз…", .scale, 0.42), make("lift-a", "Подъём", .rise, 0.10, -1),
+        make("step-up", "Шаг вверх", .wave, 2.2, -1), make("accent", "Громкий акцент", .scale, 0.35, -1),
+        make("drive-in", "Заезд", .side, 0.26, -1), make("scale-reveal", "Проявление с увели…", .scale, 0.13, -1),
+        make("ray-cursor", "Лучевой курсор", .wipe, 0.65), make("drop", "Смещение вниз", .rise, 0.16),
+        make("fade-down", "Выцветание вниз", .rise, 0.055), make("soft-entry", "Появление с размы…", .fade, 0.7),
+        make("random-type", "Произвольный печ…", .steps, 7, 1), make("slide-left", "Выдвижение слева", .side, 0.19, -1),
+        make("glitch-swing", "Взмах с глитчем", .glitch, 2.7), make("roll", "Развернуть", .turn, 78, -1),
+        make("gentle", "Плавное появление", .fade, 1.15), make("fold-3d", "3D-появление скол…", .turn, 49),
+        make("shift-up", "Сдвиг вверх", .rise, 0.22, -1), make("typewriter", "Печатная машинка", .steps, 25),
+        make("burn", "Пылающий", .flash, 13), make("phantom", "Фантомное свечение", .flash, 7),
+        make("cyber", "Кибермикс", .glitch, 4.1, -1), make("dust", "Свечение пыли (по…", .flash, 3.2),
+        make("fire-lunge", "Огненный рывок", .scale, 0.65), make("bracket", "Курсор-скобка", .steps, 9),
+        make("amber-line", "Янтарная линия", .wipe, 1.6), make("stripe", "Полосный удар-I", .wipe, 2.2),
+        make("gold-wire", "Золотые проволоки", .wave, 4.8), make("stun", "Ошеломляющее по…", .scale, 0.6, -1),
+        make("silk-fire", "Шелковистый огонь", .wave, 3.4, -1), make("both-sides", "Из разных сторон", .side, 0.32),
+        make("manifest", "Манифестация", .turn, 16, -1), make("progression", "Прогрессия", .wipe, 0.4),
+        make("spam", "Спам текста", .glitch, 7.4), make("moire", "Муаровый глитч", .glitch, 9.2, -1),
+        make("lift-b", "Подъём · волна", .wave, 6, -1), make("layer-shadow", "Многослойные тени", .scale, 0.28),
+        make("right-entry", "Появление справа н…", .side, 0.18), make("basic", "Базовое появление", .fade, 1)
+    ]
+    static let exits = [make("out-fade", "Затухание", .fade, 1), make("out-side", "Уход влево", .side, 0.2, -1),
+                        make("out-drop", "Уход вниз", .rise, 0.15, -1), make("out-shrink", "Сжатие", .scale, 0.5, -1),
+                        make("out-roll", "Поворот", .turn, 42), make("out-wipe", "Стирание", .wipe, 1)]
+    static let loops = [make("loop-float", "Парение", .rise, 0.08), make("loop-sway", "Качание", .turn, 20),
+                        make("loop-pulse", "Пульс", .scale, 0.5), make("loop-light", "Мерцание", .flash, 1)]
+
+    static func materials(_ phase: TextAnimationPhase) -> [Self] {
+        switch phase {
+        case .enter: entrance
+        case .exit: exits
+        case .loop: loops
+        }
+    }
+
+    private static func make(_ id: String, _ title: String, _ shape: Shape, _ amount: Double, _ direction: Double = 1) -> Self {
+        Self(id: id, title: title, shape: shape, amount: amount, direction: direction)
+    }
+}
+
+
+extension ExpandedTitleCatalog {
+    static let effects: [TitleTreatment] = [effects1, effects2, effects3, effects4].flatMap { $0 }
+
+    private static let effects1: [TitleTreatment] = [
+        .init(id: "text-effect-001", title: "Почти прозрачные тёмные буквы с тонким контуром", surface: .outline, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42),
+        .init(id: "text-effect-002", title: "Серый контур", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.49),
+        .init(id: "text-effect-003", title: "Белый текст на чёрной полосе", surface: .strip, ink: 0xffffff, accent: 0xefeff7, intensity: 0.56),
+        .init(id: "text-effect-004", title: "Белый текст с глубокой тенью", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-005", title: "Потёртый контур", surface: .outline, ink: 0xffffff, accent: 0xff806c, intensity: 0.7),
+        .init(id: "text-effect-006", title: "Тонкий серый контур", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.77),
+        .init(id: "text-effect-007", title: "Чистый белый контур", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
+        .init(id: "text-effect-008", title: "Чёрные буквы на рваном белом мазке", surface: .brush, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.91),
+        .init(id: "text-effect-009", title: "Чёрные буквы в белом ореоле", surface: .glow, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.35),
+        .init(id: "text-effect-010", title: "Частично скрытые серые буквы", surface: .clear, ink: 0xffffff, accent: 0x9199af, intensity: 0.42),
+        .init(id: "text-effect-011", title: "Чёрные буквы на жёлтой фактуре", surface: .clear, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.49),
+        .init(id: "text-effect-012", title: "Чёрные буквы на белой бумажной наклейке", surface: .badge, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.56),
+        .init(id: "text-effect-013", title: "Белые буквы в красном ореоле", surface: .glow, ink: 0xffffff, accent: 0xef515c, intensity: 0.63),
+        .init(id: "text-effect-014", title: "Контур в ярком белом свечении", surface: .glow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.7),
+        .init(id: "text-effect-015", title: "Буквы в пламени", surface: .brush, ink: 0xffffff, accent: 0xef515c, intensity: 0.77),
+        .init(id: "text-effect-016", title: "Тонкие буквы на белом мазке", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
+        .init(id: "text-effect-017", title: "Толстый белый контур с чёрной сердцевиной", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.91),
+        .init(id: "text-effect-018", title: "Яркое белое размытие вокруг заливки", surface: .clear, ink: 0xffffff, accent: 0xefeff7, intensity: 0.35),
+        .init(id: "text-effect-019", title: "Серый контур без выраженной заливки", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.42),
+        .init(id: "text-effect-020", title: "Белые буквы на красной полосе", surface: .strip, ink: 0xffffff, accent: 0xef515c, intensity: 0.49),
+        .init(id: "text-effect-021", title: "Белые на чёрной тени", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.56),
+        .init(id: "text-effect-022", title: "Чёрные на белой фактурной плашке", surface: .strip, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-023", title: "Ярко-жёлтые буквы на чёрной тени", surface: .shadow, ink: 0xffd45c, accent: 0xffd45c, intensity: 0.7),
+        .init(id: "text-effect-024", title: "Тонкий серый текст", surface: .clear, ink: 0xffffff, accent: 0x9199af, intensity: 0.77),
+    ]
+
+    private static let effects2: [TitleTreatment] = [
+        .init(id: "text-effect-025", title: "Чёрный текст на жёлтой бумаге", surface: .paper, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.84),
+        .init(id: "text-effect-026", title: "Чёрный текст на красной дымке", surface: .glow, ink: 0x1b1824, accent: 0xef515c, intensity: 0.91),
+        .init(id: "text-effect-027", title: "Белый текст в красном мазке-свечении", surface: .glow, ink: 0xffffff, accent: 0xef515c, intensity: 0.35),
+        .init(id: "text-effect-028", title: "Тёмно-красные потёки", surface: .brush, ink: 0x1b1824, accent: 0xef515c, intensity: 0.42),
+        .init(id: "text-effect-029", title: "Жёлто-красное пламя", surface: .clear, ink: 0xffffff, accent: 0xef515c, intensity: 0.49),
+        .init(id: "text-effect-030", title: "Красный текст с чёрной тенью", surface: .shadow, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.56),
+        .init(id: "text-effect-031", title: "Фиолетовый неон", surface: .glow, ink: 0xffffff, accent: 0xb28cff, intensity: 0.63),
+        .init(id: "text-effect-032", title: "Синий электрический контур", surface: .outline, ink: 0xffffff, accent: 0x65beff, intensity: 0.7),
+        .init(id: "text-effect-033", title: "Жёлтая заливка", surface: .clear, ink: 0xffd45c, accent: 0xffd45c, intensity: 0.77),
+        .init(id: "text-effect-034", title: "Белый контур с чёрной тенью", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
+        .init(id: "text-effect-035", title: "Чёрный текст на белой наклонной полосе", surface: .strip, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.91),
+        .init(id: "text-effect-036", title: "Чёрный текст на жёлтой рваной ленте", surface: .brush, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.35),
+        .init(id: "text-effect-037", title: "Белый текст на чёрном мазке", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42),
+        .init(id: "text-effect-038", title: "Тёмные буквы на красном тумане", surface: .clear, ink: 0x1b1824, accent: 0xef515c, intensity: 0.49),
+        .init(id: "text-effect-039", title: "Голубой ореол", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.56),
+        .init(id: "text-effect-040", title: "Чёрно-белая штриховка", surface: .brush, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-041", title: "Серый плоский текст", surface: .clear, ink: 0xffffff, accent: 0x9199af, intensity: 0.7),
+        .init(id: "text-effect-042", title: "Потёртый контур", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77),
+        .init(id: "text-effect-043", title: "Текст на бежевой крафтовой бумаге", surface: .paper, ink: 0x1b1824, accent: 0xe8c69b, intensity: 0.84),
+        .init(id: "text-effect-044", title: "Жёлтая прямоугольная плашка", surface: .strip, ink: 0xffffff, accent: 0xffd45c, intensity: 0.91),
+        .init(id: "text-effect-045", title: "Белый мягкий свет", surface: .clear, ink: 0xffffff, accent: 0xefeff7, intensity: 0.35),
+        .init(id: "text-effect-046", title: "Красно-белые потёки", surface: .brush, ink: 0xffffff, accent: 0xef515c, intensity: 0.42),
+        .init(id: "text-effect-047", title: "Белый рваный мазок", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.49),
+        .init(id: "text-effect-048", title: "Наклонная жёлтая наклейка", surface: .badge, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.56),
+    ]
+
+    private static let effects3: [TitleTreatment] = [
+        .init(id: "text-effect-049", title: "Белая скруглённая наклейка", surface: .badge, ink: 0x1b1824, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-050", title: "Белый искристый контур", surface: .glow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.7),
+        .init(id: "text-effect-051", title: "Зелёная заливка с чёрной тенью", surface: .shadow, ink: 0x9af078, accent: 0x99ec6e, intensity: 0.77),
+        .init(id: "text-effect-052", title: "Белый текст с объёмной чёрной тенью", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84),
+        .init(id: "text-effect-053", title: "Салатовая плашка", surface: .strip, ink: 0xffffff, accent: 0x99ec6e, intensity: 0.91),
+        .init(id: "text-effect-054", title: "Золотой градиент", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.35),
+        .init(id: "text-effect-055", title: "Белый текст на чёрной рваной полосе", surface: .brush, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42),
+        .init(id: "text-effect-056", title: "Мягкое золото за белым текстом", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.49),
+        .init(id: "text-effect-057", title: "Красная заливка с рельефом", surface: .brush, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.56),
+        .init(id: "text-effect-058", title: "Серебристый объём", surface: .metal, ink: 0xffffff, accent: 0xefeff7, intensity: 0.63),
+        .init(id: "text-effect-059", title: "Жёлтая заливка с мягким свечением", surface: .glow, ink: 0xffd45c, accent: 0xffd45c, intensity: 0.7),
+        .init(id: "text-effect-060", title: "Светящийся тонкий белый контур", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.77),
+        .init(id: "text-effect-061", title: "Холодная металлическая фактура", surface: .metal, ink: 0xffffff, accent: 0x65beff, intensity: 0.84),
+        .init(id: "text-effect-062", title: "Белый текст в синем ореоле", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.91),
+        .init(id: "text-effect-063", title: "Бумажный белый прямоугольник", surface: .clear, ink: 0xffffff, accent: 0xefeff7, intensity: 0.35),
+        .init(id: "text-effect-064", title: "Размытый белый контур", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42),
+        .init(id: "text-effect-065", title: "Зелёный неон", surface: .glow, ink: 0xffffff, accent: 0x99ec6e, intensity: 0.49),
+        .init(id: "text-effect-066", title: "Чёрный контур", surface: .outline, ink: 0x1b1824, accent: 0x241e28, intensity: 0.56),
+        .init(id: "text-effect-067", title: "Бежевый прямоугольник", surface: .clear, ink: 0xffffff, accent: 0xe8c69b, intensity: 0.63),
+        .init(id: "text-effect-068", title: "Голубой неон", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.7),
+        .init(id: "text-effect-069", title: "Жёлтый ореол за чёрно-белым контуром", surface: .glow, ink: 0xffffff, accent: 0xffd45c, intensity: 0.77),
+        .init(id: "text-effect-070", title: "Красный текст на чёрной плашке", surface: .strip, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.84),
+        .init(id: "text-effect-071", title: "Белая заливка с тёмной тенью", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.91),
+        .init(id: "text-effect-072", title: "Тёмный текст с кремовой фактурой", surface: .clear, ink: 0x1b1824, accent: 0xe8c69b, intensity: 0.35),
+    ]
+
+    private static let effects4: [TitleTreatment] = [
+        .init(id: "text-effect-073", title: "Зелёный текст на белой подложке", surface: .clear, ink: 0x9af078, accent: 0x99ec6e, intensity: 0.42),
+        .init(id: "text-effect-074", title: "Золотая заливка", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.49),
+        .init(id: "text-effect-075", title: "Ледяной блик", surface: .glow, ink: 0xffffff, accent: 0x65beff, intensity: 0.56),
+        .init(id: "text-effect-076", title: "Белый текст с красным бликом на чёрном фоне", surface: .glow, ink: 0xffffff, accent: 0xef515c, intensity: 0.63),
+        .init(id: "text-effect-077", title: "Жёлтая комиксная вспышка", surface: .glow, ink: 0xffffff, accent: 0xffd45c, intensity: 0.7),
+        .init(id: "text-effect-078", title: "Белые буквы с красной обводкой", surface: .outline, ink: 0xffffff, accent: 0xef515c, intensity: 0.77),
+        .init(id: "text-effect-079", title: "Тёмно-красный текст с тенью", surface: .shadow, ink: 0xf94d5e, accent: 0xef515c, intensity: 0.84),
+        .init(id: "text-effect-080", title: "Чёрно-белый контур в золотом ореоле", surface: .glow, ink: 0x1b1824, accent: 0xffd45c, intensity: 0.91),
+    ]
+    static let templates: [TitleTemplateMaterial] = [templates1, templates2, templates3, templates4, templates5, templates6, templates7].flatMap { $0 }
+
+    private static let templates1: [TitleTemplateMaterial] = [
+        .init(id: "text-template-001", title: "Abc с засечками на чёрной плашке", treatment: .init(id: "text-template-001", title: "Abc с засечками на чёрной плашке", surface: .strip, ink: 0xffffff, accent: 0x241e28, intensity: 0.42), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-002", title: "Abc с белым свечением", treatment: .init(id: "text-template-002", title: "Abc с белым свечением", surface: .glow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.49), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-003", title: "Abc на светлой плашке", treatment: .init(id: "text-template-003", title: "Abc на светлой плашке", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.56), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-004", title: "Abc с чёрной тенью", treatment: .init(id: "text-template-004", title: "Abc с чёрной тенью", surface: .shadow, ink: 0xffffff, accent: 0x241e28, intensity: 0.63), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-005", title: "Abc с контуром", treatment: .init(id: "text-template-005", title: "Abc с контуром", surface: .outline, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-006", title: "контрастный ABC", treatment: .init(id: "text-template-006", title: "контрастный ABC", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-007", title: "тонкий Abc с засечками", treatment: .init(id: "text-template-007", title: "тонкий Abc с засечками", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-008", title: "Abc в скруглённой плашке", treatment: .init(id: "text-template-008", title: "Abc в скруглённой плашке", surface: .badge, ink: 0x1b1824, accent: 0xf387b2, intensity: 0.91), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-009", title: "APPLICATION RITUAL", treatment: .init(id: "text-template-009", title: "APPLICATION RITUAL", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-010", title: "moments", treatment: .init(id: "text-template-010", title: "moments", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.42), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-011", title: "AURA с цветным смещением", treatment: .init(id: "text-template-011", title: "AURA с цветным смещением", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.49), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-012", title: "огненный FINAL", treatment: .init(id: "text-template-012", title: "огненный FINAL", surface: .brush, ink: 0xffffff, accent: 0xef515c, intensity: 0.56), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-013", title: "Super на красной плашке", treatment: .init(id: "text-template-013", title: "Super на красной плашке", surface: .strip, ink: 0xffffff, accent: 0xef515c, intensity: 0.63), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-014", title: "DANGER", treatment: .init(id: "text-template-014", title: "DANGER", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.7), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-015", title: "холодный AURA", treatment: .init(id: "text-template-015", title: "холодный AURA", surface: .strip, ink: 0xffffff, accent: 0x65beff, intensity: 0.77), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-016", title: "EDITOR", treatment: .init(id: "text-template-016", title: "EDITOR", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-017", title: "фраза о мечте на чёрной плашке", treatment: .init(id: "text-template-017", title: "фраза о мечте на чёрной плашке", surface: .strip, ink: 0xffffff, accent: 0x241e28, intensity: 0.91), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-018", title: "CINEMATIC", treatment: .init(id: "text-template-018", title: "CINEMATIC", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-019", title: "CLASSIC", treatment: .init(id: "text-template-019", title: "CLASSIC", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-020", title: "SCENES", treatment: .init(id: "text-template-020", title: "SCENES", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-021", title: "красный THE END", treatment: .init(id: "text-template-021", title: "красный THE END", surface: .shadow, ink: 0xffffff, accent: 0xef515c, intensity: 0.56), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-022", title: "анимированный разброс букв", treatment: .init(id: "text-template-022", title: "анимированный разброс букв", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .playfairdisplay, secondary: false, entrance: "glitch-swing"),
+        .init(id: "text-template-023", title: "EVENT", treatment: .init(id: "text-template-023", title: "EVENT", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-024", title: "ANOTHER MONTH", treatment: .init(id: "text-template-024", title: "ANOTHER MONTH", surface: .clear, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77), face: .oswald, secondary: false, entrance: nil),
+    ]
+
+    private static let templates2: [TitleTemplateMaterial] = [
+        .init(id: "text-template-025", title: "LIVE STREAMING", treatment: .init(id: "text-template-025", title: "LIVE STREAMING", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-026", title: "DETAILS", treatment: .init(id: "text-template-026", title: "DETAILS", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.91), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-027", title: "ICONIC", treatment: .init(id: "text-template-027", title: "ICONIC", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-028", title: "STAY TUNED", treatment: .init(id: "text-template-028", title: "STAY TUNED", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.42), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-029", title: "SIMPLE", treatment: .init(id: "text-template-029", title: "SIMPLE", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.49), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-030", title: "THE END с красной линией", treatment: .init(id: "text-template-030", title: "THE END с красной линией", surface: .outline, ink: 0xffffff, accent: 0xef515c, intensity: 0.56), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-031", title: "фраза о стиле жизни", treatment: .init(id: "text-template-031", title: "фраза о стиле жизни", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.63), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-032", title: "HELP ME", treatment: .init(id: "text-template-032", title: "HELP ME", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.7), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-033", title: "CREATIVE", treatment: .init(id: "text-template-033", title: "CREATIVE", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.77), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-034", title: "Until The Sunset", treatment: .init(id: "text-template-034", title: "Until The Sunset", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-035", title: "CLOUD в толстой белой обводке", treatment: .init(id: "text-template-035", title: "CLOUD в толстой белой обводке", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.91), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-036", title: "печатное I love you", treatment: .init(id: "text-template-036", title: "печатное I love you", surface: .clear, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .caveat, secondary: false, entrance: "letters"),
+        .init(id: "text-template-037", title: "HISTORY", treatment: .init(id: "text-template-037", title: "HISTORY", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-038", title: "STAY STRONG", treatment: .init(id: "text-template-038", title: "STAY STRONG", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-039", title: "подпись для ежедневного влога", treatment: .init(id: "text-template-039", title: "подпись для ежедневного влога", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.56), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-040", title: "короткая записка с датой", treatment: .init(id: "text-template-040", title: "короткая записка с датой", surface: .paper, ink: 0x1b1824, accent: 0xa08cfe, intensity: 0.63), face: .russoone, secondary: true, entrance: nil),
+        .init(id: "text-template-041", title: "Love you", treatment: .init(id: "text-template-041", title: "Love you", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-042", title: "LIKE & SUBSCRIBE", treatment: .init(id: "text-template-042", title: "LIKE & SUBSCRIBE", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-043", title: "ART с засечками", treatment: .init(id: "text-template-043", title: "ART с засечками", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-044", title: "многослойная карточка вопроса", treatment: .init(id: "text-template-044", title: "многослойная карточка вопроса", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.91), face: .oswald, secondary: true, entrance: nil),
+        .init(id: "text-template-045", title: "BREAKING NEWS", treatment: .init(id: "text-template-045", title: "BREAKING NEWS", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-046", title: "OBSESSED", treatment: .init(id: "text-template-046", title: "OBSESSED", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.42), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-047", title: "жёлтый VIRAL", treatment: .init(id: "text-template-047", title: "жёлтый VIRAL", surface: .strip, ink: 0xffffff, accent: 0xffd45c, intensity: 0.49), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-048", title: "световой след с текстом", treatment: .init(id: "text-template-048", title: "световой след с текстом", surface: .clear, ink: 0xffffff, accent: 0xffd06a, intensity: 0.56), face: .unbounded, secondary: false, entrance: nil),
+    ]
+
+    private static let templates3: [TitleTemplateMaterial] = [
+        .init(id: "text-template-049", title: "печатная фраза об ожидании лучшего", treatment: .init(id: "text-template-049", title: "печатная фраза об ожидании лучшего", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.63), face: .inter, secondary: false, entrance: "letters"),
+        .init(id: "text-template-050", title: "Have A Creative Week", treatment: .init(id: "text-template-050", title: "Have A Creative Week", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.7), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-051", title: "заголовок о личной истории", treatment: .init(id: "text-template-051", title: "заголовок о личной истории", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.77), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-052", title: "SIMPLE MOMENTS", treatment: .init(id: "text-template-052", title: "SIMPLE MOMENTS", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-053", title: "неоновое 100%", treatment: .init(id: "text-template-053", title: "неоновое 100%", surface: .glow, ink: 0xffffff, accent: 0xb28cff, intensity: 0.91), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-054", title: "TRAVEL с цветным дымом", treatment: .init(id: "text-template-054", title: "TRAVEL с цветным дымом", surface: .glow, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .oswald, secondary: false, entrance: "smoke"),
+        .init(id: "text-template-055", title: "SUBSCRIBE AND LIKE", treatment: .init(id: "text-template-055", title: "SUBSCRIBE AND LIKE", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-056", title: "двухстрочная цитата на бумажных полосах", treatment: .init(id: "text-template-056", title: "двухстрочная цитата на бумажных полосах", surface: .strip, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .caveat, secondary: true, entrance: nil),
+        .init(id: "text-template-057", title: "MONTAGE с засечками", treatment: .init(id: "text-template-057", title: "MONTAGE с засечками", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.56), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-058", title: "рукописный MONTAGE", treatment: .init(id: "text-template-058", title: "рукописный MONTAGE", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-059", title: "ZEST", treatment: .init(id: "text-template-059", title: "ZEST", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-060", title: "minimal mode", treatment: .init(id: "text-template-060", title: "minimal mode", surface: .clear, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-061", title: "Elegance", treatment: .init(id: "text-template-061", title: "Elegance", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-062", title: "CINEMA на рваной жёлтой плашке", treatment: .init(id: "text-template-062", title: "CINEMA на рваной жёлтой плашке", surface: .brush, ink: 0xffffff, accent: 0xffd45c, intensity: 0.91), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-063", title: "Journey", treatment: .init(id: "text-template-063", title: "Journey", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-064", title: "тонкая фраза в столбик", treatment: .init(id: "text-template-064", title: "тонкая фраза в столбик", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.42), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-065", title: "DONE", treatment: .init(id: "text-template-065", title: "DONE", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.49), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-066", title: "YES красной кистью", treatment: .init(id: "text-template-066", title: "YES красной кистью", surface: .outline, ink: 0xffffff, accent: 0xef515c, intensity: 0.56), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-067", title: "SILVER", treatment: .init(id: "text-template-067", title: "SILVER", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.63), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-068", title: "карточка с цитатой о ежедневной работе", treatment: .init(id: "text-template-068", title: "карточка с цитатой о ежедневной работе", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.7), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-069", title: "короткая рваная наклейка", treatment: .init(id: "text-template-069", title: "короткая рваная наклейка", surface: .brush, ink: 0xffffff, accent: 0xaef074, intensity: 0.77), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-070", title: "KEEP GOING с крупным фоном", treatment: .init(id: "text-template-070", title: "KEEP GOING с крупным фоном", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-071", title: "короткий заголовок в синей полосе", treatment: .init(id: "text-template-071", title: "короткий заголовок в синей полосе", surface: .strip, ink: 0xffffff, accent: 0x65beff, intensity: 0.91), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-072", title: "готический заголовок с дымом", treatment: .init(id: "text-template-072", title: "готический заголовок с дымом", surface: .glow, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .playfairdisplay, secondary: false, entrance: "smoke"),
+    ]
+
+    private static let templates4: [TitleTemplateMaterial] = [
+        .init(id: "text-template-073", title: "белая многослойная цитата", treatment: .init(id: "text-template-073", title: "белая многослойная цитата", surface: .shadow, ink: 0xffffff, accent: 0xefeff7, intensity: 0.42), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-074", title: "EVERYTHING WORKS OUT", treatment: .init(id: "text-template-074", title: "EVERYTHING WORKS OUT", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-075", title: "цитата о жизни мечты", treatment: .init(id: "text-template-075", title: "цитата о жизни мечты", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.56), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-076", title: "COMING SOON", treatment: .init(id: "text-template-076", title: "COMING SOON", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-077", title: "CHILL VIBES", treatment: .init(id: "text-template-077", title: "CHILL VIBES", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-078", title: "MATTE", treatment: .init(id: "text-template-078", title: "MATTE", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-079", title: "Last Chapter", treatment: .init(id: "text-template-079", title: "Last Chapter", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-080", title: "контурный FINAL", treatment: .init(id: "text-template-080", title: "контурный FINAL", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.91), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-081", title: "Kyoto", treatment: .init(id: "text-template-081", title: "Kyoto", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-082", title: "серый AURA", treatment: .init(id: "text-template-082", title: "серый AURA", surface: .outline, ink: 0xffffff, accent: 0x9199af, intensity: 0.42), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-083", title: "DRAMATIC с золотой лентой", treatment: .init(id: "text-template-083", title: "DRAMATIC с золотой лентой", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.49), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-084", title: "VISUAL BASIC", treatment: .init(id: "text-template-084", title: "VISUAL BASIC", surface: .clear, ink: 0xffffff, accent: 0xffd06a, intensity: 0.56), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-085", title: "DARING", treatment: .init(id: "text-template-085", title: "DARING", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.63), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-086", title: "реплика с персонажем", treatment: .init(id: "text-template-086", title: "реплика с персонажем", surface: .badge, ink: 0x1b1824, accent: 0xf387b2, intensity: 0.7), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-087", title: "экран титров с ролями и именами", treatment: .init(id: "text-template-087", title: "экран титров с ролями и именами", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.77), face: .bitter, secondary: true, entrance: nil),
+        .init(id: "text-template-088", title: "GOT IT с персонажем", treatment: .init(id: "text-template-088", title: "GOT IT с персонажем", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-089", title: "фраза в столбик", treatment: .init(id: "text-template-089", title: "фраза в столбик", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.91), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-090", title: "GLOWMIST", treatment: .init(id: "text-template-090", title: "GLOWMIST", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-091", title: "таймер 09:00", treatment: .init(id: "text-template-091", title: "таймер 09:00", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-092", title: "Full Bloom", treatment: .init(id: "text-template-092", title: "Full Bloom", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-093", title: "Attention! на листке", treatment: .init(id: "text-template-093", title: "Attention! на листке", surface: .paper, ink: 0x1b1824, accent: 0xaef074, intensity: 0.56), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-094", title: "SLOW DAYS", treatment: .init(id: "text-template-094", title: "SLOW DAYS", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-095", title: "SNOW DAYS", treatment: .init(id: "text-template-095", title: "SNOW DAYS", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-096", title: "комиксный NO!", treatment: .init(id: "text-template-096", title: "комиксный NO!", surface: .badge, ink: 0x1b1824, accent: 0xffd06a, intensity: 0.77), face: .caveat, secondary: false, entrance: nil),
+    ]
+
+    private static let templates5: [TitleTemplateMaterial] = [
+        .init(id: "text-template-097", title: "Morning With Me", treatment: .init(id: "text-template-097", title: "Morning With Me", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-098", title: "AMAZING", treatment: .init(id: "text-template-098", title: "AMAZING", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.91), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-099", title: "разлетающиеся цифры и слова", treatment: .init(id: "text-template-099", title: "разлетающиеся цифры и слова", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-100", title: "синяя стихотворная карточка", treatment: .init(id: "text-template-100", title: "синяя стихотворная карточка", surface: .clear, ink: 0xffffff, accent: 0x65beff, intensity: 0.42), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-101", title: "SHOW", treatment: .init(id: "text-template-101", title: "SHOW", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.49), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-102", title: "Best! с искрами", treatment: .init(id: "text-template-102", title: "Best! с искрами", surface: .glow, ink: 0xffffff, accent: 0xffd06a, intensity: 0.56), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-103", title: "RIGHT HERE", treatment: .init(id: "text-template-103", title: "RIGHT HERE", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.63), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-104", title: "Nostalgia", treatment: .init(id: "text-template-104", title: "Nostalgia", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.7), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-105", title: "DESIGN", treatment: .init(id: "text-template-105", title: "DESIGN", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.77), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-106", title: "THANKS FOR WATCHING", treatment: .init(id: "text-template-106", title: "THANKS FOR WATCHING", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-107", title: "Simple Title", treatment: .init(id: "text-template-107", title: "Simple Title", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.91), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-108", title: "трёхстрочный заголовок в рамках", treatment: .init(id: "text-template-108", title: "трёхстрочный заголовок в рамках", surface: .strip, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .unbounded, secondary: true, entrance: nil),
+        .init(id: "text-template-109", title: "YES на мазке", treatment: .init(id: "text-template-109", title: "YES на мазке", surface: .brush, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-110", title: "BIG TITLE", treatment: .init(id: "text-template-110", title: "BIG TITLE", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-111", title: "вертикальный призыв к действию на красных плашках", treatment: .init(id: "text-template-111", title: "вертикальный призыв к действию на красных плашках", surface: .strip, ink: 0xffffff, accent: 0xef515c, intensity: 0.56), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-112", title: "CREEPY", treatment: .init(id: "text-template-112", title: "CREEPY", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-113", title: "CHOICES", treatment: .init(id: "text-template-113", title: "CHOICES", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-114", title: "зелёная кнопка Sign Up", treatment: .init(id: "text-template-114", title: "зелёная кнопка Sign Up", surface: .badge, ink: 0x1b1824, accent: 0x99ec6e, intensity: 0.77), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-115", title: "титр с угловой рамкой", treatment: .init(id: "text-template-115", title: "титр с угловой рамкой", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-116", title: "карточка вопроса", treatment: .init(id: "text-template-116", title: "карточка вопроса", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.91), face: .caveat, secondary: true, entrance: nil),
+        .init(id: "text-template-117", title: "Pure", treatment: .init(id: "text-template-117", title: "Pure", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-118", title: "синий LUCK", treatment: .init(id: "text-template-118", title: "синий LUCK", surface: .outline, ink: 0xffffff, accent: 0x65beff, intensity: 0.42), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-119", title: "ледяной DREMY", treatment: .init(id: "text-template-119", title: "ледяной DREMY", surface: .metal, ink: 0xffffff, accent: 0x65beff, intensity: 0.49), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-120", title: "световая вспышка с заголовком", treatment: .init(id: "text-template-120", title: "световая вспышка с заголовком", surface: .glow, ink: 0xffffff, accent: 0xffd06a, intensity: 0.56), face: .russoone, secondary: false, entrance: "flame-flash"),
+    ]
+
+    private static let templates6: [TitleTemplateMaterial] = [
+        .init(id: "text-template-121", title: "записка с цветным уголком", treatment: .init(id: "text-template-121", title: "записка с цветным уголком", surface: .paper, ink: 0x1b1824, accent: 0x69dbfd, intensity: 0.63), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-122", title: "WARNING", treatment: .init(id: "text-template-122", title: "WARNING", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.7), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-123", title: "красный CREATIVE", treatment: .init(id: "text-template-123", title: "красный CREATIVE", surface: .strip, ink: 0xffffff, accent: 0xef515c, intensity: 0.77), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-124", title: "VISUAL", treatment: .init(id: "text-template-124", title: "VISUAL", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.84), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-125", title: "закруглённая карточка заголовка с иконкой реплики", treatment: .init(id: "text-template-125", title: "закруглённая карточка заголовка с иконкой реплики", surface: .badge, ink: 0x1b1824, accent: 0xff806c, intensity: 0.91), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-126", title: "Moments", treatment: .init(id: "text-template-126", title: "Moments", surface: .outline, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-127", title: "EH?!!", treatment: .init(id: "text-template-127", title: "EH?!!", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .bitter, secondary: false, entrance: nil),
+        .init(id: "text-template-128", title: "Top 5 Music Playlist", treatment: .init(id: "text-template-128", title: "Top 5 Music Playlist", surface: .clear, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-129", title: "CAPTURE THE MOMENTS", treatment: .init(id: "text-template-129", title: "CAPTURE THE MOMENTS", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.56), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-130", title: "SLOW RAINY DAY", treatment: .init(id: "text-template-130", title: "SLOW RAINY DAY", surface: .outline, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-131", title: "DREAM", treatment: .init(id: "text-template-131", title: "DREAM", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.7), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-132", title: "белый контурный ART", treatment: .init(id: "text-template-132", title: "белый контурный ART", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.77), face: .playfairdisplay, secondary: false, entrance: nil),
+        .init(id: "text-template-133", title: "METAL", treatment: .init(id: "text-template-133", title: "METAL", surface: .shadow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-134", title: "LIVE VEIL", treatment: .init(id: "text-template-134", title: "LIVE VEIL", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.91), face: .oswald, secondary: false, entrance: nil),
+        .init(id: "text-template-135", title: "NEXT", treatment: .init(id: "text-template-135", title: "NEXT", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.35), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-136", title: "MINI VLOG с подстрочником", treatment: .init(id: "text-template-136", title: "MINI VLOG с подстрочником", surface: .clear, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.42), face: .caveat, secondary: true, entrance: nil),
+        .init(id: "text-template-137", title: "курсорный mini vlog", treatment: .init(id: "text-template-137", title: "курсорный mini vlog", surface: .shadow, ink: 0xffffff, accent: 0xff806c, intensity: 0.49), face: .bitter, secondary: false, entrance: "typewriter"),
+        .init(id: "text-template-138", title: "реплика в узкой колонке", treatment: .init(id: "text-template-138", title: "реплика в узкой колонке", surface: .badge, ink: 0x1b1824, accent: 0xffd06a, intensity: 0.56), face: .unbounded, secondary: false, entrance: nil),
+        .init(id: "text-template-139", title: "ROCK", treatment: .init(id: "text-template-139", title: "ROCK", surface: .strip, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.63), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-140", title: "уведомление с красной рамкой", treatment: .init(id: "text-template-140", title: "уведомление с красной рамкой", surface: .strip, ink: 0xffffff, accent: 0xef515c, intensity: 0.7), face: .russoone, secondary: false, entrance: nil),
+        .init(id: "text-template-141", title: "Really?", treatment: .init(id: "text-template-141", title: "Really?", surface: .shadow, ink: 0xffffff, accent: 0xaef074, intensity: 0.77), face: .montserrat, secondary: false, entrance: nil),
+        .init(id: "text-template-142", title: "вопрос на белых строках", treatment: .init(id: "text-template-142", title: "вопрос на белых строках", surface: .outline, ink: 0xffffff, accent: 0xefeff7, intensity: 0.84), face: .playfairdisplay, secondary: true, entrance: nil),
+        .init(id: "text-template-143", title: "SCENE", treatment: .init(id: "text-template-143", title: "SCENE", surface: .strip, ink: 0xffffff, accent: 0xff806c, intensity: 0.91), face: .rubik, secondary: false, entrance: nil),
+        .init(id: "text-template-144", title: "MINIMALIST", treatment: .init(id: "text-template-144", title: "MINIMALIST", surface: .clear, ink: 0xffffff, accent: 0xffd06a, intensity: 0.35), face: .oswald, secondary: false, entrance: nil),
+    ]
+
+    private static let templates7: [TitleTemplateMaterial] = [
+        .init(id: "text-template-145", title: "BE YOURSELF на рваной бумаге", treatment: .init(id: "text-template-145", title: "BE YOURSELF на рваной бумаге", surface: .brush, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.42), face: .alumnisans, secondary: false, entrance: nil),
+        .init(id: "text-template-146", title: "STARBOY со звездой", treatment: .init(id: "text-template-146", title: "STARBOY со звездой", surface: .outline, ink: 0xffffff, accent: 0xf387b2, intensity: 0.49), face: .caveat, secondary: false, entrance: nil),
+        .init(id: "text-template-147", title: "мерцающий финальный титр", treatment: .init(id: "text-template-147", title: "мерцающий финальный титр", surface: .strip, ink: 0xffffff, accent: 0xaef074, intensity: 0.56), face: .bitter, secondary: false, entrance: "dream"),
+        .init(id: "text-template-148", title: "дымовой титр", treatment: .init(id: "text-template-148", title: "дымовой титр", surface: .glow, ink: 0xffffff, accent: 0xa08cfe, intensity: 0.63), face: .unbounded, secondary: false, entrance: "smoke"),
+        .init(id: "text-template-149", title: "золотой AURA", treatment: .init(id: "text-template-149", title: "золотой AURA", surface: .metal, ink: 0xffffff, accent: 0xffd45c, intensity: 0.7), face: .inter, secondary: false, entrance: nil),
+        .init(id: "text-template-150", title: "узкая плашка второго текста", treatment: .init(id: "text-template-150", title: "узкая плашка второго текста", surface: .strip, ink: 0xffffff, accent: 0xffd06a, intensity: 0.77), face: .russoone, secondary: true, entrance: nil),
+        .init(id: "text-template-151", title: "вертикальная световая вспышка", treatment: .init(id: "text-template-151", title: "вертикальная световая вспышка", surface: .glow, ink: 0xffffff, accent: 0x69dbfd, intensity: 0.84), face: .montserrat, secondary: false, entrance: "flame-flash"),
+        .init(id: "text-template-152", title: "красный MONSTER!", treatment: .init(id: "text-template-152", title: "красный MONSTER!", surface: .clear, ink: 0xffffff, accent: 0xef515c, intensity: 0.91), face: .playfairdisplay, secondary: false, entrance: nil),
+    ]
 }
 
 enum ColorPreset: String, Codable, CatalogMaterial {

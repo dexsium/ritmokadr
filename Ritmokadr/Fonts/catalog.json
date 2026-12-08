@@ -68,5 +68,110 @@
     "source": "https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl/russoone/RussoOne-Regular.ttf",
     "version": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
     "license": "OFL-1.1"
+  },
+  {
+    "id": "rubik",
+    "name": "Rubik",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/rubik/Rubik%5Bwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "montserrat",
+    "name": "Montserrat",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/montserrat/Montserrat%5Bwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "firasans",
+    "name": "Fira Sans",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/firasans/FiraSans-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "bellota",
+    "name": "Bellota",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/bellota/Bellota-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "bangers",
+    "name": "Bangers",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/bangers/Bangers-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "asul",
+    "name": "Asul",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/asul/Asul-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "jetbrainsmono",
+    "name": "JetBrains Mono",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "bebasneue",
+    "name": "Bebas Neue",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/bebasneue/BebasNeue-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "oregano",
+    "name": "Oregano",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/oregano/Oregano-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "dmsans",
+    "name": "DM Sans",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/dmsans/DMSans%5Bopsz%2Cwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "arvo",
+    "name": "Arvo",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/arvo/Arvo-Regular.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "bitter",
+    "name": "Bitter",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/bitter/Bitter%5Bwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "unbounded",
+    "name": "Unbounded",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/unbounded/Unbounded%5Bwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "alumnisans",
+    "name": "Alumni Sans",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/alumnisans/AlumniSans%5Bwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
+  },
+  {
+    "id": "martianmono",
+    "name": "Martian Mono",
+    "source": "https://raw.githubusercontent.com/google/fonts/1179807583d55291a13604e30b6affd988d08bb4/ofl/martianmono/MartianMono%5Bwdth%2Cwght%5D.ttf",
+    "version": "1179807583d55291a13604e30b6affd988d08bb4",
+    "license": "OFL-1.1"
   }
 ]

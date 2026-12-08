@@ -670,10 +670,41 @@ struct Caption: Identifiable, Codable, Equatable {
     var typeface: CaptionTypeface?
     var titleEffect: CaptionEffect?
     var titleAnimation: CaptionAnimation?
+    var titleEntranceID: String?
+    var titleExitID: String?
+    var titleLoopID: String?
+    var titleEntranceDuration: Double?
+    var titleExitDuration: Double?
+    var titleLoopTempo: Double?
+    var titleMaterialID: String?
+    var titleTemplateID: String?
+    var titleBubbleID: String?
+    var titleSecondaryText: String?
     var titleOpacity: Double?
     var fontFamily: CatalogFont?
     var highlightedWords: Bool?
     var words: [CaptionWord]?
+
+    func appearance(elapsed: Double, duration: Double) -> TextMotion {
+        let entrance = titleEntranceID ?? ExpandedTitleCatalog.template(for: self)?.entrance
+        if entrance == nil, titleExitID == nil, titleLoopID == nil {
+            let legacy = (titleAnimation ?? .none).appearance(elapsed: elapsed, duration: duration)
+            return TextMotion(opacity: legacy.opacity, offset: legacy.offset, scale: legacy.scale)
+        }
+        let enter = max(0.01, min(duration / 2, titleEntranceDuration ?? 0.42))
+        let exit = max(0.01, min(duration / 2, titleExitDuration ?? 0.32))
+        var result = TextMotion()
+        if let preset = TitleMotionPreset.entrance.first(where: { $0.id == entrance }) {
+            result.combine(preset.motion(elapsed / enter))
+        }
+        if let preset = TitleMotionPreset.exits.first(where: { $0.id == titleExitID }) {
+            result.combine(preset.motion((duration - elapsed) / exit))
+        }
+        if let preset = TitleMotionPreset.loops.first(where: { $0.id == titleLoopID }) {
+            result.combine(preset.loop(elapsed * (titleLoopTempo ?? 1)))
+        }
+        return result
+    }
 
     func activeWord(at sourceTime: Double) -> CaptionWord? {
         guard highlightedWords == true else { return nil }
@@ -693,6 +724,15 @@ struct Caption: Identifiable, Codable, Equatable {
         fontFamily = style.fontFamily
         titleEffect = style.titleEffect
         titleAnimation = style.titleAnimation
+        titleEntranceID = style.titleEntranceID
+        titleExitID = style.titleExitID
+        titleLoopID = style.titleLoopID
+        titleEntranceDuration = style.titleEntranceDuration
+        titleExitDuration = style.titleExitDuration
+        titleLoopTempo = style.titleLoopTempo
+        titleMaterialID = style.titleMaterialID
+        titleTemplateID = style.titleTemplateID
+        titleBubbleID = style.titleBubbleID
         titleOpacity = style.titleOpacity
         highlightedWords = style.highlightedWords
     }
