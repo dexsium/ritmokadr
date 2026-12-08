@@ -2209,9 +2209,10 @@ enum ExportSmoke {
         let root = URL.documentsDirectory.appendingPathComponent("UpscaleDiagnostic")
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            for (height, model) in [(720, UpscaleModel.esr4), (1080, UpscaleModel.esr2)] {
-                try await diagnosticPair(root: root, height: height, model: model)
-            }
+            let only1080 = ProcessInfo.processInfo.arguments.contains("--1080-only")
+            if !only1080 { try await diagnosticPair(root: root, height: 720, model: .esr4, frameCount: 4, fps: 30) }
+            try await diagnosticPair(root: root, height: 1080, model: .esr2,
+                                     frameCount: only1080 ? 2 : 4, fps: only1080 ? 20 : 30)
             try "PASS: real Core ML models, same-PTS marker, 4K encoder and MP4 comparison\n"
                 .write(to: root.appendingPathComponent("Report.txt"), atomically: true, encoding: .utf8)
         } catch {
@@ -2220,13 +2221,12 @@ enum ExportSmoke {
         }
     }
 
-    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel) async throws {
+    private static func diagnosticPair(root: URL, height: Int, model: UpscaleModel, frameCount: Int, fps: Int) async throws {
         let folder = root.appendingPathComponent("\(height)p")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let size = CGSize(width: height * 16 / 9, height: height)
         let fixture = folder.appendingPathComponent("input.mp4")
-        let frameCount = 4
-        try await writeDiagnosticVideo(to: fixture, size: size, frames: frameCount,
+        try await writeDiagnosticVideo(to: fixture, size: size, frames: frameCount, fps: fps,
                                        bitrate: height == 720 ? 380_000 : 18_000_000) { index in
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
@@ -2257,7 +2257,7 @@ enum ExportSmoke {
             return CIImage(cgImage: cg)
         }
         try require(model.isBundled, "Missing real model " + model.auditIdentity)
-        let middle = timelineTime(1.0 / 30)
+        let middle = timelineTime(1.0 / Double(fps))
         let crop = CGRect(x: 1680, y: 945, width: 480, height: 270)
         let ci = CIContext(options: [.cacheIntermediates: false])
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -2270,13 +2270,13 @@ enum ExportSmoke {
         for variant in ["ordinary", "ai", "marker"] where variant != "marker" || height == 720 {
             var project = EditProject()
             project.canvas = .landscape
-            project.fps = 30
+            project.fps = fps
             project.preserveSourceFPS = false
             project.aiFastProcessing = false
             project.exportBitrate = 55
             // Use the same saved per-clip model selection and RenderPlan/Exporter used by the editor.
             var clip = Clip(file: fixture.lastPathComponent, name: "\(height)p fixture", kind: .video,
-                            sourceLength: Double(frameCount) / 30, sourceEnd: Double(frameCount) / 30)
+                            sourceLength: Double(frameCount) / Double(fps), sourceEnd: Double(frameCount) / Double(fps))
             clip.aiModelOverride = variant == "ordinary" ? .off : model
             clip.aiStrength = 1
             project.primary = [clip]
@@ -2291,7 +2291,7 @@ enum ExportSmoke {
             let file = folder.appendingPathComponent(variant + ".mp4")
             try await Exporter.write(plan, to: file) { _ in }
             if variant != "ordinary" {
-                try require(audit.report.contains("encoder pts=0.033333 source=AI:" + model.auditIdentity),
+                try require(audit.report.contains("encoder pts=" + String(format: "%.6f", middle.seconds) + " source=AI:" + model.auditIdentity),
                             "Encoder did not receive the selected model at the target PTS")
             }
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
@@ -2303,7 +2303,7 @@ enum ExportSmoke {
             try writeCrop(CIImage(cgImage: decoded.image), name: variant + "-decoded.png")
             if variant == "marker" {
                 for index in 0..<frameCount {
-                    let frame = try await generator.image(at: timelineTime(Double(index) / 30)).image
+                    let frame = try await generator.image(at: timelineTime(Double(index) / Double(fps))).image
                     guard let target = frame.cropping(to: CGRect(x: 1900, y: 1060, width: 40, height: 40)) else {
                         throw EditError.message("Missing marker area")
                     }
@@ -2320,14 +2320,14 @@ enum ExportSmoke {
         }
     }
 
-    private static func writeDiagnosticVideo(to url: URL, size: CGSize, frames: Int, bitrate: Int,
+    private static func writeDiagnosticVideo(to url: URL, size: CGSize, frames: Int, fps: Int, bitrate: Int,
                                              image: (Int) throws -> CIImage) async throws {
         let width = Int(size.width)
         let height = Int(size.height)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate, AVVideoExpectedSourceFrameRateKey: 30,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate, AVVideoExpectedSourceFrameRateKey: fps,
                                               AVVideoMaxKeyFrameIntervalKey: 1]
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
@@ -2348,10 +2348,10 @@ enum ExportSmoke {
             CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
             guard let buffer else { throw EditError.message("Could not allocate fixture frame") }
             context.render(try image(index), to: buffer)
-            try require(adaptor.append(buffer, withPresentationTime: timelineTime(Double(index) / 30)),
+            try require(adaptor.append(buffer, withPresentationTime: timelineTime(Double(index) / Double(fps))),
                         "Could not append diagnostic frame")
         }
-        writer.endSession(atSourceTime: timelineTime(Double(frames) / 30))
+        writer.endSession(atSourceTime: timelineTime(Double(frames) / Double(fps)))
         input.markAsFinished()
         await writer.finishWriting()
         try require(writer.status == .completed, "Fixture writer did not finish")

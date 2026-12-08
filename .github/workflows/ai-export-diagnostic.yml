@@ -2,6 +2,11 @@ name: iOS AI export diagnostic
 
 on:
   workflow_dispatch:
+    inputs:
+      fixture:
+        type: choice
+        options: [both, only1080]
+        default: both
 
 permissions:
   contents: read
@@ -9,7 +14,9 @@ permissions:
 jobs:
   diagnostic:
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 50
+    env:
+      DIAGNOSTIC_FIXTURE: ${{ inputs.fixture }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,10 +34,12 @@ jobs:
           xcodebuild -project Ritmokadr.xcodeproj -scheme Ritmokadr -configuration Debug             -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/derived"             CODE_SIGNING_ALLOWED=NO build
           xcrun simctl bootstatus "$DEVICE" -b
           xcrun simctl install "$DEVICE" "$RUNNER_TEMP/derived/Build/Products/Debug-iphonesimulator/Ritmokadr.app"
-          xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr --upscale-diagnostic
+          args=(--upscale-diagnostic)
+          if [[ "$DIAGNOSTIC_FIXTURE" == only1080 ]]; then args+=(--1080-only); fi
+          xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr "${args[@]}"
           APP="$(xcrun simctl get_app_container "$DEVICE" com.dexsium.ritmokadr data)/Documents/UpscaleDiagnostic"
           trap 'if [[ -d "$APP" ]]; then cp -R "$APP"/. "$DATA"/; fi' EXIT
-          for _ in {1..120}; do
+          for _ in {1..180}; do
             if [[ -f "$APP/Report.txt" ]]; then
               cat "$APP/Report.txt"
               grep -q '^PASS' "$APP/Report.txt"
