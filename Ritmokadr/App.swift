@@ -1063,16 +1063,23 @@ struct Editor: View {
             else { Text("Выберите клип или метку на таймлайне.").foregroundStyle(.secondary) }
         case .audio:
             fileAction("Добавить аудиофайл", .audio)
-            if let active { clipInspector(active, tool: tool) }
+            if let active { clipInspector(active, tool: tool, mode: mode) }
             if !project.audio.isEmpty && !project.captions.isEmpty {
                 Toggle("Приглушать музыку во время субтитров", isOn: Binding(
                     get: { project.duckMusic == true }, set: { value in edit { $0.duckMusic = value } }
                 ))
+                if project.duckMusic == true {
+                    control("Глубина приглушения", project.duckDepth ?? 0.7, 0...1) { value in edit { $0.duckDepth = value } }
+                    control("Вход, с", project.duckAttack ?? 0.18, 0.02...2) { value in edit { $0.duckAttack = value } }
+                    control("Выход, с", project.duckRelease ?? 0.18, 0.02...2) { value in edit { $0.duckRelease = value } }
+                }
             }
         case .text:
             EmptyView()
         case .frame:
             if mode != .transform {
+            Toggle("Предпросмотр из оригиналов", isOn: Binding(get: { project.preferOriginalPreview == true },
+                set: { enabled in edit { $0.preferOriginalPreview = enabled } }))
             Picker("Формат", selection: Binding(get: { project.canvas }, set: setCanvas)) {
                 ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.menu)
@@ -1107,17 +1114,20 @@ struct Editor: View {
                 control("Экспозиция", clip.exposure ?? 0, -2...2) { set(clip.id, \.exposure, Optional($0)) }
                 control("Контраст", clip.contrast ?? 1, 0.65...1.5) { set(clip.id, \.contrast, Optional($0)) }
                 control("Насыщенность", clip.saturation ?? 1, 0...2) { set(clip.id, \.saturation, Optional($0)) }
+                control("Температура, K", clip.whiteTemperature ?? 0, -2500...2500) { set(clip.id, \.whiteTemperature, Optional($0)) }
+                control("Оттенок", clip.tint ?? 0, -100...100) { set(clip.id, \.tint, Optional($0)) }
+                control("Тени", clip.shadows ?? 0, 0...1) { set(clip.id, \.shadows, Optional($0)) }
+                control("Светлые участки", clip.highlights ?? 1, 0...1) { set(clip.id, \.highlights, Optional($0)) }
                 Button("Сбросить цвет") {
                     edit { draft in
-                        if let index = draft.primary.firstIndex(where: { $0.id == clip.id }) {
-                            draft.primary[index].exposure = nil
-                            draft.primary[index].contrast = nil
-                            draft.primary[index].saturation = nil
-                        }
-                        if let index = draft.overlays.firstIndex(where: { $0.id == clip.id }) {
-                            draft.overlays[index].exposure = nil
-                            draft.overlays[index].contrast = nil
-                            draft.overlays[index].saturation = nil
+                        draft.updateVisualClip(clip.id) {
+                            $0.exposure = nil
+                            $0.contrast = nil
+                            $0.saturation = nil
+                            $0.whiteTemperature = nil
+                            $0.tint = nil
+                            $0.shadows = nil
+                            $0.highlights = nil
                         }
                     }
                 }
@@ -1426,8 +1436,15 @@ struct Editor: View {
                 control("Сдвиг по X", mask.x, -0.5...0.5) { value in changeMask(clip) { $0.x = value } }
             }
             control("Сдвиг по Y", mask.y, -0.5...0.5) { value in changeMask(clip) { $0.y = value } }
+            control("Угол маски, °", mask.angle ?? 0, -180...180) { value in changeMask(clip) { $0.angle = value } }
             control("Растушёвка", mask.feather, 0...0.2) { value in changeMask(clip) { $0.feather = value } }
             Toggle("Инверсия", isOn: Binding(get: { mask.inverted }, set: { value in changeMask(clip) { $0.inverted = value } }))
+            Toggle("Размывать область маски", isOn: Binding(get: { mask.blurAmount != nil }, set: { enabled in
+                changeMask(clip) { $0.blurAmount = enabled ? 0.5 : nil }
+            }))
+            if let amount = mask.blurAmount {
+                control("Размытие", amount, 0...1) { value in changeMask(clip) { $0.blurAmount = value } }
+            }
         }
         Picker("Хромакей", selection: Binding(get: { clip.chromaColor }, set: { set(clip.id, \.chromaColor, $0) })) {
             Text("Выкл.").tag(nil as ChromaColor?)
@@ -2162,8 +2179,8 @@ struct Editor: View {
                         .foregroundStyle(accent)
                 }.accessibilityLabel("Кривая между ключевыми кадрами")
             }
-            Button { seek(time - 1 / Double(project.fps)) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
-            Button { seek(time + 1 / Double(project.fps)) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
+            Button { stepFrame(-1) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
+            Button { stepFrame(1) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
             Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty).accessibilityLabel("Отменить")
             Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty).accessibilityLabel("Повторить")
             }
@@ -2268,6 +2285,7 @@ struct Editor: View {
                             Image(systemName: marker.detected ? "waveform" : "flag.fill").font(.caption2)
                                 .foregroundStyle(marker.detected ? accent : .orange)
                         }.buttonStyle(.plain).offset(x: marker.time * scale)
+                            .accessibilityLabel(marker.name ?? (marker.detected ? "Метка ритма" : "Метка монтажа"))
                     }
                 }.frame(height: 16)
             }
@@ -2692,8 +2710,12 @@ struct Editor: View {
                 }
             }
         }
-        if tool == .edit && mode != .trim {
+        if (tool == .edit && mode != .trim) || (tool == .audio && mode == .speed) {
             control("Скорость", clip.speed, 0.25...4) { set(clip.id, \.speed, $0) }
+            if clip.kind == .audio || (clip.kind == .video && clip.sourceAudioDetached != true && clip.hasSourceAudio != false) {
+                Toggle("Сохранять высоту голоса", isOn: Binding(get: { clip.preservePitch != false },
+                    set: { set(clip.id, \.preservePitch, Optional($0)) }))
+            }
             if clip.kind == .video {
                 Button("Кривые скорости") {
                     inspector = nil
@@ -2702,6 +2724,11 @@ struct Editor: View {
             }
         }
         if tool == .audio && clip.kind != .image {
+            if clip.kind == .audio && mode != .speed {
+                Button("Скорость и высота голоса") {
+                    inspector = InspectorRoute(tool: .audio, title: "Скорость звука", mode: .speed)
+                }
+            }
             control("Громкость", clip.gain, 0...1) { set(clip.id, \.gain, $0) }
             control("Сила очистки речи", speechStrength, 0.1...1) { speechStrength = $0 }
             Button(clip.cleanAudioFile == nil ? "Очистить речь" : "Применить очистку снова") { cleanSpeech(clip) }
@@ -2753,6 +2780,12 @@ struct Editor: View {
 
     private func markerInspector(_ marker: Marker) -> some View {
         VStack(alignment: .leading) {
+            MarkerNameField(original: marker.name ?? "") { name in
+                edit { draft in
+                    guard let index = draft.markers.firstIndex(where: { $0.id == marker.id }) else { return }
+                    draft.markers[index].name = name.isEmpty ? nil : name
+                }
+            }.id(marker.id)
             control("Положение метки", marker.time, 0...max(0.001, project.duration)) { position in
                 edit { draft in
                     guard let index = draft.markers.firstIndex(where: { $0.id == marker.id }) else { return }
@@ -3267,6 +3300,14 @@ struct Editor: View {
         player.seek(to: timelineTime(displayedTime), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
+    private func stepFrame(_ direction: Int32) {
+        player.pause()
+        let frame = player.currentItem?.videoComposition?.frameDuration ?? timelineTime(project.frameStep)
+        guard frame.isNumeric, frame.seconds > 0 else { return }
+        let index = (time / frame.seconds).rounded(.toNearestOrAwayFromZero)
+        seek((index + Double(direction)) * frame.seconds)
+    }
+
     private func snapped(_ value: Double, includeCursor: Bool = false) -> Double {
         let edges = project.primary.compactMap { project.offset(of: $0.id) } + [project.duration]
         let candidates = project.markers.map(\.time) + (includeCursor ? edges + [time] : [])
@@ -3293,11 +3334,12 @@ struct Editor: View {
         video.coverFile = nil
         video.exportBitrate = nil
         return PreviewRequest(project: video, comparison: compare, profile: profile,
-                              proxies: compare || profile.hdr ? [:] : previewProxies)
+                              proxies: compare || profile.hdr || project.preferOriginalPreview == true ? [:] : previewProxies)
     }
 
     private var previewProxySources: [String] {
-        Array(Set((project.primary + project.overlays).filter { $0.kind == .video }.map(\.file))).sorted()
+        guard project.preferOriginalPreview != true else { return [] }
+        return Array(Set((project.primary + project.overlays).filter { $0.kind == .video }.map(\.file))).sorted()
     }
 
     private func preparePreviewProxies() async {
@@ -4073,6 +4115,26 @@ private struct SpeedCurveGraph: View {
 
     private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
         hypot(a.x - b.x, a.y - b.y)
+    }
+}
+
+private struct MarkerNameField: View {
+    let original: String
+    let save: (String) -> Void
+    @State private var draft: String?
+
+    var body: some View {
+        HStack {
+            TextField("Название метки", text: Binding(get: { draft ?? original }, set: { draft = $0 }))
+                .submitLabel(.done).onSubmit(commit)
+            Button("Сохранить", action: commit).disabled(draft == nil || draft == original)
+        }
+    }
+
+    private func commit() {
+        guard let draft else { return }
+        save(String(draft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)))
+        self.draft = nil
     }
 }
 

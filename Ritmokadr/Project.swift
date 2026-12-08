@@ -183,6 +183,8 @@ struct ClipMask: Codable, Equatable {
     var x = 0.0
     var y = 0.0
     var inverted = false
+    var angle: Double?
+    var blurAmount: Double?
 }
 
 enum ClipLook: String, Codable, CaseIterable {
@@ -192,6 +194,7 @@ enum ClipLook: String, Codable, CaseIterable {
 
 enum LayerBlend: String, Codable, CaseIterable {
     case normal = "Обычный", screen = "Экран", multiply = "Умножение", overlay = "Перекрытие"
+    case softLight = "Мягкий свет", darken = "Затемнение", lighten = "Осветление"
 }
 
 enum ChromaColor: String, Codable, CaseIterable {
@@ -345,6 +348,11 @@ struct Clip: Identifiable, Codable, Equatable {
     var exposure: Double?
     var contrast: Double?
     var saturation: Double?
+    var whiteTemperature: Double?
+    var tint: Double?
+    var shadows: Double?
+    var highlights: Double?
+    var preservePitch: Bool?
     var mask: ClipMask?
     var look: ClipLook?
     var lookStrength: Double?
@@ -785,6 +793,7 @@ struct Marker: Identifiable, Codable, Equatable {
     var id = UUID()
     var time: Double
     var detected = false
+    var name: String?
 }
 
 struct EditProject: Identifiable, Codable, Equatable {
@@ -807,6 +816,10 @@ struct EditProject: Identifiable, Codable, Equatable {
     var aiFastProcessing: Bool?
     var aiSelectedOnly: Bool?
     var duckMusic: Bool?
+    var duckDepth: Double?
+    var duckAttack: Double?
+    var duckRelease: Double?
+    var preferOriginalPreview: Bool?
     var subtitleLanguage: SubtitleLanguage?
     var primary: [Clip] = []
     var overlays: [Clip] = []
@@ -872,6 +885,7 @@ struct EditProject: Identifiable, Codable, Equatable {
         audioClip.position = offset(of: id) ?? source.position
         audioClip.speed = source.speed
         audioClip.speedCurve = source.speedCurve
+        audioClip.preservePitch = source.preservePitch
         audioClip.gain = source.gain > 0 ? source.gain : 1
         audioClip.fade = source.fade
         audioClip.cleanAudioFile = source.cleanAudioFile

@@ -348,6 +348,21 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                             kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation
                         ])
                     }
+                    let temperature = clip.whiteTemperature ?? 0
+                    let tint = clip.tint ?? 0
+                    if temperature != 0 || tint != 0 {
+                        image = image.applyingFilter("CITemperatureAndTint", parameters: [
+                            "inputNeutral": CIVector(x: 6500, y: 0),
+                            "inputTargetNeutral": CIVector(x: 6500 + temperature, y: tint)
+                        ])
+                    }
+                    let shadows = clip.shadows ?? 0
+                    let highlights = clip.highlights ?? 1
+                    if shadows != 0 || highlights != 1 {
+                        image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                            "inputShadowAmount": shadows, "inputHighlightAmount": highlights
+                        ])
+                    }
                     image = self.applyLook(clip, image: image, canvas: canvas)
                     if let preset = clip.colorPreset {
                         image = MaterialRenderer.color(preset, strength: clip.colorIntensity ?? 0.65, image: image)
@@ -382,6 +397,9 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     case .screen: frame = visible.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     case .multiply: frame = visible.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     case .overlay: frame = visible.applyingFilter("CIOverlayBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
+                    case .softLight: frame = visible.applyingFilter("CISoftLightBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
+                    case .darken: frame = visible.applyingFilter("CIDarkenBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
+                    case .lighten: frame = visible.applyingFilter("CILightenBlendMode", parameters: [kCIInputBackgroundImageKey: frame])
                     }
                 }
                 for effect in instruction.effects where compositionTime >= effect.start && compositionTime < effect.end {
@@ -487,13 +505,25 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         case .rectangle:
             shape = white.cropped(to: bounds).composited(over: black)
         case .split:
-            shape = white.cropped(to: CGRect(x: canvas.minX, y: center.y, width: canvas.width,
-                                             height: max(0, canvas.maxY - center.y))).composited(over: black)
+            let radius = hypot(canvas.width, canvas.height) * 2
+            shape = white.cropped(to: CGRect(x: center.x - radius, y: center.y, width: radius * 2,
+                                             height: radius)).composited(over: black)
         }
-        var matte = shape.cropped(to: canvas).clampedToExtent()
+        let radians = (mask.angle ?? 0) * .pi / 180
+        let rotation = CGAffineTransform(translationX: -center.x, y: -center.y)
+            .concatenating(CGAffineTransform(rotationAngle: radians))
+            .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+        var matte = shape.transformed(by: rotation).cropped(to: canvas).clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: mask.feather * min(canvas.width, canvas.height)])
             .cropped(to: canvas)
         if mask.inverted { matte = matte.applyingFilter("CIColorInvert") }
+        if let amount = mask.blurAmount {
+            let radius = max(0, amount) * min(canvas.width, canvas.height) * 0.045
+            let blurred = image.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+            return blurred.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: matte
+            ]).cropped(to: canvas)
+        }
         return image.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: canvas), kCIInputMaskImageKey: matte
         ]).cropped(to: canvas)
@@ -885,15 +915,18 @@ struct RenderPlan {
                let track = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
                 if try await place(input, in: track) {
                     let mix = AVMutableAudioMixInputParameters(track: track)
-                    mix.audioTimePitchAlgorithm = .spectral
+                    mix.audioTimePitchAlgorithm = clip.preservePitch == false ? .varispeed : .spectral
                     let volume = Float(clip.gain)
                     let fadeIn = min(length, clip.separatedFadeIn ?? fadeIn)
                     let fadeOut = min(length, clip.separatedFadeOut ?? fadeOut)
                     let fade = min(length / 2, clip.fade)
+                    let attack = max(0.02, project.duckAttack ?? 0.18)
+                    let release = max(0.02, project.duckRelease ?? 0.18)
+                    let depth = min(1, max(0, project.duckDepth ?? 0.7))
                     let windows = clip.kind == .audio && clip.isDialogue != true ? speech.filter {
-                        $0.1 + 0.18 > position && $0.0 - 0.18 < position + length
+                        $0.1 + release > position && $0.0 - attack < position + length
                     } : []
-                    let points = windows.flatMap { [$0.0 - 0.18, $0.0, $0.1, $0.1 + 0.18] }
+                    let points = windows.flatMap { [$0.0 - attack, $0.0, $0.1, $0.1 + release] }
                     let tail = position + length
                     let envelope = Set([position, position + fade, tail - fade, tail,
                                         position + fadeIn, tail - fadeOut]
@@ -901,8 +934,8 @@ struct RenderPlan {
                     func volumeAt(_ time: Double) -> Float {
                         let edge = fade > 0 ? max(0, min(1, min(time - position, tail - time) / fade)) : 1
                         let duck = windows.map { bounds -> Double in
-                            let distance = max(0, max(bounds.0 - time, time - bounds.1))
-                            return min(1, 0.30 + 0.70 * distance / 0.18)
+                            let phase = max(0, max((bounds.0 - time) / attack, (time - bounds.1) / release))
+                            return 1 - depth * (1 - min(1, phase))
                         }.min() ?? 1
                         let incoming = fadeIn > 0 ? min(1, max(0, (time - position) / fadeIn)) : 1
                         let outgoing = fadeOut > 0 ? min(1, max(0, (tail - time) / fadeOut)) : 1
@@ -1015,7 +1048,9 @@ struct RenderPlan {
                   clip.mask == nil, clip.chromaColor == nil, clip.isolatePerson != true,
                   clip.colorPreset == nil, clip.videoEffect == nil,
                   (clip.look ?? .original) == .original, (clip.blend ?? .normal) == .normal,
-                  (clip.exposure ?? 0) == 0, (clip.saturation ?? 1) == 1, (clip.contrast ?? 1) == 1 else { return nil }
+                  (clip.exposure ?? 0) == 0, (clip.saturation ?? 1) == 1, (clip.contrast ?? 1) == 1,
+                  (clip.whiteTemperature ?? 0) == 0, (clip.tint ?? 0) == 0,
+                  (clip.shadows ?? 0) == 0, (clip.highlights ?? 1) == 1 else { return nil }
             let oriented = CGRect(origin: .zero, size: layer.naturalSize).applying(layer.transform)
             guard oriented.width > 0, oriented.height > 0 else { return nil }
             let projectScale = min(size.width / project.canvasSize.width, size.height / project.canvasSize.height)
