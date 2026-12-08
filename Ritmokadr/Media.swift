@@ -1345,7 +1345,7 @@ enum ExportSmoke {
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
-            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: 10 fonts (Latin/Cyrillic), 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled Latin fonts with Cyrillic coverage checks, 50 text entrances, template and text treatment rendering, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
@@ -1864,10 +1864,17 @@ enum ExportSmoke {
             try require(templateText.text == "Свой текст Aa" && TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
                         "Template cannot render editable text: " + material.id)
         }
-        for material in ExpandedTitleCatalog.effects + ExpandedTitleCatalog.bubbles {
+        for material in ExpandedTitleCatalog.effects {
             templateText.titleMaterialID = material.id
             try require(TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
                         "Treatment cannot render: " + material.id)
+        }
+        templateText.titleMaterialID = nil
+        templateText.titleTemplateID = nil
+        for material in ExpandedTitleCatalog.bubbles {
+            templateText.titleBubbleID = material.id
+            try require(TitleArtwork.image(templateText, canvas: titleCanvas).cgImage != nil,
+                        "Bubble cannot render: " + material.id)
         }
         let bounds = CGRect(x: 0, y: 0, width: 144, height: 96)
         let backdrop = CIImage(color: CIColor(red: 0.13, green: 0.31, blue: 0.71)).cropped(to: bounds)
