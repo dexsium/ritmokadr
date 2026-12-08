@@ -367,6 +367,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var cleanAudioFile: String?
     var hasSourceAudio: Bool?
     var sourceAudioDetached: Bool?
+    var linkedVideoID: UUID?
     var separatedFadeIn: Double?
     var separatedFadeOut: Double?
     var isReversed: Bool?
@@ -386,21 +387,25 @@ struct Clip: Identifiable, Codable, Equatable {
             let window = speedCurve.sourceWindow
             let startTime = window?.first ?? 0
             let span = max(0.001, (window?.last ?? sourceLength) - startTime)
-            var times = [sourceStart]
+            var times = [0.0]
             for (left, right) in zip(knots, knots.dropFirst()) {
                 let interval = (right.time - left.time) / 6
                 for step in 0..<6 {
                     let fraction = left.time + interval * Double(step)
                     let cut = startTime + span * fraction
-                    if cut > sourceStart + 0.000001 && cut < sourceEnd - 0.000001 { times.append(cut) }
+                    if cut > 0.000001 && cut < sourceLength - 0.000001 { times.append(cut) }
                 }
             }
             let windowEnd = startTime + span
-            if windowEnd > sourceStart + 0.000001 && windowEnd < sourceEnd - 0.000001 { times.append(windowEnd) }
-            times.append(sourceEnd)
-            return zip(times, times.dropFirst()).map { start, end in
+            if windowEnd > 0.000001 && windowEnd < sourceLength - 0.000001 { times.append(windowEnd) }
+            times.append(sourceLength)
+            return zip(times, times.dropFirst()).compactMap { start, end in
+                let visibleStart = max(sourceStart, start)
+                let visibleEnd = min(sourceEnd, end)
+                guard visibleEnd > visibleStart + 0.000001 else { return nil }
                 let fraction = ((start + end) / 2 - startTime) / span
-                return SpeedSegment(start: start, end: end, rate: max(0.125, min(8, speed * speedCurve.multiplier(at: fraction))))
+                let rate = max(0.125, min(8, speed * speedCurve.multiplier(at: fraction)))
+                return SpeedSegment(start: visibleStart, end: visibleEnd, rate: rate)
             }
         }
         let count = 16
@@ -891,6 +896,7 @@ struct EditProject: Identifiable, Codable, Equatable {
         audioClip.cleanAudioFile = source.cleanAudioFile
         audioClip.hasSourceAudio = true
         audioClip.isDialogue = true
+        audioClip.linkedVideoID = id
         if let index {
             audioClip.separatedFadeIn = crossfade(after: index - 1)
             audioClip.separatedFadeOut = crossfade(after: index)
@@ -943,6 +949,7 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     func titleSource(_ id: UUID) -> (clip: Clip, offset: Double)? {
         if let clip = primary.first(where: { $0.id == id }), let offset = offset(of: id) { return (clip, offset) }
+        if let clip = overlays.first(where: { $0.id == id }) { return (clip, clip.position) }
         if let clip = audio.first(where: { $0.id == id }) { return (clip, clip.position) }
         return nil
     }
@@ -1065,6 +1072,235 @@ struct EditProject: Identifiable, Codable, Equatable {
                 captions.append(remainder)
             }
         }
+    }
+}
+
+enum RippleTrack: String, CaseIterable, Identifiable {
+    case video = "Видео", overlay = "Наложения", audio = "Звук"
+    var id: Self { self }
+}
+
+struct RippleDeletion {
+    let result: EditProject
+    let affected: [String]
+}
+
+struct ProjectHistory {
+    private(set) var undo: [EditProject] = []
+    private(set) var redo: [EditProject] = []
+
+    mutating func record(_ previous: EditProject) {
+        undo.append(previous)
+        if undo.count > 70 { undo.removeFirst() }
+        redo.removeAll()
+    }
+
+    mutating func stepBack(from current: EditProject, save: (EditProject) -> Bool) -> EditProject? {
+        guard let previous = undo.last, save(previous) else { return nil }
+        undo.removeLast()
+        redo.append(current)
+        return previous
+    }
+
+    mutating func stepForward(from current: EditProject, save: (EditProject) -> Bool) -> EditProject? {
+        guard let next = redo.last, save(next) else { return nil }
+        redo.removeLast()
+        undo.append(current)
+        return next
+    }
+}
+
+extension EditProject {
+    private struct RipplePiece {
+        var clip: Clip
+        let start: Double
+        let end: Double
+    }
+
+    func rippleDeleting(_ range: Range<Double>, track: RippleTrack?) throws -> RippleDeletion {
+        let start = range.lowerBound
+        let end = range.upperBound
+        let epsilon = 0.00001
+        guard start.isFinite, end.isFinite, start >= 0, end <= timelineDuration + epsilon,
+              end - start >= min(frameStep, timelineDuration) - epsilon, end > start else {
+            throw EditError.message("Укажите диапазон длиной хотя бы в один кадр.")
+        }
+        func mapped(_ time: Double) -> Double { time <= start ? time : max(start, time - (end - start)) }
+        func pieces(from left: Double, to right: Double) -> [(Double, Double)] {
+            [(left, min(right, start)), (max(left, end), right)].filter { $0.1 - $0.0 > epsilon }
+        }
+        func cut(_ clip: Clip, at offset: Double, affected: Bool) -> [RipplePiece] {
+            let tail = offset + clip.length
+            guard affected, tail > start else { return [RipplePiece(clip: clip, start: offset, end: tail)] }
+            return pieces(from: offset, to: tail).enumerated().map { index, span in
+                var part = clip
+                if index > 0 { part.id = UUID() }
+                part.sourceStart = clip.sourceTime(at: span.0 - offset)
+                part.sourceEnd = clip.sourceTime(at: span.1 - offset)
+                part.position = mapped(span.0)
+                if span.0 > offset + epsilon { part.separatedFadeIn = nil }
+                if span.1 < tail - epsilon { part.separatedFadeOut = nil }
+                return RipplePiece(clip: part, start: mapped(span.0), end: mapped(span.1))
+            }
+        }
+
+        let video = primary.map { ($0, offset(of: $0.id) ?? 0, RippleTrack.video) }
+        let visual = video + overlays.map { ($0, $0.position, RippleTrack.overlay) }
+        var result = self
+        var fragments: [UUID: [RipplePiece]] = [:]
+        var primaryPieces: [RipplePiece] = []
+        var overlayPieces: [RipplePiece] = []
+        for (clip, offset, lane) in visual {
+            let surviving = cut(clip, at: offset, affected: track == nil || track == lane)
+            fragments[clip.id] = surviving
+            if lane == .video { primaryPieces.append(contentsOf: surviving) }
+            else { overlayPieces.append(contentsOf: surviving) }
+        }
+        if track == nil || track == .video {
+            for i in primaryPieces.indices {
+                let part = primaryPieces[i]
+                let next = i + 1 < primaryPieces.count ? primaryPieces[i + 1] : nil
+                let overlap = next.map { part.end - $0.start } ?? 0
+                if let next, overlap > min(part.clip.length, next.clip.length) / 2 + epsilon {
+                    throw EditError.message("Разрез попадает в переход, который после удаления не помещается между клипами. Измените границу диапазона или сократите переход.")
+                }
+                let expectedEnd = part.start + part.clip.length
+                guard abs(expectedEnd - part.end) < frameStep, overlap >= -epsilon else {
+                    throw EditError.message("Этот диапазон пересекает несовместимое изменение скорости или переход. Перенесите границу разреза.")
+                }
+                primaryPieces[i].clip.transition = overlap > epsilon ? overlap : nil
+                if overlap <= epsilon {
+                    primaryPieces[i].clip.transitionMaterial = nil
+                    primaryPieces[i].clip.transitionDirection = nil
+                }
+            }
+            result.primary = primaryPieces.map(\.clip)
+        }
+        result.overlays = overlayPieces.map(\.clip)
+
+        var sounds: [Clip] = []
+        for clip in audio {
+            let candidates = visual.filter { candidate in
+                if let link = clip.linkedVideoID { return candidate.0.id == link }
+                return clip.isDialogue == true && clip.name.hasPrefix("Звук · ") &&
+                    candidate.0.sourceAudioDetached == true && candidate.0.file == clip.file
+            }
+            let matching = candidates.filter { abs($0.1 - clip.position) < frameStep }
+            let linked = candidates.count == 1 ? candidates.first : (matching.count == 1 ? matching.first : nil)
+            if track != nil && linked == nil && candidates.count > 1 && clip.position + clip.length > start &&
+                (track == .audio || candidates.contains { $0.2 == track }) {
+                throw EditError.message("У отделённого звука несколько возможных исходных клипов. Для синхронного удаления выберите весь проект.")
+            }
+            if track == .audio, linked != nil, clip.position + clip.length > start {
+                throw EditError.message("Удаление только на звуковой дорожке сдвинет звук отдельно от связанного видео. Выберите весь проект.")
+            }
+            let affected = track == nil || track == .audio || linked.map { $0.2 == track } == true
+            var surviving = cut(clip, at: clip.position, affected: affected)
+            if affected, let linked {
+                let targets = fragments[linked.0.id] ?? []
+                for i in surviving.indices {
+                    let sound = surviving[i]
+                    func overlap(_ video: RipplePiece) -> Double {
+                        min(sound.end, video.end) - max(sound.start, video.start)
+                    }
+                    surviving[i].clip.linkedVideoID = targets.filter { overlap($0) > epsilon }
+                        .max { overlap($0) < overlap($1) }?.clip.id
+                }
+            }
+            fragments[clip.id] = surviving
+            sounds.append(contentsOf: surviving.map(\.clip))
+        }
+        result.audio = sounds
+
+        result.captions = captions.flatMap { caption -> [Caption] in
+            if let placement = caption.placement {
+                guard track == nil else { return [caption] }
+                return pieces(from: placement.start, to: placement.end).enumerated().map { index, span in
+                    var part = caption
+                    if index > 0 { part.id = UUID() }
+                    part.start = caption.start + span.0 - placement.start
+                    part.end = part.start + span.1 - span.0
+                    part.placement = TitlePlacement(start: mapped(span.0), end: mapped(span.1))
+                    return part
+                }
+            }
+            guard let surviving = fragments[caption.clipID] else { return [caption] }
+            if surviving.count == 1, let fragment = surviving.first,
+               let source = titleSource(caption.clipID)?.clip,
+               fragment.clip.sourceStart == source.sourceStart, fragment.clip.sourceEnd == source.sourceEnd {
+                return [caption]
+            }
+            return surviving.compactMap { fragment in
+                let first = max(caption.start, fragment.clip.sourceStart)
+                let last = min(caption.end, fragment.clip.sourceEnd)
+                guard last - first > epsilon else { return nil }
+                var part = caption
+                if fragment.clip.id != caption.clipID { part.id = UUID() }
+                part.clipID = fragment.clip.id
+                part.start = first
+                part.end = last
+                return part
+            }
+        }
+        if track == nil {
+            result.markers = markers.filter { !range.contains($0.time) }.map {
+                var marker = $0
+                marker.time = mapped(marker.time)
+                return marker
+            }
+            result.timelineEffects = timelineEffects?.flatMap { effect in
+                pieces(from: effect.start, to: effect.end).enumerated().map { index, span in
+                    var part = effect
+                    if index > 0 { part.id = UUID() }
+                    part.start = mapped(span.0)
+                    part.end = mapped(span.1)
+                    if let keys = effect.keys, !keys.isEmpty {
+                        part.keys = keys.filter { $0.time > span.0 && $0.time < span.1 }.map {
+                            var key = $0
+                            key.time = mapped(key.time)
+                            return key
+                        }
+                        part.keys?.insert(EffectIntensityKey(time: part.start, intensity: effect.strength(at: span.0)), at: 0)
+                        part.keys?.append(EffectIntensityKey(time: part.end, intensity: effect.strength(at: span.1)))
+                    }
+                    return part
+                }
+            }
+        }
+        if let aiSelectedClips {
+            result.aiSelectedClips = aiSelectedClips.flatMap { id in fragments[id]?.map { $0.clip.id } ?? [id] }
+        }
+        var affected: [String] = []
+        func note<T: Identifiable & Equatable>(_ old: [T], _ new: [T], _ title: String) {
+            let records = Dictionary(uniqueKeysWithValues: new.map { ($0.id, $0) })
+            let count = old.filter { records[$0.id] != $0 }.count
+            if count > 0 { affected.append("\(title) · \(count)") }
+        }
+        for clip in primary + overlays + audio {
+            let parts = fragments[clip.id] ?? []
+            let oldStart = offset(of: clip.id) ?? clip.position
+            let moved = parts.first.map { abs($0.start - oldStart) > epsilon } ?? false
+            let trimmed = parts.first.map { $0.clip.sourceStart != clip.sourceStart || $0.clip.sourceEnd != clip.sourceEnd } ?? false
+            let action = parts.isEmpty ? "Удаление" : parts.count > 1 ? "Разрез и сдвиг" : trimmed ? "Обрезка" : "Сдвиг"
+            if parts.count != 1 || moved || trimmed {
+                let lane = clip.kind == .audio ? "Звук" : offset(of: clip.id) == nil ? "Наложение" : "Видео"
+                affected.append("\(lane) · \(clip.name) · \(action)")
+            }
+        }
+        let changedTitles = captions.filter { caption in
+            guard let updated = result.captions.first(where: { $0.id == caption.id }) else { return true }
+            return updated != caption || titleRange(caption) != result.titleRange(updated)
+        }.count
+        if changedTitles > 0 { affected.append("Текст и субтитры · \(changedTitles)") }
+        note(markers, result.markers, "Метки")
+        note(timelineEffects ?? [], result.timelineEffects ?? [], "Эффекты")
+        if result.primary != primary {
+            let changed = primary.filter { (offset(of: $0.id) ?? 0) != (result.offset(of: $0.id) ?? 0) }.count
+            if changed > 0 { affected.append("Сдвиг на основной дорожке · \(changed)") }
+        } else if let track, (track == .overlay ? result.overlays == overlays : track == .audio ? result.audio == audio : true) {
+            throw EditError.message("В указанном диапазоне на выбранной дорожке нет материала для удаления или сдвига.")
+        }
+        return RippleDeletion(result: result, affected: affected)
     }
 }
 

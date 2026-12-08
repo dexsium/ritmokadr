@@ -478,8 +478,8 @@ struct Editor: View {
     @State private var selected: UUID?
     @State private var selectedCaption: UUID?
     @State private var selectedMarker: UUID?
-    @State private var undo: [EditProject] = []
-    @State private var redo: [EditProject] = []
+    @State private var history = ProjectHistory()
+    @State private var rippleRequest: RippleRequest?
     @State private var photos: [PhotosPickerItem] = []
     @State private var selectingPhotos = false
     @State private var fileImport: FileImportRequest?
@@ -609,6 +609,17 @@ struct Editor: View {
         editorContent
         .sheet(isPresented: $showingExport) {
             exportSheet
+        }
+        .sheet(item: $rippleRequest) { request in
+            RippleDeletionPanel(project: project, request: request) { deletion, start in
+                player.pause()
+                edit { $0 = deletion.result }
+                selected = nil
+                selectedCaption = nil
+                selectedMarker = nil
+                seek(start)
+                rippleRequest = nil
+            }
         }
         .sheet(isPresented: $showingExportSettings) {
             exportSettings
@@ -841,6 +852,8 @@ struct Editor: View {
             if let active, active.kind != .audio {
                 textAction(active.kind == .video ? "Удалить видео" : "Удалить фото", icon: "trash") { delete(active.id) }
             }
+            textAction("Закрыть зазор", icon: "scissors") { openRippleDeletion() }
+                .disabled(project.timelineDuration <= 0)
             inspectorAction("Обрезка", icon: "arrow.left.and.right", tool: tool, mode: .trim)
             textAction("Скорость", icon: "speedometer") {
                 if let active, active.kind == .video { openSpeedStudio(active) }
@@ -860,6 +873,7 @@ struct Editor: View {
             inspectorAction("Звук клипа", icon: "waveform", tool: tool)
             if let active, active.kind == .audio {
                 textAction("Удалить звук", icon: "trash") { delete(active.id) }
+                textAction("Закрыть зазор", icon: "scissors") { openRippleDeletion() }
                 textAction("Найти биты", icon: "metronome") { detectBeats(active) }.disabled(busy != nil)
             }
         case .effects:
@@ -2181,8 +2195,8 @@ struct Editor: View {
             }
             Button { stepFrame(-1) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
             Button { stepFrame(1) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
-            Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty).accessibilityLabel("Отменить")
-            Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty).accessibilityLabel("Повторить")
+            Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(history.undo.isEmpty).accessibilityLabel("Отменить")
+            Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(history.redo.isEmpty).accessibilityLabel("Повторить")
             }
         }.frame(height: 32)
     }
@@ -3502,9 +3516,7 @@ struct Editor: View {
         guard library.save(update) else { return }
         if update.captions != project.captions { subtitleExport = nil }
         storedCursor = time
-        undo.append(project)
-        if undo.count > 70 { undo.removeFirst() }
-        redo.removeAll()
+        history.record(project)
         project = update
     }
 
@@ -3516,19 +3528,17 @@ struct Editor: View {
     }
 
     private func undoEdit() {
-        guard let last = undo.last, library.save(last) else { return }
-        undo.removeLast()
-        redo.append(project)
+        guard let last = history.stepBack(from: project, save: library.save) else { return }
         project = last
         profile = last.exportProfile ?? .compatible
+        seek(last.resumeTime ?? time)
     }
 
     private func redoEdit() {
-        guard let last = redo.last, library.save(last) else { return }
-        redo.removeLast()
-        undo.append(project)
+        guard let last = history.stepForward(from: project, save: library.save) else { return }
         project = last
         profile = last.exportProfile ?? .compatible
+        seek(last.resumeTime ?? time)
     }
 
     private func set<T>(_ id: UUID, _ key: WritableKeyPath<Clip, T>, _ value: T) {
@@ -3690,6 +3700,20 @@ struct Editor: View {
         edit { $0.removeClip(id) }
         selected = nil
         if time > project.timelineDuration { seek(project.timelineDuration) }
+    }
+
+    private func openRippleDeletion() {
+        player.pause()
+        let duration = project.timelineDuration
+        guard duration > 0 else { return }
+        let track: RippleTrack? = active.map { clip in
+            if clip.kind == .audio { return .audio }
+            return project.offset(of: clip.id) == nil ? .overlay : .video
+        }
+        let start = active.map { project.offset(of: $0.id) ?? $0.position }
+            ?? max(0, min(time, duration - min(1, duration)))
+        let end = min(duration, start + (active?.length ?? 1))
+        rippleRequest = RippleRequest(track: track, start: start, end: end)
     }
 
     private func setCanvas(_ format: Canvas) {
@@ -4115,6 +4139,83 @@ private struct SpeedCurveGraph: View {
 
     private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
         hypot(a.x - b.x, a.y - b.y)
+    }
+}
+
+private struct RippleRequest: Identifiable {
+    let id = UUID()
+    let track: RippleTrack?
+    let start: Double
+    let end: Double
+}
+
+private struct RippleDeletionPanel: View {
+    let project: EditProject
+    let request: RippleRequest
+    let commit: (RippleDeletion, Double) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var trackOnly = true
+    @State private var start: Double
+    @State private var end: Double
+
+    init(project: EditProject, request: RippleRequest, commit: @escaping (RippleDeletion, Double) -> Void) {
+        self.project = project
+        self.request = request
+        self.commit = commit
+        _start = State(initialValue: request.start)
+        _end = State(initialValue: request.end)
+        _trackOnly = State(initialValue: request.track != nil)
+    }
+
+    var body: some View {
+        let proposal = Result {
+            guard start.isFinite, end.isFinite, end > start else {
+                throw EditError.message("Конец диапазона должен быть позже начала.")
+            }
+            return try project.rippleDeleting(start..<end, track: trackOnly ? request.track : nil)
+        }
+        NavigationStack {
+            Form {
+                if let track = request.track {
+                    Picker("Область удаления", selection: $trackOnly) {
+                        Text(track.rawValue).tag(true)
+                        Text("Весь проект").tag(false)
+                    }.pickerStyle(.segmented)
+                }
+                Section("Диапазон, секунды") {
+                    LabeledContent("Начало") {
+                        TextField("Начало", value: $start, format: .number)
+                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("Конец") {
+                        TextField("Конец", value: $end, format: .number)
+                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                    if start.isFinite && end.isFinite && end >= start {
+                        Text("Будет убрано \((end - start).formatted(.number.precision(.fractionLength(3)))) с")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Section("Изменения на таймлайне") {
+                    switch proposal {
+                    case .success(let deletion):
+                        ForEach(Array(deletion.affected.enumerated()), id: \.offset) { _, summary in Text(summary) }
+                    case .failure(let issue):
+                        Text(issue.localizedDescription).foregroundStyle(.orange)
+                    }
+                }
+            }
+            .navigationTitle("Удалить и закрыть зазор")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Удалить", role: .destructive) {
+                        if case .success(let deletion) = proposal { commit(deletion, start) }
+                    }.disabled((try? proposal.get()) == nil)
+                }
+            }
+        }
     }
 }
 

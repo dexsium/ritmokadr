@@ -1188,6 +1188,7 @@ enum ExportSmoke {
             try require(abs(keyed.motion(at: duration / 2).x - 0.125) < 0.001 && keyed.motion(at: duration).zoom == 2,
                         "A keyframe curve did not affect interpolation or moved its endpoint")
             try verifyMotionCurves(using: clip)
+            try verifyRippleDeletion()
             var customSpeed = SpeedCurve.ramp
             customSpeed.middlePosition = 0.3
             try require(abs(customSpeed.multiplier(at: 0.3) - customSpeed.middle) < 0.001 &&
@@ -1439,6 +1440,54 @@ enum ExportSmoke {
         let size = try await track.load(.naturalSize)
         try require(size == CGSize(width: 2560, height: 1440) && project.requestedModel(for: clip) == .esr2,
                     "2K export changed the output dimensions or the saved AI choice")
+    }
+
+    private static func verifyRippleDeletion() throws {
+        var project = EditProject()
+        let first = Clip(file: "first.mov", name: "Первое видео", kind: .video, sourceLength: 4, sourceEnd: 4)
+        let second = Clip(file: "second.mov", name: "Второе видео", kind: .video, sourceLength: 4, sourceEnd: 4)
+        project.addImportedVisual(first, overlay: false)
+        project.addImportedVisual(second, overlay: false)
+        guard let voiceID = project.detachSourceAudio(of: first.id), project.detachSourceAudio(of: second.id) != nil else {
+            throw EditError.message("Ripple fixture could not link the voice clips")
+        }
+        var music = Clip(file: "music.m4a", name: "Музыка", kind: .audio, sourceLength: 8, sourceEnd: 8)
+        music.position = 0
+        project.audio.append(music)
+        let linked = Caption(clipID: voiceID, text: "Связанная речь", start: 0.5, end: 3.5)
+        var free = Caption(clipID: first.id, text: "Текст проекта", start: 0, end: 4)
+        free.placement = TitlePlacement(start: 0.5, end: 4.5)
+        project.captions = [linked, free]
+        project.markers = [Marker(time: 1.5), Marker(time: 4)]
+        let lane = try project.rippleDeleting(1..<2, track: .video).result
+        let whole = try project.rippleDeleting(1..<2, track: nil).result
+        try require(lane.duration == 7 && lane.audio.contains(music) && lane.captions.contains(free),
+                    "Track-only ripple touched independent music or timeline text")
+        try require(whole.duration == 7 && whole.timelineDuration == 7 && whole.markers.map(\.time) == [3],
+                    "Project ripple did not close the gap on every track")
+        for updated in [lane, whole] {
+            let video = updated.primary[1]
+            guard let sound = updated.audio.first(where: { $0.linkedVideoID == video.id }),
+                  let subtitle = updated.captions.first(where: { $0.clipID == sound.id }),
+                  let timing = updated.titleRange(subtitle) else {
+                throw EditError.message("Ripple lost the split voice or its subtitle")
+            }
+            try require(sound.position == updated.offset(of: video.id) && sound.sourceStart == video.sourceStart
+                        && timing == 1...2.5,
+                        "Ripple changed synchronization of picture, separated voice or subtitle")
+        }
+        do {
+            _ = try project.rippleDeleting(1..<2, track: .audio)
+            throw EditError.message("The audio-only conflict was not rejected")
+        } catch {
+            try require(error.localizedDescription.contains("связанного видео"), "Unexpected audio-only ripple result")
+        }
+        var history = ProjectHistory()
+        history.record(project)
+        let undone = history.stepBack(from: whole, save: { _ in true })
+        let redone = history.stepForward(from: project, save: { _ in true })
+        try require(undone == project && redone == whole && history.undo.count == 1 && history.redo.isEmpty,
+                    "Ripple did not undo and redo as a single transaction")
     }
 
     private static func verifyMotionCurves(using original: Clip) throws {
