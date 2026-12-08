@@ -1879,6 +1879,16 @@ enum ExportSmoke {
                         short.allSatisfy { $0.opacity.isFinite && $0.scale > 0 },
                         "Entrance, exit and loop conflict on a short title: " + material.id)
         }
+        var legacyTitle = Caption(clipID: source.id, text: "Старый титр", start: 0, end: 1)
+        legacyTitle.titleAnimation = .rise
+        let oldEntrance = legacyTitle.appearance(elapsed: 0.14, duration: 1)
+        legacyTitle.titleExitID = TitleMotionPreset.exits[0].id
+        let currentEntrance = legacyTitle.appearance(elapsed: 0.14, duration: 1)
+        try require(currentEntrance.opacity == oldEntrance.opacity && currentEntrance.offset == oldEntrance.offset,
+                    "Changing the exit replaced the entrance of a title from an older project")
+        legacyTitle.titleEntranceID = ""
+        try require(legacyTitle.appearance(elapsed: 0, duration: 1).opacity == 1,
+                    "Removing the entrance did not clear the legacy phase")
         var templateText = Caption(clipID: source.id, text: "Свой текст Aa", start: 0, end: 1)
         templateText.titleSecondaryText = "Дополнительная строка"
         let titleCanvas = CGSize(width: 360, height: 240)

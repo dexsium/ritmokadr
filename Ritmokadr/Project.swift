@@ -719,11 +719,17 @@ struct Caption: Identifiable, Codable, Equatable {
         let enter = max(0.01, min(duration / 2, titleEntranceDuration ?? 0.42))
         let exit = max(0.01, min(duration / 2, titleExitDuration ?? 0.32))
         var result = TextMotion()
+        let legacy = titleAnimation ?? .none
+        let legacyLength = max(0.01, min(0.32, duration / 2))
         if let preset = TitleMotionPreset.entrance.first(where: { $0.id == entrance }) {
             result.combine(preset.motion(elapsed / enter))
+        } else if entrance == nil {
+            result.combine(legacy.motion(progress: elapsed / legacyLength))
         }
         if let preset = TitleMotionPreset.exits.first(where: { $0.id == titleExitID }) {
             result.combine(preset.motion((duration - elapsed) / exit))
+        } else if titleExitID == nil {
+            result.combine(legacy.motion(progress: (duration - elapsed) / legacyLength))
         }
         if let preset = TitleMotionPreset.loops.first(where: { $0.id == titleLoopID }) {
             result.combine(preset.loop(elapsed * (titleLoopTempo ?? 1)))
@@ -787,12 +793,17 @@ enum CaptionAnimation: String, Codable, CaseIterable {
     func appearance(elapsed: Double, duration: Double) -> (opacity: Double, offset: Double, scale: Double) {
         let progress = min(1, max(0, elapsed / max(0.01, min(0.32, duration / 2))))
         let exit = min(1, max(0, (duration - elapsed) / max(0.01, min(0.32, duration / 2))))
-        let eased = 1 - pow(1 - min(progress, exit), 3)
+        let value = motion(progress: min(progress, exit))
+        return (value.opacity, value.offset, value.scale)
+    }
+
+    func motion(progress: Double) -> TextMotion {
+        let eased = 1 - pow(1 - min(1, max(0, progress)), 3)
         switch self {
-        case .none: return (1, 0, 1)
-        case .fade: return (eased, 0, 1)
-        case .rise: return (eased, -(1 - eased) * 0.045, 1)
-        case .pop: return (eased, 0, 0.78 + 0.22 * eased)
+        case .none: return TextMotion()
+        case .fade: return TextMotion(opacity: eased)
+        case .rise: return TextMotion(opacity: eased, offset: -(1 - eased) * 0.045)
+        case .pop: return TextMotion(opacity: eased, scale: 0.78 + 0.22 * eased)
         }
     }
 }
