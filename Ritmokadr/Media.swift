@@ -1510,12 +1510,15 @@ enum ExportSmoke {
         clip.sourceEnd = 0.45
         clip.setMotionKey(MotionKey(sourceTime: 0, x: -0.25, y: 0, zoom: 0.45, opacity: 1), at: 0)
         clip.setMotionKey(MotionKey(sourceTime: 0.4, x: 0.25, y: 0, zoom: 0.45, opacity: 1), at: 0.4)
+        guard let keys = clip.motion, keys.count == 2 else { throw EditError.message("Animated clip keys missing") }
+        clip.setMotionCurve(.inOutSine, left: keys[0].id, right: keys[1].id, property: .position)
         var project = EditProject()
         project.canvas = .landscape
         project.primary = [clip]
         let restored = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
         guard let animated = restored.primary.first else { throw EditError.message("Animated clip missing") }
-        try require(animated.motion?.count == 2 && abs(animated.motion(at: 0.1).x + 0.171875) < 0.001,
+        let expectedX = -0.25 + 0.5 * MotionCurve.inOutSine.progress(0.25)
+        try require(animated.motion?.count == 2 && abs(animated.motion(at: 0.1).x - expectedX) < 0.001,
                     "Keyframes did not preserve the ease between the saved positions")
         let plan = try await RenderPlan.make(restored, media: folder, profile: .compact)
         let file = folder.appendingPathComponent("animated-keyframes.mp4")
