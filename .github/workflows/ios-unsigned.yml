@@ -6,11 +6,12 @@ on:
       runner:
         description: macOS runner for the unsigned build
         type: choice
-        options: [xcode-27, macos-26, macos-15]
+        options: [xcode-27, macos-26, macos-15, macos-15-intel]
         default: xcode-27
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   unsigned:
@@ -22,7 +23,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Select Xcode 26 on macOS 15
-        if: inputs.runner == 'macos-15'
+        if: startsWith(inputs.runner, 'macos-15')
         run: |
           set -euo pipefail
           xcode="$(python - <<'PY'
@@ -33,6 +34,7 @@ jobs:
           )"
           sudo xcode-select --switch "$xcode/Contents/Developer"
       - name: Convert and bundle local Real-ESRGAN models
+        if: inputs.runner != 'macos-15-intel'
         env:
           RITMOKADR_VERIFY_VIDEO_MODEL: ${{ inputs.runner == 'xcode-27' && 'predict' || 'metadata' }}
         run: bash scripts/prepare_models.sh
@@ -42,6 +44,25 @@ jobs:
           xcodebuild -project Ritmokadr.xcodeproj -scheme Ritmokadr -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/derived" \
             "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - uses: actions/download-artifact@v4
+        if: inputs.runner == 'macos-15-intel'
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48314678136
+          name: Ritmokadr-unsigned
+          path: ${{ runner.temp }}/reference-ipa
+      - name: Restore compiled models from the verified reference build
+        if: inputs.runner == 'macos-15-intel'
+        run: |
+          set -euo pipefail
+          source="$RUNNER_TEMP/reference-ipa"
+          app="$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/Ritmokadr.app"
+          ditto -x -k "$source/Ritmokadr-unsigned.ipa" "$source"
+          reference="$source/Payload/Ritmokadr.app"
+          for model in RealESRGAN_x2plus realesr_general_x4v3 PiperSR_2x PiperSR_2x_video_720p; do
+            ditto "$reference/$model.mlmodelc" "$app/$model.mlmodelc"
+          done
+          cp "$reference/ModelNotice.txt" "$app/ModelNotice.txt"
       - name: Package IPA
         run: |
           set -euo pipefail
