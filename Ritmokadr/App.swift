@@ -508,6 +508,7 @@ struct Editor: View {
     @State private var time = 0.0
     @State private var observer: Any?
     @State private var preparedPreview: PreparedPreview?
+    @State private var renderedPreviewURL: URL?
     @State private var previewProxies: [String: URL] = [:]
     @State private var heldClipProjection: ClipPreviewProjection?
     @State private var selected: UUID?
@@ -812,6 +813,11 @@ struct Editor: View {
             persistCursor()
             if let observer { player.removeTimeObserver(observer); self.observer = nil }
             preparedPreview = nil
+            if let renderedPreviewURL {
+                player.replaceCurrentItem(with: nil)
+                try? FileManager.default.removeItem(at: renderedPreviewURL)
+                self.renderedPreviewURL = nil
+            }
             heldClipProjection = nil
         }
         .alert("Ритмокадр", isPresented: Binding(get: { error != nil && !showingExport }, set: { if !$0 { error = nil } })) {
@@ -1451,7 +1457,12 @@ struct Editor: View {
         openTransition(0)
         await pause()
         chooseTransition(.wipe)
-        await pause(3200)
+        for _ in 0..<100 {
+            if player.rate > 0, player.currentTime().seconds > 1.65 { break }
+            await pause(150)
+        }
+        guard player.rate > 0, player.currentTime().seconds > 1.65 else { return }
+        await pause(1800)
         if let draft = materialDraft { edit { draft.apply(to: &$0) } }
         closeMaterial()
         await pause()
@@ -3799,6 +3810,42 @@ struct Editor: View {
         }
     }
 
+    private func makeRenderedPreview(_ request: PreviewRequest) async throws -> AVPlayerItem {
+        let url = URL.temporaryDirectory.appendingPathComponent("editor-preview-\(UUID().uuidString).mp4")
+        var installed = false
+        defer { if !installed { try? FileManager.default.removeItem(at: url) } }
+        let profile: OutputProfile = request.profile.hdr ? .hdHDR :
+            request.comparison ? request.profile : .compact
+        let plan = try await RenderPlan.make(request.project, media: library.media, comparison: request.comparison,
+                                             profile: profile, preview: true, interactiveTitles: true,
+                                             previewProxies: request.proxies)
+        try await Exporter.write(plan, to: url) { _ in }
+        guard !Task.isCancelled, request == previewRequest else { throw CancellationError() }
+        let item = AVPlayerItem(url: url)
+        replacePreviewItem(item, renderedAt: url)
+        installed = true
+        return item
+    }
+
+    private func replacePreviewItem(_ item: AVPlayerItem, renderedAt url: URL? = nil) {
+        let previous = renderedPreviewURL
+        player.pause()
+        if observer == nil { observePlayback(player) }
+        player.replaceCurrentItem(with: item)
+        renderedPreviewURL = url
+        if let previous { try? FileManager.default.removeItem(at: previous) }
+    }
+
+    private func waitForPreviewItem(_ item: AVPlayerItem) async throws -> Bool {
+        for _ in 0..<20 {
+            try Task.checkCancellation()
+            if item.status == .readyToPlay { return true }
+            if item.status == .failed { return false }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return item.status == .readyToPlay
+    }
+
     private func refresh(_ request: PreviewRequest) async {
         if speedStudio?.editingGraph == true || sourceSlip != nil {
             try? await Task.sleep(for: .milliseconds(90))
@@ -3826,18 +3873,32 @@ struct Editor: View {
             let frame = plan.video.frameDuration.seconds
             let requestedTime = time
             let position = min(requestedTime, max(0, request.project.timelineDuration - frame))
-            if player.currentItem == nil || materialDraft.map({ draft in
-                if case .cut = draft.target { return true }
-                return false
-            }) == true {
-                // Start decoding through the visible layer before waiting for the seek.
-                player.pause()
-                if observer == nil { observePlayback(player) }
-                player.replaceCurrentItem(with: plan.playerItem())
-                let reached = await player.seek(to: timelineTime(position), toleranceBefore: .zero, toleranceAfter: .zero)
-                if reached && !Task.isCancelled && request == previewRequest && cutAutoplay {
+            let shortVisual = !audioOnly && request.project.timelineDuration <= 12
+            let cutPanel: Bool
+            if let draft = materialDraft, case .cut = draft.target { cutPanel = true }
+            else { cutPanel = false }
+            if player.currentItem == nil || cutPanel || renderedPreviewURL != nil {
+                let item = plan.playerItem()
+                #if targetEnvironment(simulator)
+                let renderFirst = shortVisual && !request.comparison
+                #else
+                let renderFirst = false
+                #endif
+                if renderFirst {
+                    _ = try await makeRenderedPreview(request)
+                } else {
+                    replacePreviewItem(item)
+                    if shortVisual, try await waitForPreviewItem(item) == false {
+                        _ = try await makeRenderedPreview(request)
+                    }
+                }
+                guard !Task.isCancelled, request == previewRequest else { return }
+                let latestPosition = min(time, max(0, request.project.timelineDuration - frame))
+                if cutAutoplay {
                     curveLoopSeeking = false
                     playCurveInterval(restart: true)
+                } else {
+                    player.seek(to: timelineTime(latestPosition), toleranceBefore: .zero, toleranceAfter: .zero)
                 }
                 return
             }

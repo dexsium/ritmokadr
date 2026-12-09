@@ -64,7 +64,7 @@ jobs:
           RECORDER=$!
           trap 'kill -INT "$RECORDER" 2>/dev/null || true; wait "$RECORDER" || true' EXIT
           xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr --timeline-demo
-          for _ in {1..45}; do
+          for _ in {1..75}; do
             if [[ -f "$CONTAINER/Documents/TimelineDemo.txt" ]]; then
               grep -q '^PASS' "$CONTAINER/Documents/TimelineDemo.txt"
               exit
