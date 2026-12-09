@@ -1421,7 +1421,7 @@ struct Editor: View {
         func pause(_ milliseconds: Int = 1100) async {
             try? await Task.sleep(for: .milliseconds(milliseconds))
         }
-        for _ in 0..<20 {
+        for _ in 0..<80 {
             if player.currentItem?.status == .readyToPlay { break }
             await pause(250)
         }
@@ -3823,17 +3823,30 @@ struct Editor: View {
                                                  preview: true, interactiveTitles: true)
             }
             guard !Task.isCancelled, request == previewRequest else { return }
-            let candidate = AVPlayer(playerItem: plan.playerItem())
             let frame = plan.video.frameDuration.seconds
             let requestedTime = time
             let position = min(requestedTime, max(0, request.project.timelineDuration - frame))
+            if player.currentItem == nil || materialDraft.map({ draft in
+                if case .cut = draft.target { return true }
+                return false
+            }) == true {
+                // Start decoding through the visible layer before waiting for the seek.
+                player.pause()
+                if observer == nil { observePlayback(player) }
+                player.replaceCurrentItem(with: plan.playerItem())
+                let reached = await player.seek(to: timelineTime(position), toleranceBefore: .zero, toleranceAfter: .zero)
+                if reached && !Task.isCancelled && request == previewRequest && cutAutoplay {
+                    curveLoopSeeking = false
+                    playCurveInterval(restart: true)
+                }
+                return
+            }
+            let candidate = AVPlayer(playerItem: plan.playerItem())
             let reached = await candidate.seek(to: timelineTime(position), toleranceBefore: .zero, toleranceAfter: .zero)
             guard !Task.isCancelled, request == previewRequest else { return }
             if reached {
                 preparedPreview = PreparedPreview(player: candidate, request: request, time: requestedTime)
-                if player.currentItem == nil || request.project.primary.isEmpty {
-                    activatePreview(candidate)
-                }
+                if request.project.primary.isEmpty { activatePreview(candidate) }
             } else {
                 heldClipProjection = nil
                 self.error = "Не удалось обновить кадр предпросмотра."
