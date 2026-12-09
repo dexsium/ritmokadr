@@ -41,7 +41,7 @@ jobs:
           test -d "$app/PiperSR_2x.mlmodelc"
           test -d "$app/PiperSR_2x_video_720p.mlmodelc"
           diff -qr Ritmokadr/EffectPreviews "$app/EffectPreviews"
-          xcrun lipo -verify_arch arm64 "$app/Ritmokadr"
+          xcrun lipo "$app/Ritmokadr" -verify_arch arm64
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$app" "$RUNNER_TEMP/ipa/Payload/Ritmokadr.app"
           cd "$RUNNER_TEMP/ipa"
