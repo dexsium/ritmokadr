@@ -32,6 +32,7 @@ jobs:
           test -s "$app/realesr_general_x4v3.mlmodelc/weights/weight.bin"
           test -d "$app/PiperSR_2x.mlmodelc"
           test -d "$app/PiperSR_2x_video_720p.mlmodelc"
+          diff -qr Ritmokadr/EffectPreviews "$app/EffectPreviews"
           xcrun lipo -verify_arch arm64 "$app/Ritmokadr"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$app" "$RUNNER_TEMP/ipa/Payload/Ritmokadr.app"
