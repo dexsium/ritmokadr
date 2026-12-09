@@ -544,6 +544,7 @@ struct Editor: View {
     @State private var compare = false
     @State private var pointsPerSecond = 62.0
     @State private var previousKeyContact: UUID?
+    @State private var visibleTimelineCursorX: CGFloat?
     @GestureState private var magnification = 1.0
     @State private var error: String?
     @State private var busy: String?
@@ -652,6 +653,7 @@ struct Editor: View {
                     }
                 }
                 Spacer(minLength: 0)
+                    .background { selectionDismissArea }
                 statusPanel
                 if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
                     sourceSlipPanel(sourceSlip, clip: clip)
@@ -667,7 +669,7 @@ struct Editor: View {
                 } else { toolShelf }
             }
         }
-        .background(editorGraphite.ignoresSafeArea())
+        .background { editorGraphite.ignoresSafeArea().onTapGesture(perform: clearSelection) }
         .toolbar(.hidden, for: .navigationBar)
         .alert("Название проекта", isPresented: $renamingEditorProject) {
             TextField("Название", text: $editorProjectName)
@@ -738,7 +740,15 @@ struct Editor: View {
     private func timelineViewport(maxHeight: CGFloat) -> some View {
         let height: CGFloat = min(max(119, maxHeight), max(106, timelineHeight - timelineResize))
         return ScrollViewReader { reader in
-            ScrollView(.vertical) { timelineWithTrackHeaders }
+            ScrollView(.vertical) {
+                VStack(spacing: 0) {
+                    timelineWithTrackHeaders
+                    if !showsSoundAndTextTracks {
+                        Spacer(minLength: 0).background { selectionDismissArea }
+                    }
+                }
+                .frame(minHeight: height, alignment: .top)
+            }
                 .onChange(of: selected) { _, selected in
                     if project.audio.contains(where: { $0.id == selected }) {
                         reader.scrollTo(Lane.audio.rawValue, anchor: .center)
@@ -748,10 +758,7 @@ struct Editor: View {
                 }
         }
             .frame(height: height)
-            .background {
-                Color.clear.contentShape(Rectangle()).onTapGesture(perform: clearSelection)
-                    .accessibilityHidden(true)
-            }
+            .background { selectionDismissArea }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
             .task(id: timelineTrim != nil) { await autoscrollTimelineTrim() }
     }
@@ -1579,6 +1586,14 @@ struct Editor: View {
 
     #if DEBUG
     private func recordTimelineDemo() async {
+        func seekAndSettle(_ position: Double) async {
+            seek(position)
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if let visibleTimelineCursorX, abs(visibleTimelineCursorX - time * scale) <= 0.6 { break }
+            }
+        }
+
         func checkpoint(_ name: String) async {
             try? name.write(to: URL.documentsDirectory.appendingPathComponent("Timeline-\(name).txt"),
                             atomically: true, encoding: .utf8)
@@ -1602,32 +1617,36 @@ struct Editor: View {
         }
         guard let selected = selectedVisualClip, player.currentItem?.status == .readyToPlay else { return }
         guard let first = selected.motion?.first, let last = selected.motion?.last else { return }
+        guard !showsSoundAndTextTracks else { return }
+        clearSelection()
+        guard showsSoundAndTextTracks else { return }
+        selectCanvasClip(selected)
         let firstTime = keyProjectTime(first, in: selected).seconds
         let lastTime = keyProjectTime(last, in: selected).seconds
-        seek(0.05)
+        await seekAndSettle(0.05)
         guard keyUnderCursor(selected) == nil, motionCurvePairs(selected).isEmpty else { return }
         for zoom in [62.0, 130.0] {
             pointsPerSecond = zoom
             for sign in [-1.0, 1.0] {
-                seek(firstTime + sign * 9.4 / zoom)
+                await seekAndSettle(firstTime + sign * 9 / zoom)
                 guard keyUnderCursor(selected)?.id == first.id, motionCurvePairs(selected).isEmpty else { return }
-                seek(firstTime + sign * 9.8 / zoom)
+                await seekAndSettle(firstTime + sign * 10 / zoom)
                 guard keyUnderCursor(selected) == nil else { return }
             }
         }
         pointsPerSecond = 14
         let midpoint = (firstTime + lastTime) / 2
-        seek(midpoint + 0.02)
+        await seekAndSettle(midpoint + 0.04)
         guard keyUnderCursor(selected)?.id == last.id else { return }
         try? await Task.sleep(for: .milliseconds(150))
-        seek(midpoint)
+        await seekAndSettle(midpoint)
         guard keyUnderCursor(selected)?.id == last.id else { return }
         pointsPerSecond = 62
-        seek(0.8)
+        await seekAndSettle(0.8)
         guard keyUnderCursor(selected) == nil, motionCurvePairs(selected).count == 1 else { return }
         try? await Task.sleep(for: .milliseconds(600))
         await checkpoint("BetweenKeyframes")
-        seek(firstTime + 9.4 / scale)
+        await seekAndSettle(firstTime + 9 / scale)
         guard keyUnderCursor(selected)?.id == first.id else { return }
         try? await Task.sleep(for: .milliseconds(600))
         await checkpoint("Montage")
@@ -1637,7 +1656,7 @@ struct Editor: View {
         guard selectedVisualClip?.motion?.first?.id == first.id, selectedVisualClip?.motion?.first?.sourceTime == first.sourceTime else { return }
         redoEdit()
         guard selectedVisualClip?.motion?.count == 1 else { return }
-        seek(0.8)
+        await seekAndSettle(0.8)
         if let current = selectedVisualClip { toggleMotionKey(current) }
         guard let afterAdd = selectedVisualClip, keyUnderCursor(afterAdd) != nil else { return }
         clearSelection()
@@ -2349,6 +2368,7 @@ struct Editor: View {
                     .clipShape(RoundedRectangle(cornerRadius: 11))
                     .contentShape(Rectangle())
                     .gesture(clipTransformGesture(clip, base: position, width: actualWidth, height: height))
+                    .simultaneousGesture(TapGesture().onEnded { clearSelection() })
                 let canvas = CGRect(x: (width - actualWidth) / 2, y: 0, width: actualWidth, height: height)
                 let titleTime = min(time, max(0, project.duration - 1 / Double(max(1, project.fps))))
                 let front = project.primary.last { item in
@@ -2572,6 +2592,11 @@ struct Editor: View {
         tool = nil
     }
 
+    private var selectionDismissArea: some View {
+        Color.clear.contentShape(Rectangle()).onTapGesture(perform: clearSelection)
+            .accessibilityHidden(true)
+    }
+
     private func selectCanvasClip(_ clip: Clip) {
         selected = clip.id
         selectedCaption = nil
@@ -2728,19 +2753,17 @@ struct Editor: View {
 
     private func keyUnderCursor(_ clip: Clip) -> MotionKey? {
         guard selectedVisualClip?.id == clip.id, timelineTrim?.id != clip.id else { return nil }
-        let cursor = timelineTime(time)
-        // The clip and playhead share a horizontal origin and scroll offset.
-        // Subtract in project time before converting the distance to screen points.
-        func distance(_ key: MotionKey) -> Double {
-            abs(CMTimeSubtract(keyProjectTime(key, in: clip), cursor).seconds)
+        let cursorX = visibleTimelineCursorX ?? time * scale
+        func distance(_ key: MotionKey) -> CGFloat {
+            abs(keyProjectTime(key, in: clip).seconds * scale - cursorX)
         }
         let nearest = visibleMotionKeys(clip).min { first, second in
             let a = distance(first)
             let b = distance(second)
-            return a == b ? first.id == previousKeyContact && second.id != previousKeyContact : a < b
+            return abs(a - b) < 0.0001 ? first.id == previousKeyContact && second.id != previousKeyContact : a < b
         }
         let contactWidth = (keyframeMarkerWidth + playheadWidth) / 2
-        guard let nearest, distance(nearest) * scale <= contactWidth else { return nil }
+        guard let nearest, distance(nearest) <= contactWidth else { return nil }
         return nearest
     }
 
@@ -2784,7 +2807,7 @@ struct Editor: View {
     }
 
     private var showsSoundAndTextTracks: Bool {
-        multiSelecting || active?.kind != .video
+        multiSelecting || !project.primary.contains(where: { $0.id == selected })
     }
 
     private var timelineWithTrackHeaders: some View {
@@ -2826,7 +2849,8 @@ struct Editor: View {
     private var timeline: some View {
         Group {
             if #available(iOS 18.0, *) {
-                CenteredTimeline(time: time, duration: project.timelineDuration, scale: scale, trimming: timelineTrim != nil) { position, finished in
+                CenteredTimeline(time: time, duration: project.timelineDuration, scale: scale,
+                                 trimming: timelineTrim != nil, cursorX: $visibleTimelineCursorX) { position, finished in
                     player.pause()
                     seek(position, snap: finished)
                 } content: {
@@ -5117,6 +5141,7 @@ private struct CenteredTimeline<Tracks: View>: View {
     let duration: Double
     let scale: Double
     let trimming: Bool
+    @Binding var cursorX: CGFloat?
     let seek: (Double, Bool) -> Void
     @ViewBuilder let content: () -> Tracks
     @State private var scroll = ScrollPosition(x: 0)
@@ -5141,7 +5166,7 @@ private struct CenteredTimeline<Tracks: View>: View {
                         if dragStart == nil { dragStart = time }
                         seek((dragStart ?? time) + value.translation.width / scale, false)
                     }.onEnded { value in
-                        seek((dragStart ?? time) + value.translation.width / scale, true)
+                        seek((dragStart ?? time) + value.translation.width / scale, false)
                         dragStart = nil
                     })
                     .accessibilityLabel("Перетащить курсор")
@@ -5150,14 +5175,20 @@ private struct CenteredTimeline<Tracks: View>: View {
         }
         .scrollPosition($scroll)
         .onAppear { scroll.scrollTo(x: time * scale) }
-        .onScrollPhaseChange { _, phase in
+        .onDisappear { cursorX = nil }
+        .onScrollPhaseChange { _, phase, context in
             let wasTracking = tracking
             tracking = !trimming && (phase == .interacting || phase == .decelerating)
-            if wasTracking && !tracking && !trimming { seek(time, true) }
+            if wasTracking && !tracking && !trimming {
+                let offset = context.geometry.contentOffset.x + context.geometry.contentInsets.leading
+                cursorX = offset
+                seek(offset / scale, false)
+            }
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.x + geometry.contentInsets.leading
         } action: { _, offset in
+            cursorX = offset
             if tracking && !trimming { seek(offset / scale, false) }
         }
         .onChange(of: time) { _, time in
