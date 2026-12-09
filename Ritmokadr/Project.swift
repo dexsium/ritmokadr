@@ -510,13 +510,13 @@ struct Clip: Identifiable, Codable, Equatable {
         motionIntervals = records
     }
 
-    mutating func setMotionKey(_ value: MotionKey, at sourceTime: Double) {
-        let existing = keyframe(at: sourceTime)
+    mutating func setMotionKey(_ value: MotionKey, at sourceTime: Double, exact: Bool = false) {
+        let existing = exact ? motion?.first { $0.sourceTime == sourceTime } : keyframe(at: sourceTime)
         var key = value
         key.id = existing?.id ?? UUID()
         key.sourceTime = existing?.sourceTime ?? sourceTime
         key.outgoingCurve = existing?.outgoingCurve
-        let remaining = (motion ?? []).filter { abs($0.sourceTime - sourceTime) >= Self.motionKeyTolerance }
+        let remaining = (motion ?? []).filter { $0.id != existing?.id }
         if existing == nil, let rightIndex = remaining.firstIndex(where: { $0.sourceTime > sourceTime }), rightIndex > 0 {
             let left = remaining[rightIndex - 1]
             let right = remaining[rightIndex]

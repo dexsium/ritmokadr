@@ -108,6 +108,23 @@ struct ProjectsView: View {
                     }
                 }.padding(20)
             }
+            #if DEBUG
+            .task {
+                guard ProcessInfo.processInfo.arguments.contains("--timeline-demo"), path.isEmpty else { return }
+                do {
+                    var demo = try StarterTemplate.review.makeProject(media: library.media)
+                    demo.name = "Проверка таймлайна"
+                    demo.captions = []
+                    for index in demo.primary.indices {
+                        demo.primary[index].transition = nil
+                        demo.primary[index].transitionMaterial = nil
+                    }
+                    if library.save(demo) { path.append(demo.id) }
+                } catch {
+                    library.error = error.localizedDescription
+                }
+            }
+            #endif
             .sheet(isPresented: $choosingTemplate) {
                 StarterTemplatePicker { template in
                     do {
@@ -765,10 +782,15 @@ struct Editor: View {
                 photos = []
             }
         }
+        #if DEBUG
+        .task {
+            if ProcessInfo.processInfo.arguments.contains("--timeline-demo") { await recordTimelineDemo() }
+        }
+        #endif
         .task(id: previewRequest) { await refresh(previewRequest) }
         .task(id: curveLoopRange) {
             try? await Task.sleep(for: .milliseconds(150))
-            if !Task.isCancelled && (curveAutoplay || cutAutoplay) && !curveDragActive { playCurveInterval(restart: true) }
+            if !Task.isCancelled && curveAutoplay && !curveDragActive { playCurveInterval(restart: true) }
         }
         .task(id: previewProxySources) { await preparePreviewProxies() }
         .onChange(of: clipCanvasGesture == nil) { _, ended in
@@ -1390,13 +1412,61 @@ struct Editor: View {
         materialDraft = nil
     }
 
+    private func chooseTransition(_ value: CutTransition?) {
+        let sameTransition = materialDraft?.transition == value
+        player.pause()
+        cutAutoplay = true
+        materialDraft?.transition = value
+        if value == nil { materialDraft?.applyAllCuts = false }
+        if sameTransition { playCurveInterval(restart: true) }
+    }
+
+    #if DEBUG
+    private func recordTimelineDemo() async {
+        guard let clip = project.primary.first, project.primary.count > 1 else { return }
+        func pause(_ milliseconds: Int = 1100) async {
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+        }
+        await pause(1800)
+        selectCanvasClip(clip)
+        seek(0.25)
+        await pause()
+        guard let selected = selectedVisualClip else { return }
+        toggleMotionKey(selected)
+        await pause()
+        seek(0.85)
+        await pause()
+        if let selected = selectedVisualClip { toggleMotionKey(selected) }
+        await pause()
+        seek(0.25)
+        await pause()
+        guard let selected = selectedVisualClip, keyUnderCursor(selected) != nil else { return }
+        toggleMotionKey(selected)
+        await pause()
+        undoEdit()
+        await pause()
+        redoEdit()
+        await pause()
+        self.selected = nil
+        tool = nil
+        await pause()
+        openTransition(0)
+        await pause()
+        chooseTransition(.wipe)
+        await pause(3200)
+        if let draft = materialDraft { edit { draft.apply(to: &$0) } }
+        closeMaterial()
+        await pause()
+        openTransition(0)
+        await pause(1800)
+        guard materialDraft?.transition == .wipe else { return }
+        try? "PASS\n".write(to: URL.documentsDirectory.appendingPathComponent("TimelineDemo.txt"),
+                             atomically: true, encoding: .utf8)
+    }
+    #endif
+
     private func cutCard(_ value: CutTransition?, draft: MaterialDraft) -> some View {
-        Button {
-            cutAutoplay = true
-            materialDraft?.transition = value
-            if value == nil { materialDraft?.applyAllCuts = false }
-            playCurveInterval(restart: true)
-        } label: {
+        Button { chooseTransition(value) } label: {
             VStack(spacing: 3) {
                 if let value { MaterialThumbnail(sample: .cut(value)) }
                 else { Image(systemName: "slash.circle").frame(height: 30) }
@@ -2349,7 +2419,7 @@ struct Editor: View {
                     selected = nil
                     selectedClips.removeAll()
                     tool = nil
-                } label: { Image(systemName: "selection.pin.in.out") }
+                } label: { Image(systemName: "xmark.circle") }
                     .accessibilityLabel("Снять выделение")
             }
             keyframeButton
@@ -3870,8 +3940,10 @@ struct Editor: View {
                 draft.updateVisualClip(clip.id) { $0.removeMotionKey(key) }
             }
         } else {
-            storeMotion(clip, clip.motion(at: sourceTime))
-            if let updated = selectedVisualClip, let key = updated.keyframe(at: sourceTime) {
+            let value = clip.motion(at: sourceTime)
+            edit { $0.updateVisualClip(clip.id) { $0.setMotionKey(value, at: sourceTime, exact: true) } }
+            if let updated = selectedVisualClip,
+               let key = updated.motion?.first(where: { $0.sourceTime == sourceTime }) {
                 seek(keyProjectTime(key, in: updated).seconds)
             }
         }
