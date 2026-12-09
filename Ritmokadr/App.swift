@@ -627,11 +627,12 @@ struct Editor: View {
                 previewOptions.padding(.horizontal, 16)
                 transport.padding(.horizontal, 12).padding(.bottom, 8)
                 if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
-                    let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 308)
+                    let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 420)
+                    let viewport = materialDraft == nil ? available : min(150, available)
                     VStack(spacing: 0) {
                         previewDivider
                         timelineShortcuts
-                        timelineViewport(maxHeight: available)
+                        timelineViewport(maxHeight: viewport)
                     }
                     .background(timelineSurface)
                     .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
@@ -1614,7 +1615,11 @@ struct Editor: View {
             }
             try? await Task.sleep(for: .milliseconds(150))
         }
-        guard playedAcrossCut else { return }
+        guard playedAcrossCut, let draft = materialDraft else { return }
+        cutAutoplay = false
+        player.pause()
+        seek(boundary + draft.duration / 2)
+        try? await Task.sleep(for: .milliseconds(500))
         await checkpoint("Transition")
         if let draft = materialDraft { edit { draft.apply(to: &$0) } }
         closeMaterial()
