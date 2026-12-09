@@ -1185,14 +1185,10 @@ enum ExportSmoke {
             project.primary.append(Clip(file: url.lastPathComponent, name: "Клип \(index + 1)", kind: .video,
                                         sourceLength: 2, sourceEnd: 2))
         }
-        let mediaClips = project.primary
-        for _ in 0..<2 {
-            project.primary += mediaClips.map { clip in
-                var copy = clip
-                copy.id = UUID()
-                return copy
-            }
-        }
+        let audioURL = media.appendingPathComponent("timeline-\(UUID().uuidString).caf")
+        try fixtureAudio(to: audioURL)
+        project.audio = [Clip(file: audioURL.lastPathComponent, name: "Тестовый звук", kind: .audio,
+                              sourceLength: 1, sourceEnd: 1)]
         return project
     }
 

@@ -65,6 +65,11 @@ jobs:
           trap 'kill -INT "$RECORDER" 2>/dev/null || true; wait "$RECORDER" || true' EXIT
           xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr --timeline-demo
           for _ in {1..75}; do
+            for state in BetweenKeyframes Montage Transition; do
+              if [[ -f "$CONTAINER/Documents/Timeline-$state.txt" && ! -f "$RUNNER_TEMP/VideoEditor-$state.png" ]]; then
+                xcrun simctl io "$DEVICE" screenshot "$RUNNER_TEMP/VideoEditor-$state.png"
+              fi
+            done
             if [[ -f "$CONTAINER/Documents/TimelineDemo.txt" ]]; then
               grep -q '^PASS' "$CONTAINER/Documents/TimelineDemo.txt"
               exit
@@ -77,7 +82,9 @@ jobs:
         if: always() && inputs.record_timeline
         with:
           name: Timeline-verification
-          path: ${{ runner.temp }}/timeline-verification.mp4
+          path: |
+            ${{ runner.temp }}/timeline-verification.mp4
+            ${{ runner.temp }}/VideoEditor-*.png
 
   testflight:
     needs: simulator

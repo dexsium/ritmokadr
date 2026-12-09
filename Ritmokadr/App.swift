@@ -5,9 +5,16 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private let accent = Color(red: 0.79, green: 0.99, blue: 0.39)
-private let editorGraphite = Color(red: 0.16, green: 0.17, blue: 0.18)
-private let surface = Color(red: 0.10, green: 0.12, blue: 0.15)
+private let keyframeMarkerSide: CGFloat = 9
+private let accent = Color(red: 215 / 255, green: 237 / 255, blue: 159 / 255)
+private let editorGraphite = Color(red: 16 / 255, green: 17 / 255, blue: 19 / 255)
+private let timelineSurface = Color(red: 21 / 255, green: 22 / 255, blue: 25 / 255)
+private let surface = Color(red: 23 / 255, green: 24 / 255, blue: 27 / 255)
+private let transitionSurface = Color(red: 28 / 255, green: 30 / 255, blue: 34 / 255)
+private let editorDivider = Color(red: 43 / 255, green: 45 / 255, blue: 50 / 255)
+private let editorInk = Color(red: 240 / 255, green: 240 / 255, blue: 238 / 255)
+private let editorSecondary = Color(red: 166 / 255, green: 169 / 255, blue: 179 / 255)
+private let activeKeyColor = Color(red: 255 / 255, green: 104 / 255, blue: 102 / 255)
 
 struct PhotoAsset: Transferable {
     let url: URL
@@ -209,6 +216,7 @@ private struct Filmstrip: View {
     let clip: Clip
     let directory: URL
     let width: CGFloat
+    let height: CGFloat
     @State private var frames: [UIImage?] = []
 
     private var count: Int { min(32, max(1, Int((width / 46).rounded(.up)))) }
@@ -221,9 +229,9 @@ private struct Filmstrip: View {
                     Color.white.opacity(0.10)
                     if frames.indices.contains(index), let frame = frames[index] {
                         Image(uiImage: frame).resizable().scaledToFill()
-                            .frame(width: tile, height: 45).clipped()
+                            .frame(width: tile, height: height).clipped()
                     }
-                }.frame(width: tile, height: 45)
+                }.frame(width: tile, height: height)
             }
         }
         .task(id: "\(clip.file)-\(clip.sourceStart)-\(clip.sourceEnd)-\(count)") {
@@ -367,11 +375,11 @@ private struct TimelineSegmentOutline: ViewModifier {
         content.overlay {
             if selected {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 5).strokeBorder(accent, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 8).strokeBorder(accent, lineWidth: 1)
                     HStack {
-                        Capsule().fill(accent).frame(width: 4, height: 16)
+                        Capsule().fill(accent).frame(width: 6, height: 24)
                         Spacer(minLength: 0)
-                        Capsule().fill(accent).frame(width: 4, height: 16)
+                        Capsule().fill(accent).frame(width: 6, height: 24)
                     }.padding(.horizontal, 4)
                 }.allowsHitTesting(false)
             }
@@ -578,7 +586,10 @@ struct Editor: View {
     @State private var coverOpen = false
     @State private var coverPhoto: PhotosPickerItem?
     @State private var trimProposal: TrimProposal?
-    @State private var timelineHeight = 178.0
+    @State private var timelineHeight = 276.0
+    @State private var renamingEditorProject = false
+    @State private var editorProjectName = ""
+    @Environment(\.dismiss) private var dismissEditor
     @GestureState private var timelineResize = 0.0
     @GestureState private var draggedTitle: UUID?
     @GestureState private var titleGesture: CanvasGestureChange?
@@ -606,51 +617,117 @@ struct Editor: View {
     private var exported: URL? { exporter.projectID == project.id ? exporter.result : nil }
 
     private var editorContent: some View {
-        VStack(spacing: 0) {
-            preview
-            transport.padding(.horizontal, 14).padding(.vertical, 5)
-            if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
-                previewDivider
-                timelineShortcuts
-                timelineViewport
+        GeometryReader { geometry in
+            let upperWidth = max(1, geometry.size.width - 32)
+            let canvas = project.canvasSize
+            let previewHeight = min(upperWidth * canvas.height / canvas.width, geometry.size.height * 0.41)
+            VStack(spacing: 0) {
+                editorHeader
+                preview.frame(height: previewHeight).padding(.horizontal, 16).padding(.top, 6)
+                previewOptions.padding(.horizontal, 16)
+                transport.padding(.horizontal, 12).padding(.bottom, 8)
+                if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
+                    let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 308)
+                    VStack(spacing: 0) {
+                        previewDivider
+                        timelineShortcuts
+                        timelineViewport(maxHeight: available)
+                    }
+                    .background(timelineSurface)
+                    .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
+                    .overlay {
+                        UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18)
+                            .strokeBorder(editorDivider).allowsHitTesting(false)
+                    }
+                }
+                Spacer(minLength: 0)
+                statusPanel
+                if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
+                    sourceSlipPanel(sourceSlip, clip: clip)
+                } else if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
+                    speedStudioPanel(speedStudio, clip: clip)
+                } else if let motionStudio {
+                    motionStudioPanel(motionStudio)
+                } else if let materialDraft { materialPanel(materialDraft) }
+                else if tool == .edit, let active, active.kind == .video { montageShelf(active) }
+                else if let tool {
+                    if tool == .text { textShelf }
+                    else { contextShelf(tool) }
+                } else { toolShelf }
             }
-            statusPanel
-            if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
-                sourceSlipPanel(sourceSlip, clip: clip)
-            } else if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
-                speedStudioPanel(speedStudio, clip: clip)
-            } else if let motionStudio {
-                motionStudioPanel(motionStudio)
-            } else if let materialDraft { materialPanel(materialDraft) }
-            else if let tool {
-                if tool == .text { textShelf }
-                else { contextShelf(tool) }
-            } else { toolShelf }
         }
         .background(editorGraphite.ignoresSafeArea())
-        .toolbarBackground(editorGraphite, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { showingExportSettings = true } label: {
-                    Label(profile.shortLabel, systemImage: "chevron.down")
-                        .font(.subheadline.weight(.semibold))
-                }.accessibilityLabel("Настройки экспорта")
-                Button(exporting ? "Прогресс" : "Экспорт") {
-                    if !exporting { export() }
-                    showingExport = true
-                }
-                    .buttonStyle(.borderedProminent).foregroundStyle(.black)
-                    .disabled(project.primary.isEmpty || (exporter.running && !exporting))
+        .toolbar(.hidden, for: .navigationBar)
+        .alert("Название проекта", isPresented: $renamingEditorProject) {
+            TextField("Название", text: $editorProjectName)
+            Button("Отмена", role: .cancel) {}
+            Button("Сохранить") {
+                let name = editorProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { edit { $0.name = name } }
             }
         }
     }
 
-    private var timelineViewport: some View {
-        let height: CGFloat = min(250, max(106, timelineHeight - timelineResize))
+    private var editorHeader: some View {
+        HStack(spacing: 8) {
+            Button { dismissEditor() } label: {
+                Image(systemName: "chevron.left").font(.system(size: 19, weight: .medium))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("Назад к проектам")
+            Menu {
+                Button("Переименовать") { editorProjectName = project.name; renamingEditorProject = true }
+                Button("Настройки экспорта") { showingExportSettings = true }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(project.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(editorSecondary)
+                }.frame(minHeight: 44)
+            }.layoutPriority(1)
+            Spacer(minLength: 4)
+            Button {
+                if !exporting { export() }
+                showingExport = true
+            } label: {
+                Label(exporting ? "Прогресс" : "Экспорт", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(minWidth: 93, minHeight: 36)
+                    .foregroundStyle(editorGraphite)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 10))
+                    .frame(minHeight: 44)
+            }.disabled(project.primary.isEmpty || (exporter.running && !exporting))
+        }.buttonStyle(.plain).foregroundStyle(editorInk).padding(.horizontal, 16)
+    }
+
+    private var previewOptions: some View {
+        HStack {
+            Menu {
+                ForEach(Canvas.allCases, id: \.self) { canvas in
+                    Button { edit { $0.canvas = canvas } } label: {
+                        if project.canvas == canvas { Label(canvas.rawValue, systemImage: "checkmark") }
+                        else { Text(canvas.rawValue) }
+                    }
+                }
+            } label: {
+                Label(project.canvas == .source ? "Исходник" : project.canvas.rawValue, systemImage: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold)).padding(.horizontal, 8)
+                    .frame(height: 25)
+                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(editorDivider) }
+                    .frame(minHeight: 44)
+            }.accessibilityLabel("Формат проекта")
+            Spacer()
+            Button { fullscreenPreview = true } label: {
+                Image(systemName: "viewfinder").font(.system(size: 17, weight: .medium))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .disabled(project.primary.isEmpty).accessibilityLabel("Полноэкранный просмотр")
+        }.buttonStyle(.plain).foregroundStyle(editorSecondary)
+    }
+
+    private func timelineViewport(maxHeight: CGFloat) -> some View {
+        let height: CGFloat = min(max(120, maxHeight), max(106, timelineHeight - timelineResize))
         return ScrollViewReader { reader in
-            ScrollView(.vertical) { timeline }
+            ScrollView(.vertical) { timelineWithTrackHeaders }
                 .onChange(of: selected) { _, selected in
                     if project.audio.contains(where: { $0.id == selected }) {
                         reader.scrollTo(Lane.audio.rawValue, anchor: .center)
@@ -658,6 +735,10 @@ struct Editor: View {
                 }
         }
             .frame(height: height)
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture(perform: clearSelection)
+                    .accessibilityHidden(true)
+            }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
             .task(id: timelineTrim != nil) { await autoscrollTimelineTrim() }
     }
@@ -892,6 +973,41 @@ struct Editor: View {
             .accessibilityLabel("Вернуться к инструментам")
     }
 
+    private func montageShelf(_ clip: Clip) -> some View {
+        HStack(spacing: 0) {
+            montageAction("Назад", icon: "chevron.left", color: editorSecondary) { tool = nil }
+            Rectangle().fill(editorDivider).frame(width: 1, height: 45).accessibilityHidden(true)
+            montageAction("Разделить", icon: "scissors", color: accent) { edit { $0.split(clip.id, at: time) } }
+                .disabled(project.offset(of: clip.id) == nil)
+            montageAction("Скорость", icon: "speedometer") { openSpeedStudio(clip) }
+            montageAction("Громкость", icon: "speaker.wave.2") {
+                inspector = InspectorRoute(tool: .audio, title: "Громкость")
+            }
+            montageAction("Эффекты", icon: "sparkles") { openClipEffect(clip) }
+            Menu {
+                contextActions(.edit)
+            } label: { montageLabel("Ещё", icon: "ellipsis", color: editorInk) }
+                .frame(maxWidth: .infinity)
+        }.buttonStyle(.plain)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 8)
+            .background(surface)
+            .overlay(alignment: .top) { Rectangle().fill(editorDivider).frame(height: 1) }
+    }
+
+    private func montageAction(_ title: String, icon: String, color: Color = editorInk, action: @escaping () -> Void) -> some View {
+        Button(action: action) { montageLabel(title, icon: icon, color: color) }
+            .frame(maxWidth: .infinity)
+    }
+
+    private func montageLabel(_ title: String, icon: String, color: Color) -> some View {
+        VStack(spacing: 7) {
+            Image(systemName: icon).font(.system(size: 18, weight: .medium)).foregroundStyle(color)
+            Text(title).font(.system(size: 10)).foregroundStyle(editorInk)
+                .lineLimit(1).minimumScaleFactor(0.65)
+        }.frame(maxWidth: .infinity, minHeight: 55).contentShape(Rectangle())
+    }
+
     private func contextShelf(_ tool: EditingTool) -> some View {
         HStack(spacing: 0) {
             shelfBack
@@ -1030,27 +1146,29 @@ struct Editor: View {
                     }.disabled(selectedClips.isEmpty)
                 }
             } else {
-                Button { proposeTrim() } label: { Label("ИИ-обрезка", systemImage: "scissors.badge.ellipsis") }
+                Button { proposeTrim() } label: { Label("ИИ-обрезка", systemImage: "sparkles").font(.system(size: 12, weight: .semibold)) }
                     .disabled(busy != nil || !project.primary.contains(where: { $0.kind == .video }))
-                Button { coverOpen = true } label: { Image(systemName: "photo.badge.plus") }
-                    .accessibilityLabel("Обложка")
-                Button {
-                    multiSelecting = true
-                    selectedClips = selected.map { project.expandedTimelineSelection([$0]) } ?? []
-                } label: { Image(systemName: "checkmark.circle") }
-                    .accessibilityLabel("Выбрать несколько клипов")
             }
             Spacer()
             Menu {
+                Button("Обложка") { coverOpen = true }
+                Button("Выбрать несколько клипов") {
+                    multiSelecting = true
+                    selectedClips = selected.map { project.expandedTimelineSelection([$0]) } ?? []
+                }
                 ForEach(RippleTrack.allCases) { track in
                     Button { toggleTrackLock(track) } label: {
                         Label(track.rawValue, systemImage: project.isLocked(track) ? "lock.fill" : "lock.open")
                     }
                 }
             } label: {
-                Image(systemName: (project.lockedTracks ?? []).isEmpty ? "lock.open" : "lock.fill")
-            }.accessibilityLabel("Блокировка дорожек")
-        }.buttonStyle(.bordered).font(.caption).padding(.horizontal, 12).padding(.vertical, 4)
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 44, height: 36).contentShape(Rectangle())
+            }.accessibilityLabel("Настройки таймлайна")
+        }.buttonStyle(.plain).font(.caption).foregroundStyle(editorSecondary)
+            .padding(.horizontal, 16).frame(height: 37)
+            .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1) }
     }
 
     private func toggleTrackLock(_ track: RippleTrack) {
@@ -1382,12 +1500,12 @@ struct Editor: View {
                 Picker("Категория переходов", selection: $cutCategory) {
                     ForEach(CutCategory.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
-                ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 6) {
                         cutCard(nil, draft: draft)
                         ForEach(cutCategory.transitions) { cutCard($0, draft: draft) }
                     }
-                }.frame(height: 126)
+                }.frame(height: 64).scrollIndicators(.hidden)
             } else {
                 ScrollView(.horizontal) {
                     materialChoices(draft).padding(.horizontal, 4)
@@ -1396,7 +1514,7 @@ struct Editor: View {
             materialControls(draft)
         }
         .padding(8)
-        .background(surface)
+        .background(transitionSurface)
     }
 
     @ViewBuilder private func materialChoices(_ draft: MaterialDraft) -> some View {
@@ -1426,6 +1544,59 @@ struct Editor: View {
 
     #if DEBUG
     private func recordTimelineDemo() async {
+        func checkpoint(_ name: String) async {
+            try? name.write(to: URL.documentsDirectory.appendingPathComponent("Timeline-\(name).txt"),
+                            atomically: true, encoding: .utf8)
+            try? await Task.sleep(for: .seconds(3))
+        }
+
+        guard let clip = project.primary.first else { return }
+        selectCanvasClip(clip)
+        edit { draft in
+            draft.updateVisualClip(clip.id) { item in
+                for (time, zoom) in [(0.25, 1.0), (1.4, 1.12)] {
+                    var key = item.motion(at: time)
+                    key.zoom = zoom
+                    item.setMotionKey(key, at: time)
+                }
+            }
+        }
+        for _ in 0..<120 {
+            if player.currentItem?.status == .readyToPlay { break }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        guard let selected = selectedVisualClip, player.currentItem?.status == .readyToPlay else { return }
+        seek(0.1)
+        guard keyUnderCursor(selected) == nil, motionCurvePairs(selected).isEmpty else { return }
+        seek(0.8)
+        guard keyUnderCursor(selected) == nil, motionCurvePairs(selected).count == 1 else { return }
+        try? await Task.sleep(for: .milliseconds(600))
+        await checkpoint("BetweenKeyframes")
+        guard let first = selected.motion?.first else { return }
+        seek(keyProjectTime(first, in: selected).seconds)
+        guard keyUnderCursor(selected)?.id == first.id else { return }
+        try? await Task.sleep(for: .milliseconds(600))
+        await checkpoint("Montage")
+        toggleMotionKey(selected)
+        guard let afterDelete = selectedVisualClip, keyUnderCursor(afterDelete) == nil else { return }
+        undoEdit()
+        guard selectedVisualClip?.motion?.count == 2 else { return }
+        redoEdit()
+        guard selectedVisualClip?.motion?.count == 1 else { return }
+        seek(0.8)
+        if let current = selectedVisualClip { toggleMotionKey(current) }
+        guard let afterAdd = selectedVisualClip, keyUnderCursor(afterAdd) != nil else { return }
+        clearSelection()
+        edit { draft in
+            let originals = draft.primary
+            for _ in 0..<2 {
+                draft.primary += originals.map { clip in
+                    var copy = clip
+                    copy.id = UUID()
+                    return copy
+                }
+            }
+        }
         let index = 6
         guard project.duration > 12, project.primary.indices.contains(index + 1) else { return }
         let left = project.primary[index].id
@@ -1444,7 +1615,7 @@ struct Editor: View {
             try? await Task.sleep(for: .milliseconds(150))
         }
         guard playedAcrossCut else { return }
-        try? await Task.sleep(for: .seconds(3))
+        await checkpoint("Transition")
         if let draft = materialDraft { edit { draft.apply(to: &$0) } }
         closeMaterial()
         guard project.cutIndex(from: left, to: right) == index, project.crossfade(after: index) > 0 else { return }
@@ -1464,7 +1635,7 @@ struct Editor: View {
                 Text(value?.title ?? "Нет").font(.caption2.weight(.semibold))
                     .lineLimit(1).minimumScaleFactor(0.65)
             }
-            .frame(maxWidth: .infinity, minHeight: 55)
+            .frame(width: 76, height: 60)
             .background(value == draft.transition ? accent.opacity(0.26) : .white.opacity(0.06),
                         in: RoundedRectangle(cornerRadius: 8))
         }.buttonStyle(.plain)
@@ -2067,23 +2238,27 @@ struct Editor: View {
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
                 }
             }
-        }.frame(minHeight: 148, maxHeight: .infinity).frame(maxWidth: .infinity).background(editorGraphite)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                editorGraphite.onTapGesture(perform: clearSelection)
+            }
+            .accessibilityAction(named: "Снять выделение") { clearSelection() }
     }
 
     private var previewDivider: some View {
         Capsule().fill(.white.opacity(0.35)).frame(width: 42, height: 4)
-            .frame(maxWidth: .infinity, minHeight: 22)
-            .background(surface)
+            .frame(maxWidth: .infinity, minHeight: 14)
+            .background(timelineSurface)
             .contentShape(Rectangle())
             .gesture(DragGesture().updating($timelineResize) { value, state, _ in
                 state = value.translation.height
             }.onEnded { value in
-                timelineHeight = min(250, max(106, timelineHeight - value.translation.height))
+                timelineHeight = min(360, max(106, timelineHeight - value.translation.height))
             })
             .accessibilityLabel("Высота предпросмотра")
             .accessibilityAdjustableAction { direction in
                 if direction == .increment { timelineHeight = max(106, timelineHeight - 22) }
-                if direction == .decrement { timelineHeight = min(250, timelineHeight + 22) }
+                if direction == .decrement { timelineHeight = min(360, timelineHeight + 22) }
             }
     }
 
@@ -2113,7 +2288,7 @@ struct Editor: View {
                     Color.black
                     previewPlayers(projection: projection, width: width, canvasWidth: actualWidth, height: height)
                 }.frame(width: width, height: height)
-                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
                     .contentShape(Rectangle())
                     .gesture(clipTransformGesture(clip, base: position, width: actualWidth, height: height))
                 let canvas = CGRect(x: (width - actualWidth) / 2, y: 0, width: actualWidth, height: height)
@@ -2139,7 +2314,7 @@ struct Editor: View {
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
                 .overlay {
-                    Rectangle().strokeBorder(pickedClip || fitsFrame ? accent : .white.opacity(0.18),
+                    RoundedRectangle(cornerRadius: 11).strokeBorder(pickedClip || fitsFrame ? accent : .clear,
                                              lineWidth: fitsFrame ? 3 : pickedClip ? 2 : 1)
                         .frame(width: min(width, proxy.size.width), height: min(height, proxy.size.height))
                         .allowsHitTesting(false)
@@ -2330,6 +2505,15 @@ struct Editor: View {
         }
     }
 
+    private func clearSelection() {
+        guard selected != nil || selectedCaption != nil || selectedMarker != nil || !selectedClips.isEmpty else { return }
+        selected = nil
+        selectedCaption = nil
+        selectedMarker = nil
+        selectedClips.removeAll()
+        tool = nil
+    }
+
     private func selectCanvasClip(_ clip: Clip) {
         selected = clip.id
         selectedCaption = nil
@@ -2375,7 +2559,60 @@ struct Editor: View {
 
     private var transport: some View {
         let duration = speedStudio == nil ? project.timelineDuration : previewRequest.project.timelineDuration
-        return ZStack {
+        return GeometryReader { geometry in
+            let side = min(31.0, max(20.0, (geometry.size.width - 48) / 10))
+            ZStack {
+                HStack(spacing: 3) {
+                    Text(stamp(time)).foregroundStyle(editorInk)
+                    Text("/ " + stamp(duration)).foregroundStyle(editorSecondary)
+                }.font(.system(size: 10, design: .monospaced))
+                    .lineLimit(1).minimumScaleFactor(0.63)
+                    .frame(width: max(45, geometry.size.width / 2 - 25 - side), alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 1) {
+                    transportIcon("backward.end", label: "Кадр назад", width: side) { stepFrame(-1) }
+                    playbackButton(duration: duration)
+                    transportIcon("forward.end", label: "Кадр вперёд", width: side) { stepFrame(1) }
+                }
+                HStack(spacing: 0) {
+                    curveButton.frame(width: side, height: 44)
+                    keyframeButton.frame(width: side, height: 44)
+                    transportIcon("arrow.uturn.backward", label: "Отменить", width: side, action: undoEdit)
+                        .disabled(history.undo.isEmpty)
+                    transportIcon("arrow.uturn.forward", label: "Повторить", width: side, action: redoEdit)
+                        .disabled(history.redo.isEmpty)
+                }.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }.frame(height: 48)
+    }
+
+    private func transportIcon(_ icon: String, label: String, width: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 15, weight: .medium))
+                .frame(width: width, height: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(editorSecondary).accessibilityLabel(label)
+    }
+
+    @ViewBuilder private var curveButton: some View {
+        if let clip = selectedVisualClip, keyUnderCursor(clip) == nil,
+           !motionCurvePairs(clip).isEmpty, motionStudio == nil {
+            Button {
+                let pairs = motionCurvePairs(clip)
+                guard !pairs.isEmpty else { return }
+                motionStudio = MotionStudioDraft(clipID: clip.id, pairs: pairs)
+                curveAutoplay = true
+                playCurveInterval(restart: true)
+            } label: {
+                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Кривая между ключевыми кадрами")
+        }
+    }
+
+    private func playbackButton(duration: Double) -> some View {
             Button {
                 if let draft = materialDraft, case .cut = draft.target {
                     cutAutoplay.toggle()
@@ -2398,40 +2635,13 @@ struct Editor: View {
             } label: {
                 let playing = speedStudio != nil || motionStudio != nil ? curveAutoplay : player.rate != 0
                 Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .frame(width: 42, height: 42).contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(editorGraphite)
+            .frame(width: 42, height: 42)
+            .background(editorInk, in: RoundedRectangle(cornerRadius: 13))
             .accessibilityLabel("Воспроизведение")
-            HStack(spacing: 13) {
-            Button { fullscreenPreview = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                .disabled(project.primary.isEmpty).accessibilityLabel("Полноэкранный просмотр")
-            Text("\(stamp(time)) / \(stamp(duration))").font(.caption.monospacedDigit())
-            Spacer()
-            if selected != nil {
-                Button {
-                    selected = nil
-                    selectedClips.removeAll()
-                    tool = nil
-                } label: { Image(systemName: "xmark.circle") }
-                    .accessibilityLabel("Снять выделение")
-            }
-            keyframeButton
-            if let clip = selectedVisualClip, !motionCurvePairs(clip).isEmpty, motionStudio == nil {
-                Button {
-                    let pairs = motionCurvePairs(clip)
-                    guard !pairs.isEmpty else { return }
-                    motionStudio = MotionStudioDraft(clipID: clip.id, pairs: pairs)
-                    curveAutoplay = true
-                    playCurveInterval(restart: true)
-                } label: {
-                    Image(systemName: "waveform.path")
-                        .foregroundStyle(accent)
-                }.accessibilityLabel("Кривая между ключевыми кадрами")
-            }
-            Button { stepFrame(-1) } label: { Image(systemName: "backward.frame.fill") }.accessibilityLabel("Кадр назад")
-            Button { stepFrame(1) } label: { Image(systemName: "forward.frame.fill") }.accessibilityLabel("Кадр вперёд")
-            Button(action: undoEdit) { Image(systemName: "arrow.uturn.backward") }.disabled(history.undo.isEmpty).accessibilityLabel("Отменить")
-            Button(action: redoEdit) { Image(systemName: "arrow.uturn.forward") }.disabled(history.redo.isEmpty).accessibilityLabel("Повторить")
-            }
-        }.frame(height: 32)
     }
 
     private var selectedVisualClip: Clip? {
@@ -2478,28 +2688,20 @@ struct Editor: View {
 
     private var keyframeButton: some View {
         let clip = selectedVisualClip
-        let enabled = clip.map(canSetMotionKey) ?? false
         let onKey = clip.flatMap(keyUnderCursor) != nil
+        let enabled = onKey || (clip.map(canSetMotionKey) ?? false)
         return Button {
             if let clip { toggleMotionKey(clip) }
         } label: {
-            ZStack {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .offset(x: 10)
-                Image(systemName: "diamond")
-                    .font(.system(size: 17, weight: .semibold))
-                if enabled {
-                    Image(systemName: onKey ? "minus" : "plus")
-                        .font(.system(size: 8, weight: .bold))
-                        .offset(x: -10, y: -7)
-                }
+            HStack(spacing: 2) {
+                Image(systemName: onKey ? "minus" : "plus").font(.system(size: 7, weight: .bold))
+                Image(systemName: "diamond").font(.system(size: 14, weight: .semibold))
             }
-            .foregroundStyle(Color.primary)
-            .frame(width: 36, height: 36)
+            .foregroundStyle(onKey ? activeKeyColor : editorInk)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
+        .buttonStyle(.plain).opacity(enabled ? 1 : 0.35)
         .disabled(!enabled)
         .accessibilityLabel(onKey ? "Удалить ключевой кадр" : "Добавить ключевой кадр")
     }
@@ -2511,6 +2713,38 @@ struct Editor: View {
         selectedCaption = nil
         selected = nil
         tool = .edit
+    }
+
+    private var timelineWithTrackHeaders: some View {
+        HStack(alignment: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: 37)
+                if !project.primary.isEmpty {
+                    trackHeader("film", height: 82, label: "Видео")
+                    if !(project.timelineEffects ?? []).isEmpty { trackHeader("sparkles", height: 28, label: "Эффекты") }
+                }
+                if !project.overlays.isEmpty { trackHeader("square.on.square", height: 82, label: "Наложения") }
+                trackHeader("music.note", height: 60, label: "Звук")
+                if project.titleLanes.isEmpty {
+                    trackHeader("textformat", height: 53, label: "Текст")
+                } else {
+                    ForEach(project.titleLanes.indices, id: \.self) { _ in
+                        trackHeader("textformat", height: 53, label: "Текст")
+                    }
+                }
+            }.frame(width: 42)
+                .background(timelineSurface)
+                .overlay(alignment: .trailing) { Rectangle().fill(editorDivider).frame(width: 1) }
+            timeline
+        }
+    }
+
+    private func trackHeader(_ icon: String, height: CGFloat, label: String) -> some View {
+        Image(systemName: icon).font(.system(size: 16, weight: .medium))
+            .foregroundStyle(editorSecondary)
+            .frame(width: 42, height: height)
+            .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1) }
+            .accessibilityLabel(label)
     }
 
     private var timeline: some View {
@@ -2532,19 +2766,19 @@ struct Editor: View {
     }
 
     private func timelineTracks(centered: Bool) -> some View {
-            VStack(alignment: .leading, spacing: 4) {
-                timeRuler(centered: centered)
+            VStack(alignment: .leading, spacing: 0) {
+                timeRuler
                 if !project.primary.isEmpty {
                     clipLane(project.primary, track: .video, color: .indigo)
                         .overlay(alignment: .leading) {
-                            if !project.primary.contains(where: { $0.id == selected }) && !multiSelecting { cutLane }
+                            if timelineTrim == nil && !multiSelecting { cutLane }
                         }
                     if !(project.timelineEffects ?? []).isEmpty { effectsLane }
                 }
                 if !project.overlays.isEmpty { clipLane(project.overlays, track: .overlay, color: .purple) }
-                if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: .teal).id(Lane.audio.rawValue) }
+                if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: Color(red: 0.22, green: 0.39, blue: 0.35)).id(Lane.audio.rawValue) }
                 else {
-                    quickLane("Добавить аудио", icon: "waveform") {
+                    quickLane("Добавить аудио", icon: "plus", height: 60) {
                         openFiles(.audio)
                     }
                 }
@@ -2552,7 +2786,7 @@ struct Editor: View {
                 if !lanes.isEmpty {
                     ForEach(lanes.indices, id: \.self) { index in titleLane(lanes[index]) }
                 } else {
-                    quickLane("Добавить текст", icon: "textformat") {
+                    quickLane("Добавить текст", icon: "plus", height: 53) {
                         let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
                         if let clip { addTitle(to: clip) }
                     }
@@ -2571,6 +2805,10 @@ struct Editor: View {
                 }.frame(height: 16)
             }
             .frame(width: max(110, project.timelineDuration * scale + 14))
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture(perform: clearSelection)
+                    .accessibilityHidden(true)
+            }
             .overlay(alignment: .leading) {
                 if !centered {
                     Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
@@ -2587,8 +2825,9 @@ struct Editor: View {
                 let position = (project.offset(of: clip.id) ?? 0) + clip.length - overlap / 2
                 Button { openTransition(index) } label: {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 4).fill(overlap > 0 ? accent : .white)
-                            .frame(width: 18, height: 18)
+                        RoundedRectangle(cornerRadius: 6).fill(overlap > 0 ? accent : editorInk)
+                            .frame(width: 24, height: 23)
+                            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(timelineSurface) }
                         if overlap > 0 {
                             Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.black)
                         } else {
@@ -2663,7 +2902,8 @@ struct Editor: View {
                     }
                 }
             }
-        }.frame(height: 30)
+        }.frame(height: 53)
+            .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
     }
 
     private func seekInside(_ range: ClosedRange<Double>) {
@@ -2749,32 +2989,41 @@ struct Editor: View {
         }
     }
 
-    private func quickLane(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func quickLane(_ title: String, icon: String, height: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: icon).font(.caption.weight(.semibold))
-                .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+            Label(title, systemImage: icon)
+                .font(.system(size: 12)).foregroundStyle(editorSecondary)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(editorSecondary.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 3])) }
+                .frame(height: height)
+                .contentShape(Rectangle())
         }.buttonStyle(.plain)
+            .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
     }
 
-    private func timeRuler(centered: Bool) -> some View {
+    private var timeRuler: some View {
         let step = max(1, Int((62 / scale).rounded(.up)))
         return ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.10))
-            ForEach(0...(Int(project.timelineDuration) / step), id: \.self) { mark in
-                let seconds = mark * step
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(String(format: "%02d:%02d", seconds / 60, seconds % 60))
-                        .font(.caption2.monospacedDigit())
-                    Rectangle().fill(.white.opacity(0.38)).frame(width: 1, height: 5)
-                }.foregroundStyle(.secondary).offset(x: Double(seconds) * scale + 3)
-            }
-            if !centered {
-                Image(systemName: "arrowtriangle.down.fill")
-                    .font(.system(size: 13, weight: .bold)).foregroundStyle(accent)
-                    .offset(x: time * scale - 5)
-            }
-        }.frame(height: 36)
+            timelineSurface
+            let ticks = min(24_000, Int(project.timelineDuration / Double(step) * 4))
+            SwiftUI.Canvas { context, size in
+                for index in 0...ticks {
+                    let x = Double(index) * Double(step) * scale / 4
+                    guard x <= size.width else { break }
+                    let major = index.isMultiple(of: 4)
+                    let tick = CGRect(x: x, y: size.height - (major ? 9 : 5), width: 1, height: major ? 9 : 5)
+                    context.fill(Path(tick), with: .color(editorSecondary.opacity(major ? 0.62 : 0.33)))
+                    if major {
+                        let time = index / 4 * step
+                        let label = Text(String(format: "%02d:%02d", time / 60, time % 60))
+                            .font(.system(size: 9, design: .monospaced)).foregroundStyle(editorSecondary)
+                        context.draw(label, at: CGPoint(x: x + 3, y: 13), anchor: .leading)
+                    }
+                }
+            }.allowsHitTesting(false)
+        }.frame(height: 37)
+            .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
             .highPriorityGesture(DragGesture(minimumDistance: 0)
                 .onChanged { drag in
@@ -2793,6 +3042,8 @@ struct Editor: View {
 
     private func clipLane(_ clips: [Clip], track: RippleTrack, color: Color) -> some View {
         let sequential = track == .video
+        let cardHeight: CGFloat = track == .audio ? 43 : 63
+        let laneHeight: CGFloat = track == .audio ? 60 : 82
         let locked = project.isLocked(track)
         return ZStack(alignment: .leading) {
             Color.clear
@@ -2816,7 +3067,7 @@ struct Editor: View {
                         if clip.kind != .audio { seekInside(visibleRange) }
                     }
                     Button(action: select) {
-                        mediaSegment(clip, width: width, color: color)
+                        mediaSegment(clip, width: width, height: cardHeight, color: color)
                             .overlay(alignment: .bottomTrailing) {
                                 if locked || clip.timelineGroupID != nil || groupSelected {
                                     Image(systemName: locked ? "lock.fill" : groupSelected ? "checkmark.circle.fill" : "link")
@@ -2849,11 +3100,11 @@ struct Editor: View {
                         }
                         .offset(x: range.lowerBound * scale)
                         .zIndex(selected ? 1 : 0)
-                    if selected && clip.kind != .audio && timelineTrim?.id != clip.id {
+                    if clip.kind != .audio && timelineTrim?.id != clip.id {
                         clipKeyframes(clip, range: visibleRange, selected: selected)
                     }
                     if selected {
-                        timelineHandles(id: clip.id, range: visibleRange, height: 45,
+                        timelineHandles(id: clip.id, range: visibleRange, height: cardHeight,
                                         label: clip.kind == .audio ? "звука" : "клипа", tap: select) { leading, delta in
                             let limit = sequential || clip.kind == .audio || project.primary.isEmpty ? nil : project.duration
                             let updated = clip.trimming(leading: leading, by: delta, position: position,
@@ -2867,8 +3118,9 @@ struct Editor: View {
                     }
                 }
             }
-        }.frame(height: 45)
-            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+        }.frame(height: laneHeight)
+            .background(timelineSurface)
+            .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
             .dropDestination(for: String.self) { items, location in
                 guard !sequential, !locked, let payload = items.first, let id = UUID(uuidString: payload),
@@ -2912,11 +3164,11 @@ struct Editor: View {
                     seek(time)
                 } label: {
                     Rectangle()
-                        .fill(atKey ? Color.green : .white)
+                        .fill(atKey ? activeKeyColor : editorInk)
                         .overlay {
-                            if atKey { Rectangle().strokeBorder(.white, lineWidth: 1.5) }
+                            Rectangle().strokeBorder(atKey ? editorInk : editorDivider, lineWidth: 1.2)
                         }
-                        .frame(width: 12, height: 12)
+                        .frame(width: keyframeMarkerSide, height: keyframeMarkerSide)
                         .rotationEffect(.degrees(45))
                         .shadow(color: .black.opacity(0.65), radius: 2)
                         .offset(x: (left - right) / 2)
@@ -2942,27 +3194,29 @@ struct Editor: View {
                 .accessibilityLabel("Ключевой кадр \(stamp(time))")
             }
         }
-        .frame(width: width, height: 45, alignment: .leading)
+        .frame(width: width, height: 63, alignment: .leading)
         .offset(x: range.lowerBound * scale)
         .zIndex(selected ? 3 : 1)
     }
 
-    private func mediaSegment(_ clip: Clip, width: CGFloat, color: Color) -> some View {
+    private func mediaSegment(_ clip: Clip, width: CGFloat, height: CGFloat, color: Color) -> some View {
         ZStack(alignment: .leading) {
             color.opacity(0.55)
             if clip.kind == .audio {
-                Waveform(clip: clip, directory: library.media).opacity(0.65)
+                Waveform(clip: clip, directory: library.media).opacity(0.65).padding(.top, 14).padding(.horizontal, 3)
             } else {
-                Filmstrip(clip: clip, directory: library.media, width: width)
+                Filmstrip(clip: clip, directory: library.media, width: width, height: height)
             }
-            Text(clip.name).font(.caption2.bold()).lineLimit(1)
+            Text(clip.name.replacingOccurrences(of: "Звук · ", with: ""))
+                .font(.system(size: 10, weight: .semibold)).lineLimit(1)
                 .padding(.horizontal, 5).padding(.vertical, 2)
                 .background(.black.opacity(0.65), in: Capsule())
-                .frame(maxHeight: .infinity, alignment: .bottomLeading)
-                .padding(3)
+                .frame(maxHeight: .infinity, alignment: clip.kind == .audio ? .topLeading : .bottomLeading)
+                .padding(5)
         }
-        .frame(width: width, height: 45)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.2)).allowsHitTesting(false) }
         .contentShape(Rectangle())
     }
 
@@ -4009,19 +4263,20 @@ struct Editor: View {
 
     private func cursorSourceTime(_ clip: Clip) -> Double {
         let position = project.offset(of: clip.id) ?? clip.position
-        return keyUnderCursor(clip)?.sourceTime ?? clip.sourceTime(at: time - position)
+        return clip.sourceTime(at: time - position)
     }
 
     private func storeMotion(_ clip: Clip, _ value: MotionKey) {
-        let sourceTime = cursorSourceTime(clip)
+        let sourceTime = keyUnderCursor(clip)?.sourceTime ?? cursorSourceTime(clip)
         edit { $0.updateVisualClip(clip.id) { $0.setMotionKey(value, at: sourceTime) } }
     }
 
     private func toggleMotionKey(_ clip: Clip) {
-        guard canSetMotionKey(clip) else { return }
+        let currentKey = keyUnderCursor(clip)
+        guard currentKey != nil || canSetMotionKey(clip) else { return }
         let sourceTime = cursorSourceTime(clip)
         player.pause()
-        if let key = keyUnderCursor(clip) {
+        if let key = currentKey {
             edit { draft in
                 draft.updateVisualClip(clip.id) { $0.removeMotionKey(key) }
             }
@@ -4771,8 +5026,9 @@ private struct CenteredTimeline<Tracks: View>: View {
         .contentMargins(.horizontal, 0)
         .overlay(alignment: .top) {
             VStack(spacing: 0) {
-                Image(systemName: "arrowtriangle.down.fill").font(.system(size: 13, weight: .heavy))
-                    .frame(width: 27, height: 29)
+                RoundedRectangle(cornerRadius: 1)
+                    .frame(width: 8, height: 6)
+                    .frame(width: 27, height: 37, alignment: .bottom)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 1).onChanged { value in
                         if dragStart == nil { dragStart = time }
@@ -4782,8 +5038,8 @@ private struct CenteredTimeline<Tracks: View>: View {
                         dragStart = nil
                     })
                     .accessibilityLabel("Перетащить курсор")
-                Rectangle().frame(width: 2).allowsHitTesting(false)
-            }.foregroundStyle(accent)
+                Rectangle().frame(width: 1).allowsHitTesting(false)
+            }.foregroundStyle(editorInk)
         }
         .scrollPosition($scroll)
         .onAppear { scroll.scrollTo(x: time * scale) }
