@@ -72,11 +72,10 @@ struct ProjectsView: View {
     @State private var deleting: EditProject?
     @State private var renaming: EditProject?
     @State private var name = ""
-    @State private var choosingTemplate = false
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
+            List {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Ритмокадр").font(.system(size: 44, weight: .black, design: .rounded))
                     Text("Проекты").font(.title2.bold()).foregroundStyle(.secondary)
@@ -88,34 +87,44 @@ struct ProjectsView: View {
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 55)
                             .background(accent, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.black)
                     }
-                    Button { choosingTemplate = true } label: {
-                        Label("Готовые шаблоны", systemImage: "rectangle.grid.1x2")
-                            .font(.headline).frame(maxWidth: .infinity, minHeight: 48)
-                            .background(surface, in: RoundedRectangle(cornerRadius: 14))
-                    }.buttonStyle(.plain)
-                    ForEach(library.projects) { project in
-                        HStack(spacing: 12) {
-                            NavigationLink(value: project.id) {
-                                HStack {
-                                    ProjectCover(project: project, directory: library.media)
-                                        .frame(width: 70, height: 58).clipShape(RoundedRectangle(cornerRadius: 10))
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        Text(project.name).font(.headline)
-                                        Text("\(stamp(project.duration)) · \(project.modified.formatted(date: .abbreviated, time: .shortened))")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                }.foregroundStyle(.primary)
-                            }.buttonStyle(.plain)
-                            Menu {
-                                Button("Переименовать") { name = project.name; renaming = project }
-                                Button("Дублировать") { library.duplicate(project) }
-                                Button("Удалить", role: .destructive) { deleting = project }
-                            } label: { Image(systemName: "ellipsis.circle").font(.title2).padding(6) }
-                        }.padding(10).background(surface, in: RoundedRectangle(cornerRadius: 16))
+                    .buttonStyle(.plain)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 20, leading: 20, bottom: 12, trailing: 20))
+                ForEach(library.projects) { project in
+                    HStack(spacing: 12) {
+                        NavigationLink(value: project.id) {
+                            HStack {
+                                ProjectCover(project: project, directory: library.media)
+                                    .frame(width: 70, height: 58).clipShape(RoundedRectangle(cornerRadius: 10))
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(project.name).font(.headline)
+                                    Text("\(stamp(project.duration)) · \(project.modified.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }.foregroundStyle(.primary)
+                        }.buttonStyle(.plain)
+                        Menu {
+                            Button("Переименовать") { name = project.name; renaming = project }
+                            Button("Дублировать") { library.duplicate(project) }
+                        } label: { Image(systemName: "ellipsis.circle").font(.title2).padding(6) }
                     }
-                }.padding(20)
+                    .padding(10)
+                    .background(surface, in: RoundedRectangle(cornerRadius: 16))
+                    .listRowInsets(EdgeInsets(top: 5, leading: 20, bottom: 5, trailing: 20))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button { deleting = project } label: { Label("Удалить", systemImage: "trash") }
+                            .tint(.red)
+                    }
+                    .accessibilityAction(named: "Удалить проект") { deleting = project }
+                }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             #if DEBUG
             .task {
                 guard ProcessInfo.processInfo.arguments.contains("--timeline-demo"), path.isEmpty else { return }
@@ -127,14 +136,6 @@ struct ProjectsView: View {
                 }
             }
             #endif
-            .sheet(isPresented: $choosingTemplate) {
-                StarterTemplatePicker { template in
-                    do {
-                        let project = try template.makeProject(media: library.media)
-                        if library.save(project) { path.append(project.id) }
-                    } catch { library.error = error.localizedDescription }
-                }
-            }
             .navigationDestination(for: UUID.self) { id in
                 if let project = library.projects.first(where: { $0.id == id }) {
                     Editor(project: project, library: library)
@@ -151,8 +152,11 @@ struct ProjectsView: View {
                 }
                 Button("Отмена", role: .cancel) {}
             }
-            .confirmationDialog("Удалить проект?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { project in
-                Button("Удалить «\(project.name)»", role: .destructive) { library.delete(project) }
+            .alert("Удалить проект?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { project in
+                Button("Отмена", role: .cancel) {}
+                Button("Удалить", role: .destructive) { library.delete(project) }
+            } message: { project in
+                Text("Проект «\(project.name)» будет удалён.")
             }
         }
     }
@@ -734,6 +738,8 @@ struct Editor: View {
                 .onChange(of: selected) { _, selected in
                     if project.audio.contains(where: { $0.id == selected }) {
                         reader.scrollTo(Lane.audio.rawValue, anchor: .center)
+                    } else if project.overlays.contains(where: { $0.id == selected }) {
+                        reader.scrollTo(Lane.overlay.rawValue, anchor: .bottom)
                     }
                 }
         }
@@ -2754,21 +2760,29 @@ struct Editor: View {
         tool = .edit
     }
 
+    private var showsSoundAndTextTracks: Bool {
+        multiSelecting || active?.kind != .video
+    }
+
     private var timelineWithTrackHeaders: some View {
         HStack(alignment: .top, spacing: 0) {
             VStack(spacing: 0) {
                 Color.clear.frame(height: 37)
                 if !project.primary.isEmpty {
                     trackHeader("film", height: 82, label: "Видео")
-                    if !(project.timelineEffects ?? []).isEmpty { trackHeader("sparkles", height: 28, label: "Эффекты") }
                 }
                 if !project.overlays.isEmpty { trackHeader("square.on.square", height: 82, label: "Наложения") }
-                trackHeader("music.note", height: 60, label: "Звук")
-                if project.titleLanes.isEmpty {
-                    trackHeader("textformat", height: 53, label: "Текст")
-                } else {
-                    ForEach(project.titleLanes.indices, id: \.self) { _ in
+                if !project.primary.isEmpty, !(project.timelineEffects ?? []).isEmpty {
+                    trackHeader("sparkles", height: 28, label: "Эффекты")
+                }
+                if showsSoundAndTextTracks {
+                    trackHeader("music.note", height: 60, label: "Звук")
+                    if project.titleLanes.isEmpty {
                         trackHeader("textformat", height: 53, label: "Текст")
+                    } else {
+                        ForEach(project.titleLanes.indices, id: \.self) { _ in
+                            trackHeader("textformat", height: 53, label: "Текст")
+                        }
                     }
                 }
             }.frame(width: 42)
@@ -2812,22 +2826,26 @@ struct Editor: View {
                         .overlay(alignment: .leading) {
                             if timelineTrim == nil && !multiSelecting { cutLane }
                         }
-                    if !(project.timelineEffects ?? []).isEmpty { effectsLane }
                 }
-                if !project.overlays.isEmpty { clipLane(project.overlays, track: .overlay, color: .purple) }
-                if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: Color(red: 0.22, green: 0.39, blue: 0.35)).id(Lane.audio.rawValue) }
-                else {
-                    quickLane("Добавить аудио", icon: "plus", height: 60) {
-                        openFiles(.audio)
+                if !project.overlays.isEmpty {
+                    clipLane(project.overlays, track: .overlay, color: .purple).id(Lane.overlay.rawValue)
+                }
+                if !project.primary.isEmpty, !(project.timelineEffects ?? []).isEmpty { effectsLane }
+                if showsSoundAndTextTracks {
+                    if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: Color(red: 0.22, green: 0.39, blue: 0.35)).id(Lane.audio.rawValue) }
+                    else {
+                        quickLane("Добавить аудио", icon: "plus", height: 60) {
+                            openFiles(.audio)
+                        }
                     }
-                }
-                let lanes = project.titleLanes
-                if !lanes.isEmpty {
-                    ForEach(lanes.indices, id: \.self) { index in titleLane(lanes[index]) }
-                } else {
-                    quickLane("Добавить текст", icon: "plus", height: 53) {
-                        let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
-                        if let clip { addTitle(to: clip) }
+                    let lanes = project.titleLanes
+                    if !lanes.isEmpty {
+                        ForEach(lanes.indices, id: \.self) { index in titleLane(lanes[index]) }
+                    } else {
+                        quickLane("Добавить текст", icon: "plus", height: 53) {
+                            let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
+                            if let clip { addTitle(to: clip) }
+                        }
                     }
                 }
                 ZStack(alignment: .leading) {
@@ -3127,7 +3145,7 @@ struct Editor: View {
                             dragging = clip.id
                             return NSItemProvider(object: clip.id.uuidString as NSString)
                         }
-                        .onDrop(of: [.text], isTargeted: nil) { _ in
+                        .onDrop(of: sequential ? [.text] : [], isTargeted: nil) { _ in
                             guard !locked, let dragging, dragging != clip.id, sequential else { return false }
                             self.dragging = nil
                             return moveTimelineClips(dragging, to: position, before: clip.id)
@@ -3159,14 +3177,24 @@ struct Editor: View {
                 }
             }
         }.frame(height: laneHeight)
-            .background(timelineSurface)
+            .background { timelineSurface.onTapGesture(perform: clearSelection) }
             .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
             .dropDestination(for: String.self) { items, location in
-                guard !sequential, !locked, let payload = items.first, let id = UUID(uuidString: payload),
+                guard !locked, let payload = items.first, let id = UUID(uuidString: payload),
                       clips.contains(where: { $0.id == id }) else { return false }
-                let limit = clips.contains(where: { $0.id == id && $0.kind == .audio }) ? project.timelineDuration : project.duration
-                let position = min(max(0, limit - 0.04), max(0, snapped(location.x / scale, includeCursor: true)))
+                let requested = max(0, location.x / scale)
+                let position: Double
+                switch track {
+                case .overlay:
+                    guard project.overlays.contains(where: { $0.id == id }) else { return false }
+                    position = project.overlayStart(at: requested)
+                case .audio:
+                    guard project.audio.contains(where: { $0.id == id }) else { return false }
+                    position = min(max(0, project.timelineDuration - 0.04), max(0, snapped(requested, includeCursor: true)))
+                case .video, .titles, .effects:
+                    return false
+                }
                 dragging = nil
                 return moveTimelineClips(id, to: position)
             }
@@ -3179,7 +3207,7 @@ struct Editor: View {
             key.sourceTime >= clip.sourceStart && key.sourceTime <= clip.sourceEnd &&
                 range.lowerBound + clip.elapsed(at: key.sourceTime) <= range.upperBound + 0.001
         }
-        return ZStack(alignment: .topLeading) {
+        return ZStack(alignment: .leading) {
             Color.clear.allowsHitTesting(false)
             if let draft = motionStudio, draft.clipID == clip.id,
                let left = keys.first(where: { $0.id == draft.leftID }),
@@ -3320,8 +3348,11 @@ struct Editor: View {
             control("Начало источника", clip.sourceStart, 0...max(0.001, clip.sourceEnd - 0.04)) { set(clip.id, \.sourceStart, $0) }
             control("Конец источника", clip.sourceEnd, (clip.sourceStart + 0.04)...max(clip.sourceStart + 0.041, clip.sourceLength)) { set(clip.id, \.sourceEnd, $0) }
             if !isMain && project.duration > 0 {
-                control("Позиция", clip.position, 0...max(0.001, project.duration - 0.04)) {
-                    set(clip.id, \.position, min(max(0, project.duration - 0.04), snapped($0, includeCursor: true)))
+                let isOverlay = project.overlays.contains(where: { $0.id == clip.id })
+                let last = isOverlay ? project.lastOverlayStart : max(0, project.duration - 0.04)
+                control("Позиция", clip.position, 0...max(0.001, last)) { value in
+                    let position = isOverlay ? project.overlayStart(at: value) : min(last, max(0, snapped(value, includeCursor: true)))
+                    moveTimelineClips(clip.id, to: position)
                 }
             }
         }
@@ -4584,7 +4615,7 @@ struct Editor: View {
                     if clip.kind == .audio {
                         placed.position = time < project.timelineDuration - 0.04 ? time : 0
                     } else if lane == .overlay {
-                        placed.position = min(time, max(0, project.duration - 0.04))
+                        placed.position = project.overlayStart(at: time)
                         placed.zoom = 0.55
                     }
                     if (lane == .audio && clip.kind != .audio) || (lane == .overlay && clip.kind == .audio) {
@@ -4599,7 +4630,7 @@ struct Editor: View {
                         try? FileManager.default.removeItem(at: library.media.appendingPathComponent(placed.file))
                         throw EditError.message("Материал скопирован, но не удалось сохранить дорожку в проекте.")
                     }
-                    if clip.kind == .audio {
+                    if clip.kind == .audio || lane == .overlay {
                         selectCanvasClip(placed)
                         if time != placed.position { seek(placed.position) }
                     } else {

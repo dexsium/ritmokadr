@@ -1009,6 +1009,13 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     var frameStep: Double { 1 / Double(max(1, fps)) }
 
+    var lastOverlayStart: Double { max(0, duration - frameStep) }
+
+    func overlayStart(at time: Double) -> Double {
+        guard time.isFinite else { return 0 }
+        return timelineTime(min(lastOverlayStart, max(0, time))).seconds
+    }
+
     func cutIndex(from left: UUID, to right: UUID) -> Int? {
         guard let index = primary.firstIndex(where: { $0.id == left }),
               primary.indices.contains(index + 1), primary[index + 1].id == right else { return nil }
