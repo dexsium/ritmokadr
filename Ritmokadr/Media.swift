@@ -1040,10 +1040,12 @@ actor StillClock {
 }
 
 enum Exporter {
-    static func write(_ plan: RenderPlan, to output: URL, progress: @escaping (Double) -> Void) async throws {
+    static func write(_ plan: RenderPlan, to output: URL, timeRange: CMTimeRange? = nil, progress: @escaping (Double) -> Void) async throws {
         try Task.checkCancellation()
         if plan.cancellation?.isCancelled == true { throw CancellationError() }
         let reader = try AVAssetReader(asset: plan.asset)
+        let range = timeRange ?? CMTimeRange(start: .zero, duration: plan.asset.duration)
+        if timeRange != nil { reader.timeRange = range }
         plan.cancellation?.onCancel {
             DispatchQueue.global(qos: .userInitiated).async { reader.cancelReading() }
         }
@@ -1106,8 +1108,7 @@ enum Exporter {
         guard reader.startReading(), writer.startWriting() else {
             throw reader.error ?? writer.error ?? EditError.message("Не удалось начать экспорт.")
         }
-        writer.startSession(atSourceTime: .zero)
-        let duration = plan.asset.duration
+        writer.startSession(atSourceTime: range.start)
         var ended = Set<Int>()
         var wroteVideo = false
         while ended.count < streams.count {
@@ -1132,13 +1133,13 @@ enum Exporter {
                 if index == 0 {
                     wroteVideo = true
                     plan.audit?.appended(sample)
-                    progress(min(0.99, sample.presentationTimeStamp.seconds / duration.seconds))
+                    progress(min(0.99, (sample.presentationTimeStamp.seconds - range.start.seconds) / range.duration.seconds))
                 }
             }
             if !advanced { try await Task.sleep(nanoseconds: 4_000_000) }
         }
         guard wroteVideo, reader.status == .completed else { throw reader.error ?? EditError.message("Чтение исходников было прервано.") }
-        writer.endSession(atSourceTime: duration)
+        writer.endSession(atSourceTime: range.end)
         await writer.finishWriting()
         try Task.checkCancellation()
         if plan.cancellation?.isCancelled == true { throw CancellationError() }
@@ -1183,6 +1184,14 @@ enum ExportSmoke {
             }
             project.primary.append(Clip(file: url.lastPathComponent, name: "Клип \(index + 1)", kind: .video,
                                         sourceLength: 2, sourceEnd: 2))
+        }
+        let mediaClips = project.primary
+        for _ in 0..<2 {
+            project.primary += mediaClips.map { clip in
+                var copy = clip
+                copy.id = UUID()
+                return copy
+            }
         }
         return project
     }

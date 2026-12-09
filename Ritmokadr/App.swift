@@ -479,6 +479,7 @@ private struct PreviewRequest: Equatable {
     let comparison: Bool
     let profile: OutputProfile
     let proxies: [String: URL]
+    let transitionRange: ClosedRange<Double>?
 }
 
 private struct CanvasAlignment: OptionSet {
@@ -509,6 +510,7 @@ struct Editor: View {
     @State private var observer: Any?
     @State private var preparedPreview: PreparedPreview?
     @State private var renderedPreviewURL: URL?
+    @State private var renderedPreviewRange: ClosedRange<Double>?
     @State private var previewProxies: [String: URL] = [:]
     @State private var heldClipProjection: ClipPreviewProjection?
     @State private var selected: UUID?
@@ -817,6 +819,7 @@ struct Editor: View {
                 player.replaceCurrentItem(with: nil)
                 try? FileManager.default.removeItem(at: renderedPreviewURL)
                 self.renderedPreviewURL = nil
+                renderedPreviewRange = nil
             }
             heldClipProjection = nil
         }
@@ -1423,51 +1426,30 @@ struct Editor: View {
 
     #if DEBUG
     private func recordTimelineDemo() async {
-        guard let clip = project.primary.first, project.primary.count > 1 else { return }
-        func pause(_ milliseconds: Int = 1100) async {
-            try? await Task.sleep(for: .milliseconds(milliseconds))
-        }
-        for _ in 0..<80 {
-            if player.currentItem?.status == .readyToPlay { break }
-            await pause(250)
-        }
-        guard player.currentItem?.status == .readyToPlay else { return }
-        selectCanvasClip(clip)
-        seek(0.25)
-        await pause()
-        guard let selected = selectedVisualClip else { return }
-        toggleMotionKey(selected)
-        await pause()
-        seek(0.85)
-        await pause()
-        if let selected = selectedVisualClip { toggleMotionKey(selected) }
-        await pause()
-        seek(0.25)
-        await pause()
-        guard let selected = selectedVisualClip, keyUnderCursor(selected) != nil else { return }
-        toggleMotionKey(selected)
-        await pause()
-        undoEdit()
-        await pause()
-        redoEdit()
-        await pause()
-        self.selected = nil
-        tool = nil
-        await pause()
-        openTransition(0)
-        await pause()
+        let index = 6
+        guard project.duration > 12, project.primary.indices.contains(index + 1) else { return }
+        let left = project.primary[index].id
+        let right = project.primary[index + 1].id
+        openTransition(index)
+        try? await Task.sleep(for: .seconds(2))
         chooseTransition(.wipe)
-        for _ in 0..<100 {
-            if player.rate > 0, player.currentTime().seconds > 1.65 { break }
-            await pause(150)
+        guard let boundary = previewRequest.project.offset(of: right), boundary > 12 else { return }
+        var playedAcrossCut = false
+        for _ in 0..<180 {
+            if player.rate > 0, time > boundary + 0.5, let renderedPreviewRange,
+               renderedPreviewRange.upperBound - renderedPreviewRange.lowerBound < 3 {
+                playedAcrossCut = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(150))
         }
-        guard player.rate > 0, player.currentTime().seconds > 1.65 else { return }
-        await pause(1800)
+        guard playedAcrossCut else { return }
+        try? await Task.sleep(for: .seconds(3))
         if let draft = materialDraft { edit { draft.apply(to: &$0) } }
         closeMaterial()
-        await pause()
-        openTransition(0)
-        await pause(1800)
+        guard project.cutIndex(from: left, to: right) == index, project.crossfade(after: index) > 0 else { return }
+        openTransition(index)
+        try? await Task.sleep(for: .seconds(2))
         guard materialDraft?.transition == .wipe else { return }
         try? "PASS\n".write(to: URL.documentsDirectory.appendingPathComponent("TimelineDemo.txt"),
                              atomically: true, encoding: .utf8)
@@ -3671,7 +3653,7 @@ struct Editor: View {
         time = min(duration, max(0, snap ? snapped(value) : value))
         let frame = player.currentItem?.videoComposition?.frameDuration.seconds ?? 0
         let displayedTime = min(time, max(0, duration - frame))
-        player.seek(to: timelineTime(displayedTime), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: previewItemTime(displayedTime), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     private func stepFrame(_ direction: Int32) {
@@ -3711,7 +3693,8 @@ struct Editor: View {
         video.coverFile = nil
         video.exportBitrate = nil
         return PreviewRequest(project: video, comparison: compare, profile: profile,
-                              proxies: compare || profile.hdr || project.preferOriginalPreview == true ? [:] : previewProxies)
+                              proxies: compare || profile.hdr || project.preferOriginalPreview == true ? [:] : previewProxies,
+                              transitionRange: transitionPreviewRange(in: video))
     }
 
     private var previewProxySources: [String] {
@@ -3735,22 +3718,30 @@ struct Editor: View {
 
     private func observePlayback(_ source: AVPlayer) {
         observer = source.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { value in
+            let position = value.seconds + (renderedPreviewRange?.lowerBound ?? 0)
             if (curveAutoplay || cutAutoplay), !curveDragActive, let range = curveLoopRange,
-               value.seconds >= range.upperBound - min(project.frameStep, (range.upperBound - range.lowerBound) / 3) {
+               position >= range.upperBound - min(project.frameStep, (range.upperBound - range.lowerBound) / 3) {
                 playCurveInterval(restart: true)
                 return
             }
-            if source.rate != 0 { time = value.seconds }
+            if source.rate != 0, position.isFinite { time = position }
         }
     }
 
+    private func transitionPreviewRange(in video: EditProject) -> ClosedRange<Double>? {
+        guard let draft = materialDraft, case .cut(let left, let right) = draft.target,
+              let index = video.cutIndex(from: left, to: right), let start = video.offset(of: right),
+              let leftStart = video.offset(of: left) else { return nil }
+        return max(0, start - 0.5)...min(video.duration, leftStart + video.primary[index].length + 0.5)
+    }
+
+    private func previewItemTime(_ position: Double) -> CMTime {
+        guard let range = renderedPreviewRange else { return timelineTime(position) }
+        return timelineTime(max(0, min(position, range.upperBound - project.frameStep) - range.lowerBound))
+    }
+
     private var curveLoopRange: ClosedRange<Double>? {
-        if let draft = materialDraft, case .cut(let left, let right) = draft.target {
-            let video = previewRequest.project
-            guard let index = video.cutIndex(from: left, to: right), let start = video.offset(of: right),
-                  let end = video.offset(of: left).map({ $0 + video.primary[index].length }) else { return nil }
-            return max(0, start - 0.5)...min(video.duration, end + 0.5)
-        }
+        if let range = previewRequest.transitionRange { return range }
         guard let id = motionStudio?.clipID ?? speedStudio?.clipID else { return nil }
         guard var clip = clips.first(where: { $0.id == id }) else { return nil }
         let offset = project.offset(of: id) ?? clip.position
@@ -3794,13 +3785,13 @@ struct Editor: View {
     private func playCurveInterval(restart: Bool) {
         guard curveAutoplay || cutAutoplay, !curveDragActive, !curveLoopSeeking, let range = curveLoopRange else { return }
         let source = player
-        if !restart, range.contains(source.currentTime().seconds) {
+        if !restart, range.contains(source.currentTime().seconds + (renderedPreviewRange?.lowerBound ?? 0)) {
             source.play()
             return
         }
         curveLoopSeeking = true
         time = range.lowerBound
-        source.seek(to: timelineTime(range.lowerBound), toleranceBefore: .zero, toleranceAfter: .zero) { reached in
+        source.seek(to: previewItemTime(range.lowerBound), toleranceBefore: .zero, toleranceAfter: .zero) { reached in
             DispatchQueue.main.async {
                 curveLoopSeeking = false
                 guard reached, source === player, curveAutoplay || cutAutoplay, !curveDragActive else { return }
@@ -3819,20 +3810,27 @@ struct Editor: View {
         let plan = try await RenderPlan.make(request.project, media: library.media, comparison: request.comparison,
                                              profile: profile, preview: true, interactiveTitles: true,
                                              previewProxies: request.proxies)
-        try await Exporter.write(plan, to: url) { _ in }
+        let window = request.transitionRange.map { window in
+            let frame = plan.video.frameDuration.seconds
+            let start = timelineTime(floor(window.lowerBound / frame) * frame)
+            let end = min(plan.asset.duration, timelineTime(ceil(window.upperBound / frame) * frame))
+            return CMTimeRange(start: start, end: end)
+        }
+        try await Exporter.write(plan, to: url, timeRange: window) { _ in }
         guard !Task.isCancelled, request == previewRequest else { throw CancellationError() }
         let item = AVPlayerItem(url: url)
-        replacePreviewItem(item, renderedAt: url)
+        replacePreviewItem(item, renderedAt: url, range: window.map { $0.start.seconds...$0.end.seconds })
         installed = true
         return item
     }
 
-    private func replacePreviewItem(_ item: AVPlayerItem, renderedAt url: URL? = nil) {
+    private func replacePreviewItem(_ item: AVPlayerItem, renderedAt url: URL? = nil, range: ClosedRange<Double>? = nil) {
         let previous = renderedPreviewURL
         player.pause()
         if observer == nil { observePlayback(player) }
         player.replaceCurrentItem(with: item)
         renderedPreviewURL = url
+        renderedPreviewRange = range
         if let previous { try? FileManager.default.removeItem(at: previous) }
     }
 
@@ -3880,7 +3878,7 @@ struct Editor: View {
             if player.currentItem == nil || cutPanel || renderedPreviewURL != nil {
                 let item = plan.playerItem()
                 #if targetEnvironment(simulator)
-                let renderFirst = shortVisual && !request.comparison
+                let renderFirst = (shortVisual || request.transitionRange != nil) && !request.comparison
                 #else
                 let renderFirst = false
                 #endif
@@ -3888,7 +3886,7 @@ struct Editor: View {
                     _ = try await makeRenderedPreview(request)
                 } else {
                     replacePreviewItem(item)
-                    if shortVisual, try await waitForPreviewItem(item) == false {
+                    if shortVisual || request.transitionRange != nil, try await waitForPreviewItem(item) == false {
                         _ = try await makeRenderedPreview(request)
                     }
                 }
@@ -3898,7 +3896,7 @@ struct Editor: View {
                     curveLoopSeeking = false
                     playCurveInterval(restart: true)
                 } else {
-                    player.seek(to: timelineTime(latestPosition), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+                    player.seek(to: previewItemTime(latestPosition), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
                 }
                 return
             }
