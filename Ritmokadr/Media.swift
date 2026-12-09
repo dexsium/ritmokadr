@@ -1158,6 +1158,35 @@ enum Exporter {
 
 #if DEBUG
 enum ExportSmoke {
+    static func timelineDemoProject(media: URL) async throws -> EditProject {
+        var project = EditProject()
+        project.name = "Проверка таймлайна"
+        project.canvas = .landscape
+        let size = CGSize(width: 640, height: 360)
+        for (index, color) in [UIColor.systemTeal, .systemOrange, .systemPurple].enumerated() {
+            let url = media.appendingPathComponent("timeline-\(UUID().uuidString).mp4")
+            try await writeDiagnosticVideo(to: url, size: size, frames: 48, fps: 24, bitrate: 1_500_000) { frame in
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    color.setFill()
+                    UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+                    UIColor.white.setFill()
+                    UIBezierPath(ovalIn: CGRect(x: 70 + CGFloat(frame) * 8, y: 130, width: 100, height: 100)).fill()
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.boldSystemFont(ofSize: 44), .foregroundColor: UIColor.white
+                    ]
+                    ("Клип \(index + 1)" as NSString).draw(at: CGPoint(x: 30, y: 30), withAttributes: attrs)
+                }
+                guard let frame = image.cgImage else { throw EditError.message("Не удалось создать кадр проверки.") }
+                return CIImage(cgImage: frame)
+            }
+            project.primary.append(Clip(file: url.lastPathComponent, name: "Клип \(index + 1)", kind: .video,
+                                        sourceLength: 2, sourceEnd: 2))
+        }
+        return project
+    }
+
     static func run() async {
         let report = URL.documentsDirectory.appendingPathComponent("ExportSmoke.txt")
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

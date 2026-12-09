@@ -112,13 +112,7 @@ struct ProjectsView: View {
             .task {
                 guard ProcessInfo.processInfo.arguments.contains("--timeline-demo"), path.isEmpty else { return }
                 do {
-                    var demo = try StarterTemplate.review.makeProject(media: library.media)
-                    demo.name = "Проверка таймлайна"
-                    demo.captions = []
-                    for index in demo.primary.indices {
-                        demo.primary[index].transition = nil
-                        demo.primary[index].transitionMaterial = nil
-                    }
+                    let demo = try await ExportSmoke.timelineDemoProject(media: library.media)
                     if library.save(demo) { path.append(demo.id) }
                 } catch {
                     library.error = error.localizedDescription
@@ -1427,7 +1421,11 @@ struct Editor: View {
         func pause(_ milliseconds: Int = 1100) async {
             try? await Task.sleep(for: .milliseconds(milliseconds))
         }
-        await pause(1800)
+        for _ in 0..<20 {
+            if player.currentItem?.status == .readyToPlay { break }
+            await pause(250)
+        }
+        guard player.currentItem?.status == .readyToPlay else { return }
         selectCanvasClip(clip)
         seek(0.25)
         await pause()
@@ -3833,7 +3831,9 @@ struct Editor: View {
             guard !Task.isCancelled, request == previewRequest else { return }
             if reached {
                 preparedPreview = PreparedPreview(player: candidate, request: request, time: requestedTime)
-                if request.project.primary.isEmpty { activatePreview(candidate) }
+                if player.currentItem == nil || request.project.primary.isEmpty {
+                    activatePreview(candidate)
+                }
             } else {
                 heldClipProjection = nil
                 self.error = "Не удалось обновить кадр предпросмотра."
