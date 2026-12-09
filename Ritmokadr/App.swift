@@ -2478,19 +2478,25 @@ struct Editor: View {
 
     private var keyframeButton: some View {
         let clip = selectedVisualClip
-        let onKey = clip.map { canSetMotionKey($0) && $0.keyframe(at: cursorSourceTime($0)) != nil } ?? false
+        let enabled = clip.map(canSetMotionKey) ?? false
+        let onKey = clip.flatMap(keyUnderCursor) != nil
         return Button {
             if let clip { toggleMotionKey(clip) }
         } label: {
-            ZStack {
-                Image(systemName: "diamond").font(.system(size: 23, weight: .medium))
-                Image(systemName: onKey ? "minus" : "plus").font(.system(size: 8, weight: .bold))
-            }
-                .foregroundStyle(onKey ? .red : .primary)
+            Image(systemName: "diamond")
+                .font(.system(size: 23, weight: .medium))
+                .overlay(alignment: .topLeading) {
+                    if enabled {
+                        Image(systemName: onKey ? "minus" : "plus")
+                            .font(.system(size: 8, weight: .bold))
+                            .offset(x: -5, y: -2)
+                    }
+                }
+                .foregroundStyle(Color.primary)
                 .frame(minWidth: 44, minHeight: 36)
                 .contentShape(Rectangle())
         }
-        .disabled(clip.map { !canSetMotionKey($0) } ?? true)
+        .disabled(!enabled)
         .accessibilityLabel(onKey ? "Удалить ключевой кадр" : "Добавить ключевой кадр")
     }
 
@@ -2903,7 +2909,7 @@ struct Editor: View {
                 } label: {
                     Image(systemName: "diamond.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(atKey ? .red : .white)
+                        .foregroundStyle(atKey ? Color.green : .white)
                         .shadow(color: .black, radius: 2)
                         .offset(x: (left - right) / 2)
                         .frame(width: max(1, left + right), height: 38)
