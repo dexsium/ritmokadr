@@ -2,13 +2,19 @@ name: iOS Unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner for the unsigned build
+        type: choice
+        options: [xcode-27, macos-26]
+        default: xcode-27
 
 permissions:
   contents: read
 
 jobs:
   unsigned:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
