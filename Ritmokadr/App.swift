@@ -5019,23 +5019,36 @@ private struct CenteredTimeline<Tracks: View>: View {
     @ViewBuilder let content: () -> Tracks
     @State private var scroll = ScrollPosition(x: 0)
     @State private var tracking = false
+    @State private var viewportWidth: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
+    @State private var scrubAnchor: CGFloat = 0
+    private let leadingInset: CGFloat = 6
+
+    private var cursorX: CGFloat {
+        min(max(0, viewportWidth - 1), max(0, leadingInset + time * scale - scrollOffset))
+    }
+
+    private func followCursor() {
+        scroll.scrollTo(x: max(0, leadingInset + time * scale - viewportWidth / 2))
+    }
     @State private var dragStart: Double?
 
     var body: some View {
         ScrollView(.horizontal) {
             content()
-                .containerRelativeFrame(.horizontal, alignment: .center) { size, _ in
-                    max(110, duration * scale + 14) + size
+                .padding(.leading, leadingInset)
+                .containerRelativeFrame(.horizontal, alignment: .leading) { size, _ in
+                    max(110, duration * scale + 14) + size / 2 + leadingInset
                 }
         }
         .contentMargins(.horizontal, 0)
-        .overlay(alignment: .top) {
+        .overlay(alignment: .topLeading) {
             VStack(spacing: 0) {
                 RoundedRectangle(cornerRadius: 1)
                     .frame(width: 8, height: 6)
                     .frame(width: 27, height: 37, alignment: .bottom)
                     .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 1).onChanged { value in
+                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global).onChanged { value in
                         if dragStart == nil { dragStart = time }
                         seek((dragStart ?? time) + value.translation.width / scale, false)
                     }.onEnded { value in
@@ -5044,25 +5057,35 @@ private struct CenteredTimeline<Tracks: View>: View {
                     })
                     .accessibilityLabel("Перетащить курсор")
                 Rectangle().frame(width: 1).allowsHitTesting(false)
-            }.foregroundStyle(editorInk)
+            }.foregroundStyle(editorInk).offset(x: cursorX - 13.5)
         }
+        .clipped()
         .scrollPosition($scroll)
-        .onAppear { scroll.scrollTo(x: time * scale) }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            viewportWidth = width
+            if !tracking { followCursor() }
+        }
+        .onAppear { followCursor() }
         .onScrollPhaseChange { _, phase in
             let wasTracking = tracking
             tracking = !trimming && (phase == .interacting || phase == .decelerating)
-            if wasTracking && !tracking && !trimming { seek(time, true) }
+            if tracking && !wasTracking { scrubAnchor = leadingInset + time * scale - scrollOffset }
+            if wasTracking && !tracking && !trimming {
+                seek(time, true)
+                followCursor()
+            }
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.x + geometry.contentInsets.leading
         } action: { _, offset in
-            if tracking && !trimming { seek(offset / scale, false) }
+            scrollOffset = offset
+            if tracking && !trimming { seek((offset + scrubAnchor - leadingInset) / scale, false) }
         }
-        .onChange(of: time) { _, time in
-            if !tracking || trimming { scroll.scrollTo(x: time * scale) }
+        .onChange(of: time) { _, _ in
+            if !tracking || trimming { followCursor() }
         }
-        .onChange(of: scale) { _, scale in
-            if !tracking || trimming { scroll.scrollTo(x: time * scale) }
+        .onChange(of: scale) { _, _ in
+            if !tracking || trimming { followCursor() }
         }
     }
 }
