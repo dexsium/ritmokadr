@@ -5,7 +5,8 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private let keyframeMarkerSide: CGFloat = 9
+private let keyframeMarkerWidth: CGFloat = 18
+private let playheadWidth: CGFloat = 1
 private let accent = Color(red: 215 / 255, green: 237 / 255, blue: 159 / 255)
 private let editorGraphite = Color(red: 16 / 255, green: 17 / 255, blue: 19 / 255)
 private let timelineSurface = Color(red: 21 / 255, green: 22 / 255, blue: 25 / 255)
@@ -14,7 +15,7 @@ private let transitionSurface = Color(red: 28 / 255, green: 30 / 255, blue: 34 /
 private let editorDivider = Color(red: 43 / 255, green: 45 / 255, blue: 50 / 255)
 private let editorInk = Color(red: 240 / 255, green: 240 / 255, blue: 238 / 255)
 private let editorSecondary = Color(red: 166 / 255, green: 169 / 255, blue: 179 / 255)
-private let activeKeyColor = Color(red: 255 / 255, green: 104 / 255, blue: 102 / 255)
+private let activeKeyColor = Color.green
 
 struct PhotoAsset: Transferable {
     let url: URL
@@ -534,6 +535,7 @@ struct Editor: View {
     @State private var pendingFileImport: FileImportRequest?
     @State private var compare = false
     @State private var pointsPerSecond = 62.0
+    @State private var previousKeyContact: UUID?
     @GestureState private var magnification = 1.0
     @State private var error: String?
     @State private var busy: String?
@@ -867,6 +869,9 @@ struct Editor: View {
         }
         #endif
         .task(id: previewRequest) { await refresh(previewRequest) }
+        .onChange(of: selectedVisualClip.flatMap(keyUnderCursor)?.id, initial: true) { _, id in
+            previousKeyContact = id
+        }
         .task(id: curveLoopRange) {
             try? await Task.sleep(for: .milliseconds(150))
             if !Task.isCancelled && curveAutoplay && !curveDragActive { playCurveInterval(restart: true) }
@@ -1567,21 +1572,40 @@ struct Editor: View {
             try? await Task.sleep(for: .milliseconds(200))
         }
         guard let selected = selectedVisualClip, player.currentItem?.status == .readyToPlay else { return }
-        seek(0.1)
+        guard let first = selected.motion?.first, let last = selected.motion?.last else { return }
+        let firstTime = keyProjectTime(first, in: selected).seconds
+        let lastTime = keyProjectTime(last, in: selected).seconds
+        seek(0.05)
         guard keyUnderCursor(selected) == nil, motionCurvePairs(selected).isEmpty else { return }
+        for zoom in [62.0, 130.0] {
+            pointsPerSecond = zoom
+            for sign in [-1.0, 1.0] {
+                seek(firstTime + sign * 9.4 / zoom)
+                guard keyUnderCursor(selected)?.id == first.id, motionCurvePairs(selected).isEmpty else { return }
+                seek(firstTime + sign * 9.8 / zoom)
+                guard keyUnderCursor(selected) == nil else { return }
+            }
+        }
+        pointsPerSecond = 14
+        let midpoint = (firstTime + lastTime) / 2
+        seek(midpoint + 0.02)
+        guard keyUnderCursor(selected)?.id == last.id else { return }
+        try? await Task.sleep(for: .milliseconds(150))
+        seek(midpoint)
+        guard keyUnderCursor(selected)?.id == last.id else { return }
+        pointsPerSecond = 62
         seek(0.8)
         guard keyUnderCursor(selected) == nil, motionCurvePairs(selected).count == 1 else { return }
         try? await Task.sleep(for: .milliseconds(600))
         await checkpoint("BetweenKeyframes")
-        guard let first = selected.motion?.first else { return }
-        seek(keyProjectTime(first, in: selected).seconds)
+        seek(firstTime + 9.4 / scale)
         guard keyUnderCursor(selected)?.id == first.id else { return }
         try? await Task.sleep(for: .milliseconds(600))
         await checkpoint("Montage")
         toggleMotionKey(selected)
         guard let afterDelete = selectedVisualClip, keyUnderCursor(afterDelete) == nil else { return }
         undoEdit()
-        guard selectedVisualClip?.motion?.count == 2 else { return }
+        guard selectedVisualClip?.motion?.first?.id == first.id, selectedVisualClip?.motion?.first?.sourceTime == first.sourceTime else { return }
         redoEdit()
         guard selectedVisualClip?.motion?.count == 1 else { return }
         seek(0.8)
@@ -2674,8 +2698,21 @@ struct Editor: View {
     }
 
     private func keyUnderCursor(_ clip: Clip) -> MotionKey? {
-        guard canSetMotionKey(clip) else { return nil }
-        return visibleMotionKeys(clip).first { keyProjectTime($0, in: clip) == timelineTime(time) }
+        guard selectedVisualClip?.id == clip.id, timelineTrim?.id != clip.id else { return nil }
+        let cursor = timelineTime(time)
+        // The clip and playhead share a horizontal origin and scroll offset.
+        // Subtract in project time before converting the distance to screen points.
+        func distance(_ key: MotionKey) -> Double {
+            abs(CMTimeSubtract(keyProjectTime(key, in: clip), cursor).seconds)
+        }
+        let nearest = visibleMotionKeys(clip).min { first, second in
+            let a = distance(first)
+            let b = distance(second)
+            return a == b ? first.id == previousKeyContact && second.id != previousKeyContact : a < b
+        }
+        let contactWidth = (keyframeMarkerWidth + playheadWidth) / 2
+        guard let nearest, distance(nearest) * scale <= contactWidth else { return nil }
+        return nearest
     }
 
     private func motionCurvePairs(_ clip: Clip) -> [(UUID, UUID)] {
@@ -2683,11 +2720,8 @@ struct Editor: View {
         let keys = allKeys.filter { $0.sourceTime >= clip.sourceStart && $0.sourceTime <= clip.sourceEnd }
         guard keys.count > 1 else { return [] }
         let cursor = cursorSourceTime(clip)
-        if let key = keyUnderCursor(clip), let index = keys.firstIndex(where: { $0.id == key.id }) {
-            return [index - 1, index].filter { $0 >= 0 && $0 + 1 < keys.count }
-                .map { (keys[$0].id, keys[$0 + 1].id) }
-        }
-        guard let right = keys.firstIndex(where: { $0.sourceTime > cursor }), right > 0 else { return [] }
+        guard keyUnderCursor(clip) == nil,
+              let right = keys.firstIndex(where: { $0.sourceTime > cursor }), right > 0 else { return [] }
         return [(keys[right - 1].id, keys[right].id)]
     }
 
@@ -2816,7 +2850,7 @@ struct Editor: View {
             }
             .overlay(alignment: .leading) {
                 if !centered {
-                    Rectangle().fill(accent).frame(width: 2).offset(x: time * scale).allowsHitTesting(false)
+                    Rectangle().fill(editorInk).frame(width: playheadWidth).offset(x: time * scale - playheadWidth / 2).allowsHitTesting(false)
                 }
             }
     }
@@ -3174,7 +3208,7 @@ struct Editor: View {
                         .overlay {
                             Rectangle().strokeBorder(atKey ? editorInk : editorDivider, lineWidth: 1.2)
                         }
-                        .frame(width: keyframeMarkerSide, height: keyframeMarkerSide)
+                        .frame(width: keyframeMarkerWidth / sqrt(2), height: keyframeMarkerWidth / sqrt(2))
                         .rotationEffect(.degrees(45))
                         .shadow(color: .black.opacity(0.65), radius: 2)
                         .offset(x: (left - right) / 2)
@@ -3333,8 +3367,8 @@ struct Editor: View {
             }
             control("Прозрачность", motion.opacity, 0...1) { changeMotion(clip, \.opacity, \.opacity, $0) }
             HStack {
-                let atKey = clip.keyframe(at: sourceTime) != nil
-                Button(atKey ? "Удалить ключ" : "Добавить ключ") { toggleMotionKey(clip) }.disabled(!canSetMotionKey(clip))
+                let atKey = keyUnderCursor(clip) != nil
+                Button(atKey ? "Удалить ключ" : "Добавить ключ") { toggleMotionKey(clip) }.disabled(!atKey && !canSetMotionKey(clip))
 
             }.buttonStyle(.bordered)
         }
@@ -4277,7 +4311,7 @@ struct Editor: View {
     }
 
     private func storeMotion(_ clip: Clip, _ value: MotionKey) {
-        let sourceTime = keyUnderCursor(clip)?.sourceTime ?? cursorSourceTime(clip)
+        let sourceTime = cursorSourceTime(clip)
         edit { $0.updateVisualClip(clip.id) { $0.setMotionKey(value, at: sourceTime) } }
     }
 
@@ -5057,7 +5091,7 @@ private struct CenteredTimeline<Tracks: View>: View {
                         dragStart = nil
                     })
                     .accessibilityLabel("Перетащить курсор")
-                Rectangle().frame(width: 1).allowsHitTesting(false)
+                Rectangle().frame(width: playheadWidth).allowsHitTesting(false)
             }.foregroundStyle(editorInk)
         }
         .scrollPosition($scroll)
