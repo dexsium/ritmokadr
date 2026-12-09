@@ -3898,7 +3898,7 @@ struct Editor: View {
                     curveLoopSeeking = false
                     playCurveInterval(restart: true)
                 } else {
-                    player.seek(to: timelineTime(latestPosition), toleranceBefore: .zero, toleranceAfter: .zero)
+                    player.seek(to: timelineTime(latestPosition), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
                 }
                 return
             }
