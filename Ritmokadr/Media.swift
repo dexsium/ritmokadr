@@ -460,6 +460,122 @@ enum MotionAnalysis {
     }
 }
 
+struct AudioWaveformPeaks: Codable, Sendable {
+    let secondsPerPeak: Double
+    let peaks: [Float]
+
+    func bars(for clip: Clip, count: Int) -> [Float] {
+        let segments = clip.speedSegments
+        let duration = segments.reduce(0) { $0 + $1.duration }
+        guard count > 0, duration > 0, !peaks.isEmpty else { return [] }
+        var index = 0
+        var segmentStart = 0.0
+        func sourceTime(_ elapsed: Double) -> Double {
+            while index + 1 < segments.count && elapsed > segmentStart + segments[index].duration {
+                segmentStart += segments[index].duration
+                index += 1
+            }
+            let segment = segments[index]
+            return min(segment.end, segment.start + max(0, elapsed - segmentStart) * segment.rate)
+        }
+        let interval = duration / Double(count)
+        var lower = sourceTime(0)
+        return (0..<count).map { bar in
+            let upper = sourceTime(Double(bar + 1) * interval)
+            let first = min(peaks.count, max(0, Int(floor(lower / secondsPerPeak))))
+            let end = min(peaks.count, max(first + 1, Int(ceil(upper / secondsPerPeak))))
+            lower = upper
+            return peaks[first..<end].max() ?? 0
+        }
+    }
+}
+
+actor AudioWaveformCache {
+    static let shared = AudioWaveformCache()
+    private let directory: URL
+    private var jobs: [String: Task<AudioWaveformPeaks, Error>] = [:]
+
+    init(directory: URL = URL.cachesDirectory.appendingPathComponent("Ritmokadr/Waveforms", isDirectory: true)) {
+        self.directory = directory
+    }
+
+    func peaks(for source: URL) async throws -> AudioWaveformPeaks {
+        let info = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let identity = "v1|\(source.standardizedFileURL.path)|\(info.fileSize ?? 0)|\(info.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0)"
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        if let job = jobs[key] { return try await job.value }
+        let directory = directory
+        let job = Task.detached(priority: .utility) {
+            let cached = directory.appendingPathComponent(key).appendingPathExtension("plist")
+            if let data = try? Data(contentsOf: cached),
+               let peaks = try? PropertyListDecoder().decode(AudioWaveformPeaks.self, from: data),
+               peaks.secondsPerPeak > 0, !peaks.peaks.isEmpty {
+                return peaks
+            }
+            let result = try await Self.decode(source)
+            if let data = try? PropertyListEncoder().encode(result) {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? data.write(to: cached, options: .atomic)
+            }
+            return result
+        }
+        jobs[key] = job
+        defer { jobs[key] = nil }
+        return try await job.value
+    }
+
+    private static func decode(_ source: URL) async throws -> AudioWaveformPeaks {
+        let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw EditError.message("В исходнике нет звуковой дорожки.")
+        }
+        let duration = try await track.load(.timeRange).end.seconds
+        guard duration.isFinite, duration > 0 else { throw EditError.message("Некорректная длительность звука.") }
+        let interval = max(0.005, duration / 360_000)
+        var peaks = [Float](repeating: 0, count: Int(ceil(duration / interval)))
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw EditError.message("Не удалось прочитать звуковую волну.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? EditError.message("Не удалось декодировать звук.") }
+        var samples: [Float] = []
+        var decoded = false
+        while let sample = output.copyNextSampleBuffer() {
+            guard let format = sample.formatDescription.flatMap(CMAudioFormatDescriptionGetStreamBasicDescription)?.pointee,
+                  let buffer = sample.dataBuffer, format.mSampleRate > 0 else { continue }
+            let channels = Int(format.mChannelsPerFrame)
+            let start = sample.presentationTimeStamp.seconds
+            let frames = CMSampleBufferGetNumSamples(sample)
+            let count = frames * channels
+            guard channels > 0, start.isFinite, count > 0 else { continue }
+            if samples.count < count { samples = [Float](repeating: 0, count: count) }
+            let bytes = count * MemoryLayout<Float>.stride
+            let status = samples.withUnsafeMutableBytes { destination in
+                CMBlockBufferCopyDataBytes(buffer, atOffset: 0, dataLength: bytes, destination: destination.baseAddress!)
+            }
+            guard status == kCMBlockBufferNoErr else { continue }
+            decoded = true
+            for frame in 0..<frames {
+                let position = start + Double(frame) / format.mSampleRate
+                guard position >= 0 else { continue }
+                let bucket = Int(position / interval)
+                guard bucket < peaks.count else { break }
+                for channel in 0..<channels {
+                    peaks[bucket] = max(peaks[bucket], min(1, abs(samples[frame * channels + channel])))
+                }
+            }
+        }
+        guard reader.status == .completed, decoded else { throw reader.error ?? EditError.message("Чтение звуковой волны прервано.") }
+        return AudioWaveformPeaks(secondsPerPeak: interval, peaks: peaks)
+    }
+}
+
 actor PreviewProxyCache {
     static let shared = PreviewProxyCache()
 
@@ -881,27 +997,6 @@ enum Media {
         return markers
     }
 
-    static func waveform(_ url: URL, clip: Clip) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
-        let rate = file.processingFormat.sampleRate
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 512) else { return [] }
-        let count = 80
-        var values: [Float] = []
-        for index in 0..<count {
-            try Task.checkCancellation()
-            let position = clip.sourceStart + Double(index) / Double(count) * (clip.sourceEnd - clip.sourceStart)
-            file.framePosition = min(file.length, AVAudioFramePosition(position * rate))
-            try file.read(into: buffer)
-            guard let channel = buffer.floatChannelData?.pointee, buffer.frameLength > 0 else {
-                values.append(0)
-                continue
-            }
-            let peak = (0..<Int(buffer.frameLength)).map { abs(channel[$0]) }.max() ?? 0
-            values.append(min(1, peak))
-        }
-        return values
-    }
-
     static func hasAudio(at url: URL) async throws -> Bool {
         let asset = AVURLAsset(url: url)
         return !(try await asset.loadTracks(withMediaType: .audio)).isEmpty
@@ -1186,9 +1281,9 @@ enum ExportSmoke {
                                         sourceLength: 2, sourceEnd: 2))
         }
         let audioURL = media.appendingPathComponent("timeline-\(UUID().uuidString).caf")
-        try fixtureAudio(to: audioURL)
-        project.audio = [Clip(file: audioURL.lastPathComponent, name: "Тестовый звук", kind: .audio,
-                              sourceLength: 1, sourceEnd: 1)]
+        try waveformFixture(to: audioURL)
+        project.audio = [Clip(file: audioURL.lastPathComponent, name: "Пауза и удар", kind: .audio,
+                              sourceLength: 4, sourceEnd: 4)]
         return project
     }
 
@@ -1381,6 +1476,7 @@ enum ExportSmoke {
             try await verifyExportResolutionWithSavedAI(in: folder, source: raw)
             try verifyAutomaticUpscalePolicy()
             try verifyTransitionPairBinding()
+            try await verifyWaveform(in: folder)
             try SuperResolution(backgroundSafe: true).verifyInferenceTiles()
             try verifyVideoOrientation()
             try await verifyMotionAndFlow(in: folder, source: raw)
@@ -1390,7 +1486,7 @@ enum ExportSmoke {
             try await verifyCatalog(in: folder, source: raw)
             try await verifyTextEffectExport(in: folder, source: raw)
             try await verifyAnimatedTitleExport(in: folder, source: raw)
-            let result = "PASS: audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries, eight effect variants in MP4, animated title in 1080p and 4K H.264, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
+            let result = "PASS: waveform silence, peak, trim, zoom and reopened cache; audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries, eight effect variants in MP4, animated title in 1080p and 4K H.264, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
             try result.write(to: report, atomically: true, encoding: .utf8)
         } catch {
             try? "FAIL: \(error.localizedDescription)".write(to: report, atomically: true, encoding: .utf8)
@@ -1736,6 +1832,53 @@ enum ExportSmoke {
         var legacy = try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
         legacy.motion = [a, c]
         try require(legacy.motionInterval(a, c, .scale).curve == .smooth, "Legacy drafts lost their original easing")
+    }
+
+    private static func waveformFixture(to url: URL) throws {
+        let rate = 48_000
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate * 4)),
+              let samples = buffer.floatChannelData?.pointee else { throw EditError.message("Waveform fixture unavailable") }
+        buffer.frameLength = AVAudioFrameCount(rate * 4)
+        for frame in 0..<Int(buffer.frameLength) {
+            let time = Double(frame) / Double(rate)
+            let amplitude = (2.40..<2.55).contains(time) ? 0.92 : ((0.15..<0.75).contains(time) ? 0.15 : 0)
+            samples[frame] = Float(amplitude * sin(2 * .pi * 200 * time))
+        }
+        let audio = try AVAudioFile(forWriting: url, settings: format.settings)
+        try audio.write(from: buffer)
+    }
+
+    private static func verifyWaveform(in folder: URL) async throws {
+        let source = folder.appendingPathComponent("waveform-pause-and-hit.caf")
+        let cacheDir = folder.appendingPathComponent("waveform-cache", isDirectory: true)
+        try waveformFixture(to: source)
+        let peaks = try await AudioWaveformCache(directory: cacheDir).peaks(for: source)
+        let clip = Clip(file: source.lastPathComponent, name: "Pause and hit", kind: .audio, sourceLength: 4, sourceEnd: 4)
+        func check(_ waveform: AudioWaveformPeaks, _ item: Clip, count: Int) throws {
+            let bars = waveform.bars(for: item, count: count)
+            let pause = Int(item.elapsed(at: 1.65) / item.length * Double(count))
+            let hit = Int(item.elapsed(at: 2.48) / item.length * Double(count))
+            try require(bars.count == count && bars.indices.contains(pause) && bars.indices.contains(hit)
+                        && bars[pause] < 0.002 && bars[hit] > 0.85,
+                        "Waveform peak or silence drifted away from source time")
+        }
+        try check(peaks, clip, count: 40)
+        try check(peaks, clip, count: 230)
+        let trimmed = clip.trimming(leading: true, by: 1, position: 0, sequential: false).clip
+        try check(peaks, trimmed, count: 65)
+        var moved = trimmed
+        moved.position = 2
+        moved.speed = 1.5
+        var project = EditProject()
+        project.audio = [moved]
+        let reopened = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
+        let stored = try await AudioWaveformCache(directory: cacheDir).peaks(for: source)
+        try require(stored.peaks == peaks.peaks, "Reopen did not retain the cached source peaks")
+        try check(stored, reopened.audio[0], count: 140)
+        var split = reopened.audio[0]
+        split.sourceStart = 1.5
+        try check(stored, split, count: 190)
     }
 
     private static func verifyTransitionPairBinding() throws {

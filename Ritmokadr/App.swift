@@ -3071,8 +3071,9 @@ struct Editor: View {
                         selectCanvasClip(clip)
                         if clip.kind != .audio { seekInside(visibleRange) }
                     }
+                    let shownClip = clip.kind == .audio ? mediaTrimPreview(clip, position: position, sequential: false)?.clip ?? clip : clip
                     Button(action: select) {
-                        mediaSegment(clip, width: width, height: cardHeight, color: color)
+                        mediaSegment(shownClip, width: width, height: cardHeight, color: color)
                             .overlay(alignment: .bottomTrailing) {
                                 if locked || clip.timelineGroupID != nil || groupSelected {
                                     Image(systemName: locked ? "lock.fill" : groupSelected ? "checkmark.circle.fill" : "link")
@@ -3206,9 +3207,9 @@ struct Editor: View {
 
     private func mediaSegment(_ clip: Clip, width: CGFloat, height: CGFloat, color: Color) -> some View {
         ZStack(alignment: .leading) {
-            color.opacity(0.55)
+            color.opacity(clip.kind == .audio ? 0.82 : 0.55)
             if clip.kind == .audio {
-                Waveform(clip: clip, directory: library.media).opacity(0.65).padding(.top, 14).padding(.horizontal, 3)
+                Waveform(clip: clip, directory: library.media).padding(.top, 16).padding(.bottom, 3)
             } else {
                 Filmstrip(clip: clip, directory: library.media, width: width, height: height)
             }
@@ -3225,12 +3226,16 @@ struct Editor: View {
         .contentShape(Rectangle())
     }
 
+    private func mediaTrimPreview(_ clip: Clip, position: Double, sequential: Bool) -> (clip: Clip, range: ClosedRange<Double>)? {
+        guard let trim = timelineTrim, trim.id == clip.id else { return nil }
+        let limit = sequential || clip.kind == .audio || project.primary.isEmpty ? nil : project.duration
+        return clip.trimming(leading: trim.leading, by: trim.translation / scale + timelineTrimTravel,
+                             position: position, sequential: sequential, visibleEnd: limit)
+    }
+
     private func mediaRangeWhileDragging(_ clip: Clip, range: ClosedRange<Double>,
                                          position: Double, sequential: Bool) -> ClosedRange<Double> {
-        guard let trim = timelineTrim, trim.id == clip.id else { return range }
-        let limit = sequential || clip.kind == .audio || project.primary.isEmpty ? nil : project.duration
-        let preview = clip.trimming(leading: trim.leading, by: trim.translation / scale + timelineTrimTravel,
-                                    position: position, sequential: sequential, visibleEnd: limit)
+        guard let trim = timelineTrim, let preview = mediaTrimPreview(clip, position: position, sequential: sequential) else { return range }
         if sequential && trim.leading {
             return preview.range.lowerBound...(preview.range.lowerBound + preview.clip.length)
         }
@@ -4989,22 +4994,31 @@ private func sliderPercentage(_ value: Double, in range: ClosedRange<Double>) ->
 private struct Waveform: View {
     let clip: Clip
     let directory: URL
-    @State private var values: [Float] = []
+    @State private var peaks: AudioWaveformPeaks?
 
     var body: some View {
-        GeometryReader { proxy in
-            Path { path in
-                let center = proxy.size.height / 2
-                for (index, value) in values.enumerated() {
-                    let x = proxy.size.width * (Double(index) + 0.5) / Double(values.count)
-                    let height = max(1, center * CGFloat(value))
-                    path.move(to: CGPoint(x: x, y: center - height))
-                    path.addLine(to: CGPoint(x: x, y: center + height))
-                }
-            }.stroke(.white, lineWidth: 1)
-        }.task(id: "\(clip.file)-\(clip.sourceStart)-\(clip.sourceEnd)") {
-            let url = directory.appendingPathComponent(clip.file)
-            values = (try? await Media.withAudio(from: url) { try Media.waveform($0, clip: clip) }) ?? []
+        let source = directory.appendingPathComponent(clip.cleanAudioFile ?? clip.file)
+        SwiftUI.Canvas { context, size in
+            let count = max(1, min(3200, Int(size.width / 3.5)))
+            guard let bars = peaks?.bars(for: clip, count: count), !bars.isEmpty else { return }
+            let spacing = size.width / Double(count)
+            let center = size.height / 2
+            var columns = Path()
+            for (index, value) in bars.enumerated() {
+                let x = spacing * (Double(index) + 0.5)
+                let height = max(0.55, (center - 1) * sqrt(CGFloat(value)))
+                columns.move(to: CGPoint(x: x, y: center - height))
+                columns.addLine(to: CGPoint(x: x, y: center + height))
+            }
+            context.stroke(columns, with: .color(Color(red: 0.57, green: 0.73, blue: 0.67)),
+                           style: StrokeStyle(lineWidth: 1, lineCap: .round))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: source) {
+            peaks = nil
+            let loaded = try? await AudioWaveformCache.shared.peaks(for: source)
+            if !Task.isCancelled { peaks = loaded }
         }
     }
 }
