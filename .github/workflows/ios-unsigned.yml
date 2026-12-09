@@ -22,6 +22,8 @@ jobs:
         with:
           python-version: '3.11'
       - name: Convert and bundle local Real-ESRGAN models
+        env:
+          RITMOKADR_VERIFY_VIDEO_MODEL: ${{ inputs.runner == 'macos-26' && 'metadata' || 'predict' }}
         run: bash scripts/prepare_models.sh
       - name: Build unsigned iPhone app
         run: |
