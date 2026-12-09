@@ -1254,6 +1254,73 @@ enum Exporter {
 
 #if DEBUG
 enum ExportSmoke {
+    static func generateEffectPreviews() async {
+        let output = URL.documentsDirectory.appendingPathComponent("GeneratedEffectPreviews")
+        let inputs = URL.documentsDirectory.appendingPathComponent("EffectInputs")
+        let report = URL.documentsDirectory.appendingPathComponent("EffectPreviews.txt")
+        do {
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            let fps = 12
+            let frameCount = 24
+            let size = CGSize(width: 192, height: 94)
+            let bounds = CGRect(origin: .zero, size: size)
+            let context = CIContext(options: [.cacheIntermediates: false])
+            var sources: [String: [CIImage]] = [:]
+            for name in ["motion", "lights"] {
+                let asset = AVURLAsset(url: inputs.appendingPathComponent("\(name).mp4"))
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                var frames: [CIImage] = []
+                for frame in 0...frameCount / 2 {
+                    let result = try await generator.image(at: timelineTime(Double(frame) / Double(fps)))
+                    frames.append(CIImage(cgImage: result.image))
+                }
+                sources[name] = frames
+            }
+            var results: [String] = []
+            for effect in VideoEffect.allCases {
+                guard let frames = sources[effect == .bloom ? "lights" : "motion"] else {
+                    throw EditError.message("Missing preview source for \(effect.id)")
+                }
+                func sample(_ index: Int, applyingEffect: Bool = true) -> CIImage {
+                    let original = frames[min(index, frameCount - index)]
+                    let impulse = effect == .glitch && !(3..<21).contains(index)
+                    let processed = applyingEffect && !impulse
+                        ? MaterialRenderer.effect(effect, strength: VideoEffect.defaultIntensity,
+                                                  image: original, time: Double(index) / Double(fps))
+                        : original
+                    return processed.cropped(to: original.extent)
+                        .transformed(by: CGAffineTransform(scaleX: size.width / original.extent.width,
+                                                           y: size.height / original.extent.height))
+                        .cropped(to: bounds)
+                }
+                guard let poster = context.createCGImage(sample(0), from: bounds),
+                      let jpeg = UIImage(cgImage: poster).jpegData(compressionQuality: 0.85),
+                      let original = context.createCGImage(sample(12, applyingEffect: false), from: bounds),
+                      let rendered = context.createCGImage(sample(12), from: bounds) else {
+                    throw EditError.message("Could not render \(effect.id)")
+                }
+                try require(frameSamples(original) != frameSamples(rendered), "No visible frame change: \(effect.id)")
+                let movie = output.appendingPathComponent("\(effect.previewName).mp4")
+                try jpeg.write(to: output.appendingPathComponent("\(effect.previewName).jpg"))
+                try await writeDiagnosticVideo(to: movie, size: size, frames: frameCount, fps: fps,
+                                               bitrate: 140_000, keyframeInterval: fps) { sample($0) }
+                let asset = AVURLAsset(url: movie)
+                let video = try await asset.loadTracks(withMediaType: .video)
+                let audio = try await asset.loadTracks(withMediaType: .audio)
+                let duration = try await asset.load(.duration).seconds
+                try require(video.count == 1 && audio.isEmpty && abs(duration - 2) < 0.09, "Invalid loop: \(effect.id)")
+                results.append(effect.previewName)
+            }
+            try ("PASS \(results.count) rendered loops\n" + results.joined(separator: "\n"))
+                .write(to: report, atomically: true, encoding: .utf8)
+        } catch {
+            try? "FAIL \(error)".write(to: report, atomically: true, encoding: .utf8)
+        }
+    }
+
     static func timelineDemoProject(media: URL) async throws -> EditProject {
         var project = EditProject()
         project.name = "Проверка таймлайна"
@@ -1484,6 +1551,7 @@ enum ExportSmoke {
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
             try await verifyCatalog(in: folder, source: raw)
+            try await verifyEffectPreviewBundle()
             try await verifyTextEffectExport(in: folder, source: raw)
             try await verifyAnimatedTitleExport(in: folder, source: raw)
             let result = "PASS: waveform silence, peak, trim, zoom and reopened cache; audio import and preview, automatic imported sound separation and independent deletion, audio and video trim, reverse, speech cleanup, speed curve, catalog effect, cover, MP4 audio/video, native 4K H.264 (0.25 s source in \(seconds) s), independent title lanes, trims across cuts and saved title position and animated keyframes in MP4. 2K AI selection, 2K MP4 and native 4K input bypass. SDR proxy preview with original-only export and comparison. Offline catalog: bundled fonts and script glyph checks, 50 text entrances, six independent credits entries, eight effect variants in MP4, animated title in 1080p and 4K H.264, 16 styles, 10 transitions, 12 video effects, 12 filters, 6 templates, 2 exported projects."
@@ -2059,6 +2127,22 @@ enum ExportSmoke {
                     "Draft reload lost effect keys or word timing")
     }
 
+    private static func verifyEffectPreviewBundle() async throws {
+        for effect in VideoEffect.allCases {
+            guard let video = effect.previewURL(extension: "mp4"),
+                  let poster = effect.previewURL(extension: "jpg"),
+                  UIImage(contentsOfFile: poster.path) != nil else {
+                throw EditError.message("Missing bundled preview for \(effect.previewName)")
+            }
+            let asset = AVURLAsset(url: video)
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            let duration = try await asset.load(.duration).seconds
+            try require(videoTracks.count == 1 && audioTracks.isEmpty && (1.5...3.0).contains(duration),
+                        "Invalid bundled preview for \(effect.previewName)")
+        }
+    }
+
     private static func verifyCatalog(in folder: URL, source: Clip) async throws {
         for family in CatalogFont.allCases {
             guard let font = family.font(size: 24) else { throw EditError.message("Bundled font not loaded: " + family.title) }
@@ -2548,6 +2632,7 @@ enum ExportSmoke {
     }
 
     private static func writeDiagnosticVideo(to url: URL, size: CGSize, frames: Int, fps: Int, bitrate: Int,
+                                             keyframeInterval: Int = 1,
                                              image: (Int) throws -> CIImage) async throws {
         let width = Int(size.width)
         let height = Int(size.height)
@@ -2555,7 +2640,7 @@ enum ExportSmoke {
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate, AVVideoExpectedSourceFrameRateKey: fps,
-                                              AVVideoMaxKeyFrameIntervalKey: 1]
+                                              AVVideoMaxKeyFrameIntervalKey: keyframeInterval]
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,

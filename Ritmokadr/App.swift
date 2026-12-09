@@ -52,6 +52,8 @@ struct RitmokadrApp: App {
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--export-smoke") {
                         await ExportSmoke.run()
+                    } else if ProcessInfo.processInfo.arguments.contains("--generate-effect-previews") {
+                        await ExportSmoke.generateEffectPreviews()
                     } else if ProcessInfo.processInfo.arguments.contains("--upscale-diagnostic") {
                         await ExportSmoke.runUpscaleDiagnostic()
                     }
@@ -127,7 +129,9 @@ struct ProjectsView: View {
             .scrollContentBackground(.hidden)
             #if DEBUG
             .task {
-                guard ProcessInfo.processInfo.arguments.contains("--timeline-demo"), path.isEmpty else { return }
+                let arguments = ProcessInfo.processInfo.arguments
+                guard arguments.contains("--timeline-demo") || arguments.contains("--effect-preview-demo"),
+                      path.isEmpty else { return }
                 do {
                     let demo = try await ExportSmoke.timelineDemoProject(media: library.media)
                     if library.save(demo) { path.append(demo.id) }
@@ -872,6 +876,10 @@ struct Editor: View {
         #if DEBUG
         .task {
             if ProcessInfo.processInfo.arguments.contains("--timeline-demo") { await recordTimelineDemo() }
+            if ProcessInfo.processInfo.arguments.contains("--effect-preview-demo"), let clip = project.primary.first {
+                selectCanvasClip(clip)
+                openClipEffect(clip)
+            }
         }
         #endif
         .task(id: previewRequest) { await refresh(previewRequest) }
@@ -1467,7 +1475,7 @@ struct Editor: View {
     private func openClipEffect(_ clip: Clip) {
         let existing = clip.videoEffect
         materialDraft = MaterialDraft(target: .clipEffect(clip.id), effect: existing?.material,
-                                      intensity: existing?.intensity ?? 0.65, start: existing?.sourceStart ?? clip.sourceStart,
+                                      intensity: existing?.intensity ?? VideoEffect.defaultIntensity, start: existing?.sourceStart ?? clip.sourceStart,
                                       duration: existing.map { clip.elapsed(at: $0.sourceEnd) - clip.elapsed(at: $0.sourceStart) } ?? clip.length,
                                       keys: existing?.keys)
     }
@@ -1475,7 +1483,7 @@ struct Editor: View {
     private func openTimelineEffect(_ effect: TimelineVideoEffect? = nil) {
         let start = effect?.start ?? min(time, max(0, project.duration - 0.1))
         materialDraft = MaterialDraft(target: .timelineEffect(effect?.id ?? UUID()), effect: effect?.material,
-                                      intensity: effect?.intensity ?? 0.65, start: start,
+                                      intensity: effect?.intensity ?? VideoEffect.defaultIntensity, start: start,
                                       duration: effect.map { $0.end - $0.start } ?? min(2, project.duration - start), keys: effect?.keys)
         if let effect { seekInside(effect.start...effect.end) }
     }
@@ -1502,6 +1510,11 @@ struct Editor: View {
                     .accessibilityLabel("Отменить материал")
                 Text(draft.title).font(.headline)
                 Spacer()
+                if case .clipEffect = draft.target {
+                    effectPreviewCredits
+                } else if case .timelineEffect = draft.target {
+                    effectPreviewCredits
+                }
                 Button {
                     edit { draft.apply(to: &$0) }
                     closeMaterial()
@@ -1518,10 +1531,18 @@ struct Editor: View {
                         ForEach(cutCategory.transitions) { cutCard($0, draft: draft) }
                     }
                 }.frame(height: 64).scrollIndicators(.hidden)
-            } else {
+            } else if case .filter = draft.target {
                 ScrollView(.horizontal) {
-                    materialChoices(draft).padding(.horizontal, 4)
+                    materialCards(ColorPreset.allCases, selection: draft.filter, sample: MaterialThumbnail.Sample.color) {
+                        materialDraft?.filter = $0
+                    }.padding(.horizontal, 4)
                 }.scrollIndicators(.hidden)
+            } else {
+                EffectPreviewStrip(selection: draft.effect) { materialDraft?.effect = $0 } clear: {
+                    textAction("Без материала", icon: "minus.circle") { materialDraft?.effect = nil }
+                        .background(draft.effect == nil ? accent.opacity(0.26) : .white.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
             }
             materialControls(draft)
         }
@@ -1529,14 +1550,16 @@ struct Editor: View {
         .background(transitionSurface)
     }
 
-    @ViewBuilder private func materialChoices(_ draft: MaterialDraft) -> some View {
-        switch draft.target {
-        case .filter:
-            materialCards(ColorPreset.allCases, selection: draft.filter, sample: MaterialThumbnail.Sample.color) { materialDraft?.filter = $0 }
-        case .clipEffect, .timelineEffect:
-            materialCards(VideoEffect.allCases, selection: draft.effect, sample: MaterialThumbnail.Sample.effect) { materialDraft?.effect = $0 }
-        case .cut: EmptyView()
-        }
+    private var effectPreviewCredits: some View {
+        Menu {
+            if let motion = URL(string: "https://commons.wikimedia.org/wiki/File:Simple_step_demo.ogv"),
+               let lights = URL(string: "https://commons.wikimedia.org/wiki/File:Juggling_with_swing_poi.webm") {
+                Link("Simple step demo · Secarver7 · CC BY 3.0", destination: motion)
+                Link("Juggling with swing poi · Visualfracto · CC0 1.0", destination: lights)
+            }
+        } label: {
+            Image(systemName: "info.circle").frame(width: 32, height: 35)
+        }.accessibilityLabel("Авторы видео для миниатюр")
     }
 
     private func closeMaterial() {
@@ -5821,6 +5844,159 @@ private struct TrackingPicker: View {
         }.task {
             do { image = try await MotionAnalysis.image(clip, url: url, at: clip.sourceStart) }
             catch { failure = error.localizedDescription }
+        }
+    }
+}
+
+@MainActor
+private final class EffectPreviewPool: ObservableObject {
+    private final class Slot {
+        let player = AVQueuePlayer()
+        var looper: AVPlayerLooper?
+        var effect: VideoEffect?
+
+        func stop() {
+            player.pause()
+            looper?.disableLooping()
+            looper = nil
+            player.removeAllItems()
+            effect = nil
+        }
+    }
+
+    @Published private(set) var players: [VideoEffect: AVQueuePlayer] = [:]
+    private let slots = (0..<4).map { _ in Slot() }
+
+    func show(_ effects: [VideoEffect]) {
+        guard !effects.isEmpty || !players.isEmpty else { return }
+        for slot in slots {
+            if let effect = slot.effect, !effects.contains(effect) { slot.stop() }
+        }
+        for effect in effects.prefix(slots.count) where !slots.contains(where: { $0.effect == effect }) {
+            guard let url = effect.previewURL(extension: "mp4"),
+                  let slot = slots.first(where: { $0.effect == nil }) else { continue }
+            slot.effect = effect
+            slot.player.isMuted = true
+            slot.looper = AVPlayerLooper(player: slot.player, templateItem: AVPlayerItem(url: url))
+            slot.player.play()
+        }
+        players = Dictionary(uniqueKeysWithValues: slots.compactMap { slot in
+            slot.effect.map { ($0, slot.player) }
+        })
+    }
+}
+
+private struct EffectPreviewStrip<Clear: View>: View {
+    let selection: VideoEffect?
+    let choose: (VideoEffect) -> Void
+    @ViewBuilder let clear: () -> Clear
+
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var pool = EffectPreviewPool()
+    @State private var frames: [VideoEffect: CGRect] = [:]
+    @State private var viewport = CGRect.zero
+
+    private struct Visibility: Equatable {
+        let viewport: CGRect
+        let frames: [VideoEffect: CGRect]
+        let active: Bool
+
+        var candidates: [VideoEffect] {
+            guard active, !viewport.isEmpty else { return [] }
+            return frames.filter { _, frame in
+                frame.width > 0 && frame.intersection(viewport).width >= frame.width * 0.6
+            }.sorted { $0.value.minX < $1.value.minX }.map(\.key)
+        }
+    }
+
+    var body: some View {
+        let visibility = Visibility(viewport: viewport, frames: frames, active: scenePhase == .active && !reduceMotion)
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 6) {
+                    clear()
+                    ForEach(VideoEffect.allCases) { effect in
+                        Button { choose(effect) } label: {
+                            VStack(spacing: 3) {
+                                EffectPreviewTile(effect: effect, player: pool.players[effect])
+                                Text(effect.title).font(.caption2.weight(.semibold))
+                                    .lineLimit(1).minimumScaleFactor(0.74)
+                            }
+                            .padding(4).frame(width: 92, height: 65)
+                            .background(effect == selection ? accent.opacity(0.26) : .white.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 9))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(effect == selection ? .isSelected : [])
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[effect] = $0 }
+                        .onDisappear { frames.removeValue(forKey: effect) }
+                        .id(effect)
+                    }
+                }.padding(.horizontal, 4)
+            }
+            .scrollIndicators(.hidden)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
+            .task(id: visibility) {
+                guard !Task.isCancelled else { return }
+                pool.show([])
+                let candidates = visibility.candidates
+                guard !candidates.isEmpty else { return }
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                guard !Task.isCancelled else { return }
+                pool.show(candidates)
+            }
+            .onDisappear { pool.show([]) }
+            #if DEBUG
+            .task {
+                guard ProcessInfo.processInfo.arguments.contains("--effect-preview-demo") else { return }
+                do {
+                    for effect in [VideoEffect.chromatic, .scanlines, .halftone] {
+                        try await Task.sleep(for: .seconds(2))
+                        withAnimation { reader.scrollTo(effect, anchor: .center) }
+                    }
+                    try await Task.sleep(for: .seconds(2))
+                    try "PASS".write(to: URL.documentsDirectory.appendingPathComponent("EffectPreviewDemo.txt"),
+                                     atomically: true, encoding: .utf8)
+                } catch { return }
+            }
+            #endif
+        }
+    }
+}
+
+private struct EffectPreviewTile: View {
+    let effect: VideoEffect
+    let player: AVQueuePlayer?
+    @State private var poster: UIImage?
+
+    var body: some View {
+        ZStack {
+            if let player {
+                EffectPreviewPlayback(player: player) { posterImage }.id(ObjectIdentifier(player))
+            }
+            else { posterImage }
+        }
+        .frame(width: 84, height: 41)
+        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .accessibilityHidden(true)
+        .task(id: effect) {
+            poster = effect.previewURL(extension: "jpg").flatMap { UIImage(contentsOfFile: $0.path) }
+        }
+    }
+
+    @ViewBuilder private var posterImage: some View {
+        if let poster { Image(uiImage: poster).resizable() }
+        else { MaterialThumbnail(sample: .effect(effect)) }
+    }
+
+    private struct EffectPreviewPlayback<Poster: View>: View {
+        let player: AVQueuePlayer
+        @ViewBuilder let poster: () -> Poster
+        @State private var ready = false
+        var body: some View {
+            PlayerSurface(player: player, ready: { ready = true })
+                .overlay { if !ready { poster() } }
         }
     }
 }

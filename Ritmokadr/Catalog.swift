@@ -825,6 +825,15 @@ enum ColorPreset: String, Codable, CatalogMaterial {
 }
 
 enum VideoEffect: String, Codable, CatalogMaterial {
+    static let defaultIntensity = 0.65
+    // Bump when rendering or the default preset changes; regenerate the bundled previews.
+    var version: Int { 1 }
+    var previewName: String { "\(id)-v\(version)" }
+
+    func previewURL(extension fileExtension: String) -> URL? {
+        Bundle.main.url(forResource: previewName, withExtension: fileExtension, subdirectory: "EffectPreviews")
+    }
+
     case bloom, grain, vignette, blur, chromatic, pixel, glitch, scanlines, edges, poster, prism, halftone
     static let category = "Видеоэффекты"
     var title: String {
@@ -871,7 +880,7 @@ struct EffectIntensityKey: Codable, Equatable, Identifiable {
 
 struct ClipVideoEffect: Codable, Equatable {
     var material: VideoEffect
-    var intensity: Double = 0.65
+    var intensity: Double = VideoEffect.defaultIntensity
     var sourceStart: Double
     var sourceEnd: Double
     var keys: [EffectIntensityKey]?
@@ -884,7 +893,7 @@ struct ClipVideoEffect: Codable, Equatable {
 struct TimelineVideoEffect: Codable, Equatable, Identifiable {
     var id = UUID()
     var material: VideoEffect
-    var intensity: Double = 0.65
+    var intensity: Double = VideoEffect.defaultIntensity
     var start: Double
     var end: Double
     var keys: [EffectIntensityKey]?
