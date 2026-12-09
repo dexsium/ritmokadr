@@ -2483,18 +2483,22 @@ struct Editor: View {
         return Button {
             if let clip { toggleMotionKey(clip) }
         } label: {
-            Image(systemName: "diamond")
-                .font(.system(size: 23, weight: .medium))
-                .overlay(alignment: .topLeading) {
-                    if enabled {
-                        Image(systemName: onKey ? "minus" : "plus")
-                            .font(.system(size: 8, weight: .bold))
-                            .offset(x: -5, y: -2)
-                    }
+            ZStack {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .offset(x: 10)
+                Image(systemName: "diamond")
+                    .font(.system(size: 17, weight: .semibold))
+                if enabled {
+                    Image(systemName: onKey ? "minus" : "plus")
+                        .font(.system(size: 8, weight: .bold))
+                        .offset(x: -10, y: -7)
                 }
-                .foregroundStyle(Color.primary)
-                .frame(minWidth: 44, minHeight: 36)
-                .contentShape(Rectangle())
+            }
+            .foregroundStyle(Color.primary)
+            .frame(width: 36, height: 36)
+            .contentShape(Rectangle())
         }
         .disabled(!enabled)
         .accessibilityLabel(onKey ? "Удалить ключевой кадр" : "Добавить ключевой кадр")
@@ -2907,10 +2911,14 @@ struct Editor: View {
                     selectCanvasClip(clip)
                     seek(time)
                 } label: {
-                    Image(systemName: "diamond.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(atKey ? Color.green : .white)
-                        .shadow(color: .black, radius: 2)
+                    Rectangle()
+                        .fill(atKey ? Color.green : .white)
+                        .overlay {
+                            if atKey { Rectangle().strokeBorder(.white, lineWidth: 1.5) }
+                        }
+                        .frame(width: 12, height: 12)
+                        .rotationEffect(.degrees(45))
+                        .shadow(color: .black.opacity(0.65), radius: 2)
                         .offset(x: (left - right) / 2)
                         .frame(width: max(1, left + right), height: 38)
                         .contentShape(Rectangle())
@@ -2934,8 +2942,8 @@ struct Editor: View {
                 .accessibilityLabel("Ключевой кадр \(stamp(time))")
             }
         }
-        .frame(width: width, height: 24)
-        .offset(x: range.lowerBound * scale, y: -7)
+        .frame(width: width, height: 45, alignment: .leading)
+        .offset(x: range.lowerBound * scale)
         .zIndex(selected ? 3 : 1)
     }
 
