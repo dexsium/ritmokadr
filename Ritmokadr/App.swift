@@ -2753,8 +2753,8 @@ struct Editor: View {
 
     private func keyUnderCursor(_ clip: Clip) -> MotionKey? {
         guard selectedVisualClip?.id == clip.id, timelineTrim?.id != clip.id else { return nil }
-        let cursorX = visibleTimelineCursorX ?? time * scale
-        func distance(_ key: MotionKey) -> CGFloat {
+        let cursorX = visibleTimelineCursorX.map { Double($0) } ?? time * scale
+        func distance(_ key: MotionKey) -> Double {
             abs(keyProjectTime(key, in: clip).seconds * scale - cursorX)
         }
         let nearest = visibleMotionKeys(clip).min { first, second in
@@ -2762,7 +2762,7 @@ struct Editor: View {
             let b = distance(second)
             return abs(a - b) < 0.0001 ? first.id == previousKeyContact && second.id != previousKeyContact : a < b
         }
-        let contactWidth = (keyframeMarkerWidth + playheadWidth) / 2
+        let contactWidth = Double(keyframeMarkerWidth + playheadWidth) / 2
         guard let nearest, distance(nearest) <= contactWidth else { return nil }
         return nearest
     }
