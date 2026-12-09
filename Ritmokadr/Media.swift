@@ -1346,6 +1346,7 @@ enum ExportSmoke {
             try require(pixel(vertical)[0] > pixel(outside)[0] + 45, "MP4 did not apply video scaling and rotation")
             try await verifyExportResolutionWithSavedAI(in: folder, source: raw)
             try verifyAutomaticUpscalePolicy()
+            try verifyTransitionPairBinding()
             try SuperResolution(backgroundSafe: true).verifyInferenceTiles()
             try verifyVideoOrientation()
             try await verifyMotionAndFlow(in: folder, source: raw)
@@ -1701,6 +1702,32 @@ enum ExportSmoke {
         var legacy = try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
         legacy.motion = [a, c]
         try require(legacy.motionInterval(a, c, .scale).curve == .smooth, "Legacy drafts lost their original easing")
+    }
+
+    private static func verifyTransitionPairBinding() throws {
+        var project = EditProject()
+        project.fps = 30
+        let first = Clip(file: "first.mov", name: "First", kind: .video, sourceLength: 2, sourceEnd: 2)
+        let second = Clip(file: "second.mov", name: "Second", kind: .video, sourceLength: 0.4, sourceEnd: 0.4)
+        let third = Clip(file: "third.mov", name: "Third", kind: .video, sourceLength: 2, sourceEnd: 2)
+        project.primary = [first, second, third]
+        project.setTransition(after: 0, material: .wipe, duration: 1, direction: .right)
+        project.setTransition(after: 1, material: .dissolve, duration: 1, direction: .left)
+        try require(abs(project.crossfade(after: 0) - 0.2) < 0.0001 &&
+                    abs(project.crossfade(after: 1) - 0.2) < 0.0001,
+                    "Adjacent transitions overlap on a short clip")
+        let reopened = try JSONDecoder().decode(EditProject.self, from: JSONEncoder().encode(project))
+        try require(reopened.primary[0].transitionToID == second.id &&
+                    reopened.primary[0].transitionDirection == .right, "Cut pair does not survive reopening")
+        var changed = reopened
+        changed.removeClip(second.id)
+        try require(changed.crossfade(after: 0) == 0, "Deleted cut moved its transition to a different partner")
+        var history = ProjectHistory()
+        history.record(reopened)
+        let restored = history.stepBack(from: changed, save: { _ in true })
+        try require(restored?.crossfade(after: 0) == reopened.crossfade(after: 0), "Undo did not restore the cut")
+        let redone = history.stepForward(from: restored ?? reopened, save: { _ in true })
+        try require(redone?.crossfade(after: 0) == 0, "Redo recreated the deleted transition")
     }
 
     private static func verifyAutomaticUpscalePolicy() throws {

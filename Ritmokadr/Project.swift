@@ -334,6 +334,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var fade = 0.0
     var transition: Double?
     var transitionMaterial: CutTransition?
+    var transitionToID: UUID?
     var transitionDirection: CutDirection?
     var colorPreset: ColorPreset?
     var colorIntensity: Double?
@@ -1008,6 +1009,30 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     var frameStep: Double { 1 / Double(max(1, fps)) }
 
+    func cutIndex(from left: UUID, to right: UUID) -> Int? {
+        guard let index = primary.firstIndex(where: { $0.id == left }),
+              primary.indices.contains(index + 1), primary[index + 1].id == right else { return nil }
+        return index
+    }
+
+    mutating func bindLegacyTransitions() {
+        for index in primary.indices.dropLast()
+        where primary[index].transitionToID == nil && (primary[index].transition ?? 0) > 0 {
+            primary[index].transitionToID = primary[index + 1].id
+        }
+    }
+
+    mutating func setTransition(after index: Int, material: CutTransition?, duration: Double, direction: CutDirection) {
+        guard primary.indices.contains(index), primary.indices.contains(index + 1) else { return }
+        let limit = transitionLimit(after: index)
+        guard material == nil || limit > 0 else { return }
+        let seconds = min(limit, max(frameStep, (duration / frameStep).rounded() * frameStep))
+        primary[index].transition = material == nil ? nil : seconds
+        primary[index].transitionMaterial = material
+        primary[index].transitionDirection = material?.directional == true ? direction : nil
+        primary[index].transitionToID = material == nil ? nil : primary[index + 1].id
+    }
+
     func transitionLimit(after index: Int) -> Double {
         guard primary.indices.contains(index), primary.indices.contains(index + 1) else { return 0 }
         let seconds = min(primary[index].length / 2, primary[index + 1].length / 2)
@@ -1021,7 +1046,9 @@ struct EditProject: Identifiable, Codable, Equatable {
 
     func crossfade(after index: Int) -> Double {
         guard primary.indices.contains(index), primary.indices.contains(index + 1) else { return 0 }
-        return min(primary[index].transition ?? 0, primary[index].length / 2, primary[index + 1].length / 2)
+        let clip = primary[index]
+        guard clip.transitionToID == nil || clip.transitionToID == primary[index + 1].id else { return 0 }
+        return min(max(0, clip.transition ?? 0), primary[index].length / 2, primary[index + 1].length / 2)
     }
 
     func offset(of id: UUID) -> Double? {
@@ -1151,6 +1178,11 @@ struct EditProject: Identifiable, Codable, Equatable {
         primary[i].sourceEnd = cut
         primary[i].transition = nil
         primary[i].transitionMaterial = nil
+        primary[i].transitionToID = nil
+        right.transition = nil
+        right.transitionMaterial = nil
+        right.transitionDirection = nil
+        right.transitionToID = nil
         primary[i].transitionDirection = nil
         primary.insert(right, at: i + 1)
         let matching = captions.filter { $0.clipID == id && $0.placement == nil }
@@ -1325,14 +1357,15 @@ extension EditProject {
         guard let anchorClip = allClips.first(where: { $0.id == anchor }) else { return self }
         let anchorStart = offset(of: anchor) ?? anchorClip.position
         var result = self
+        result.bindLegacyTransitions()
         var delta = target - anchorStart
         let main = primary.indices.filter { members.contains(primary[$0].id) }
         if let first = main.first, let last = main.last {
             guard last - first + 1 == main.count else {
                 throw EditError.message("Выберите соседние клипы на основной видеодорожке для совместного перемещения.")
             }
-            let moving = Array(primary[first...last])
-            var remaining = primary.filter { !members.contains($0.id) }
+            let moving = Array(result.primary[first...last])
+            var remaining = result.primary.filter { !members.contains($0.id) }
             var insertion: Int
             if let targetClip {
                 guard let targetIndex = primary.firstIndex(where: { $0.id == targetClip }),
@@ -1340,7 +1373,7 @@ extension EditProject {
                 insertion = targetIndex > last ? index + 1 : index
             } else {
                 let expected = (offset(of: moving[0].id) ?? 0) + delta
-                var compacted = self
+                var compacted = result
                 compacted.primary = remaining
                 insertion = remaining.firstIndex { clip in
                     (compacted.offset(of: clip.id) ?? 0) + clip.length / 2 >= expected
@@ -1428,9 +1461,10 @@ extension EditProject {
             }
         }
 
-        let video = primary.map { ($0, offset(of: $0.id) ?? 0, RippleTrack.video) }
-        let visual = video + overlays.map { ($0, $0.position, RippleTrack.overlay) }
         var result = self
+        result.bindLegacyTransitions()
+        let video = result.primary.map { ($0, offset(of: $0.id) ?? 0, RippleTrack.video) }
+        let visual = video + overlays.map { ($0, $0.position, RippleTrack.overlay) }
         var fragments: [UUID: [RipplePiece]] = [:]
         var primaryPieces: [RipplePiece] = []
         var overlayPieces: [RipplePiece] = []

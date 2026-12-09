@@ -370,13 +370,14 @@ private struct TimelineSegmentOutline: ViewModifier {
 
 private struct MaterialDraft {
     enum Target {
-        case filter(UUID), clipEffect(UUID), timelineEffect(UUID), cut(UUID)
+        case filter(UUID), clipEffect(UUID), timelineEffect(UUID), cut(UUID, UUID)
     }
 
     let target: Target
     var filter: ColorPreset?
     var effect: VideoEffect?
     var transition: CutTransition?
+    var applyAllCuts = false
     var direction: CutDirection = .left
     var intensity = 0.65
     var start = 0.0
@@ -402,11 +403,26 @@ private struct MaterialDraft {
                 if end > start { effects.append(TimelineVideoEffect(id: id, material: effect, intensity: intensity, start: start, end: end, keys: keys)) }
             }
             project.timelineEffects = effects.isEmpty ? nil : effects
-        case .cut(let id):
-            guard let index = project.primary.firstIndex(where: { $0.id == id }), project.primary.indices.contains(index + 1) else { return }
-            project.primary[index].transitionMaterial = transition
-            project.primary[index].transitionDirection = transition?.directional == true ? direction : nil
-            project.primary[index].transition = transition == nil ? nil : min(duration, project.transitionLimit(after: index))
+        case .cut(let left, let right):
+            guard let index = project.cutIndex(from: left, to: right) else { return }
+            let indices = applyAllCuts ? Array(project.primary.indices.dropLast()) : [index]
+            let previous = project
+            for cut in indices {
+                project.setTransition(after: cut, material: transition, duration: duration, direction: direction)
+            }
+            for index in project.audio.indices {
+                guard let id = project.audio[index].linkedVideoID,
+                      let videoIndex = project.primary.firstIndex(where: { $0.id == id }),
+                      let before = previous.offset(of: id), let after = project.offset(of: id) else { continue }
+                let sound = project.audio[index]
+                project.audio[index].position += after - before
+                if abs(sound.position - before) < project.frameStep {
+                    project.audio[index].separatedFadeIn = project.crossfade(after: videoIndex - 1)
+                }
+                if abs(sound.position + sound.length - before - project.primary[videoIndex].length) < project.frameStep {
+                    project.audio[index].separatedFadeOut = project.crossfade(after: videoIndex)
+                }
+            }
         case .filter(let id):
             project.updateVisualClip(id) { clip in
                 clip.colorPreset = filter
@@ -528,6 +544,20 @@ struct Editor: View {
     @State private var curveDragActive = false
     @State private var displayedSpeedClip: Clip?
     @State private var showingMaterials = false
+    private enum CutCategory: String, CaseIterable {
+        case all = "Все", blend = "Смешивание", movement = "Движение", reveal = "Раскрытие"
+        var transitions: [CutTransition] {
+            switch self {
+            case .all: CutTransition.allCases
+            case .blend: [.dissolve, .dip, .blur, .flash]
+            case .movement: [.slide, .push, .zoom]
+            case .reveal: [.wipe, .iris, .split]
+            }
+        }
+    }
+
+    @State private var cutCategory: CutCategory = .all
+    @State private var cutAutoplay = false
     @State private var materialDraft: MaterialDraft?
     @State private var speechStrength = 0.65
     @State private var mediaTask: Task<Void, Never>?
@@ -738,7 +768,7 @@ struct Editor: View {
         .task(id: previewRequest) { await refresh(previewRequest) }
         .task(id: curveLoopRange) {
             try? await Task.sleep(for: .milliseconds(150))
-            if !Task.isCancelled && curveAutoplay && !curveDragActive { playCurveInterval(restart: true) }
+            if !Task.isCancelled && (curveAutoplay || cutAutoplay) && !curveDragActive { playCurveInterval(restart: true) }
         }
         .task(id: previewProxySources) { await preparePreviewProxies() }
         .onChange(of: clipCanvasGesture == nil) { _, ended in
@@ -914,7 +944,7 @@ struct Editor: View {
             if let active, active.kind != .audio { textAction("Фильтры", icon: "camera.filters") { openFilter(active) } }
             inspectorAction("Цветокоррекция", icon: "slider.horizontal.3", tool: tool)
             if let clip = selectedVisualClip {
-                let key = clip.keyframe(at: cursorSourceTime(clip)) != nil
+                let key = keyUnderCursor(clip) != nil
                 textAction(key ? "Удалить ключ" : "Добавить ключ", icon: key ? "diamond.fill" : "diamond") {
                     toggleMotionKey(clip)
                 }.disabled(!canSetMotionKey(clip))
@@ -1299,29 +1329,45 @@ struct Editor: View {
         let clip = project.primary[index]
         let limit = project.transitionLimit(after: index)
         guard limit > 0 else { return }
-        materialDraft = MaterialDraft(target: .cut(clip.id), transition: clip.transitionMaterial ?? ((clip.transition ?? 0) > 0 ? .dissolve : nil),
-                                      direction: clip.transitionDirection ?? .left, duration: min(limit, clip.transition ?? 0.45))
-        let end = (project.offset(of: clip.id) ?? 0) + clip.length
+        guard !project.isLocked(.video) else { return }
+        let saved = project.crossfade(after: index)
+        cutCategory = .all
+        materialDraft = MaterialDraft(target: .cut(clip.id, project.primary[index + 1].id),
+                                      transition: saved > 0 ? clip.transitionMaterial ?? .dissolve : nil,
+                                      direction: saved > 0 ? clip.transitionDirection ?? .left : .left,
+                                      duration: min(limit, saved > 0 ? saved : 0.45))
         player.pause()
-        seek(max(0, end - (materialDraft?.duration ?? 0.45) * 0.5))
+        if let range = curveLoopRange { seek(range.lowerBound) }
     }
 
     private func materialPanel(_ draft: MaterialDraft) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Button { materialDraft = nil } label: { Image(systemName: "xmark").frame(width: 40, height: 35) }
+                Button { closeMaterial() } label: { Image(systemName: "xmark").frame(width: 40, height: 35) }
                     .accessibilityLabel("Отменить материал")
                 Text(draft.title).font(.headline)
                 Spacer()
                 Button {
                     edit { draft.apply(to: &$0) }
-                    materialDraft = nil
+                    closeMaterial()
                 } label: { Label("Применить", systemImage: "checkmark") }
                     .buttonStyle(.borderedProminent).foregroundStyle(.black)
             }
-            ScrollView(.horizontal) {
-                materialChoices(draft).padding(.horizontal, 4)
-            }.scrollIndicators(.hidden)
+            if case .cut = draft.target {
+                Picker("Категория переходов", selection: $cutCategory) {
+                    ForEach(CutCategory.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                        cutCard(nil, draft: draft)
+                        ForEach(cutCategory.transitions) { cutCard($0, draft: draft) }
+                    }
+                }.frame(height: 126)
+            } else {
+                ScrollView(.horizontal) {
+                    materialChoices(draft).padding(.horizontal, 4)
+                }.scrollIndicators(.hidden)
+            }
             materialControls(draft)
         }
         .padding(8)
@@ -1334,15 +1380,34 @@ struct Editor: View {
             materialCards(ColorPreset.allCases, selection: draft.filter, sample: MaterialThumbnail.Sample.color) { materialDraft?.filter = $0 }
         case .clipEffect, .timelineEffect:
             materialCards(VideoEffect.allCases, selection: draft.effect, sample: MaterialThumbnail.Sample.effect) { materialDraft?.effect = $0 }
-        case .cut:
-            materialCards(CutTransition.allCases, selection: draft.transition, sample: MaterialThumbnail.Sample.cut) { value in
-                materialDraft?.transition = value
-                if case .cut(let id) = draft.target, let clip = project.primary.first(where: { $0.id == id }) {
-                    let end = (project.offset(of: id) ?? 0) + clip.length
-                    seek(max(0, end - draft.duration * 0.5))
-                }
-            }
+        case .cut: EmptyView()
         }
+    }
+
+    private func closeMaterial() {
+        if let draft = materialDraft, case .cut = draft.target { player.pause() }
+        cutAutoplay = false
+        materialDraft = nil
+    }
+
+    private func cutCard(_ value: CutTransition?, draft: MaterialDraft) -> some View {
+        Button {
+            cutAutoplay = true
+            materialDraft?.transition = value
+            if value == nil { materialDraft?.applyAllCuts = false }
+            playCurveInterval(restart: true)
+        } label: {
+            VStack(spacing: 3) {
+                if let value { MaterialThumbnail(sample: .cut(value)) }
+                else { Image(systemName: "slash.circle").frame(height: 30) }
+                Text(value?.title ?? "Нет").font(.caption2.weight(.semibold))
+                    .lineLimit(1).minimumScaleFactor(0.65)
+            }
+            .frame(maxWidth: .infinity, minHeight: 55)
+            .background(value == draft.transition ? accent.opacity(0.26) : .white.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain)
+            .accessibilityAddTraits(value == draft.transition ? .isSelected : [])
     }
 
     private func materialCards<M: CatalogMaterial>(_ values: [M], selection: M?,
@@ -1384,21 +1449,36 @@ struct Editor: View {
                 let limit = max(0.04, project.duration - draft.start)
                 control("Длительность на дорожке, с", draft.duration, min(0.04, limit)...limit) { materialDraft?.duration = $0 }
             }
-        case .cut(let id):
-            if draft.transition != nil, let index = project.primary.firstIndex(where: { $0.id == id }) {
+        case .cut(let left, let right):
+            if draft.transition != nil, let index = project.cutIndex(from: left, to: right) {
                 let limit = project.transitionLimit(after: index)
                 if limit > 0 {
                     control("Длительность, с (до \(limit.formatted(.number.precision(.fractionLength(2)))))",
                             draft.duration, min(limit, 1 / Double(project.fps))...limit) { value in
                         materialDraft?.duration = value
-                        let end = (project.offset(of: id) ?? 0) + project.primary[index].length
-                        seek(max(0, end - value * 0.5))
+                        cutAutoplay = true
                     }
                 }
                 if draft.transition?.directional == true {
-                    Picker("Направление", selection: Binding(get: { draft.direction }, set: { materialDraft?.direction = $0 })) {
+                    Picker("Направление", selection: Binding(get: { draft.direction }, set: { materialDraft?.direction = $0; cutAutoplay = true })) {
                         ForEach(CutDirection.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.pickerStyle(.segmented)
+                }
+            }
+            Toggle("Применить ко всем", isOn: Binding(get: { draft.applyAllCuts }, set: { materialDraft?.applyAllCuts = $0 }))
+                .font(.subheadline).disabled(draft.transition == nil)
+            if draft.applyAllCuts && draft.transition != nil {
+                let notices = project.primary.indices.dropLast().compactMap { index -> String? in
+                    let limit = project.transitionLimit(after: index)
+                    let label = "\(index + 1)–\(index + 2)"
+                    if limit == 0 { return label + " пропуск" }
+                    if limit + 0.0001 < draft.duration {
+                        return label + " до " + limit.formatted(.number.precision(.fractionLength(2))) + " с"
+                    }
+                    return nil
+                }
+                if !notices.isEmpty {
+                    Text(notices.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -2236,7 +2316,11 @@ struct Editor: View {
         let duration = speedStudio == nil ? project.timelineDuration : previewRequest.project.timelineDuration
         return ZStack {
             Button {
-                if speedStudio != nil || motionStudio != nil {
+                if let draft = materialDraft, case .cut = draft.target {
+                    cutAutoplay.toggle()
+                    if cutAutoplay { playCurveInterval(restart: true) }
+                    else { player.pause() }
+                } else if speedStudio != nil || motionStudio != nil {
                     if curveAutoplay {
                         curveAutoplay = false
                         player.pause()
@@ -2260,6 +2344,14 @@ struct Editor: View {
                 .disabled(project.primary.isEmpty).accessibilityLabel("Полноэкранный просмотр")
             Text("\(stamp(time)) / \(stamp(duration))").font(.caption.monospacedDigit())
             Spacer()
+            if selected != nil {
+                Button {
+                    selected = nil
+                    selectedClips.removeAll()
+                    tool = nil
+                } label: { Image(systemName: "selection.pin.in.out") }
+                    .accessibilityLabel("Снять выделение")
+            }
             keyframeButton
             if let clip = selectedVisualClip, !motionCurvePairs(clip).isEmpty, motionStudio == nil {
                 Button {
@@ -2282,13 +2374,32 @@ struct Editor: View {
     }
 
     private var selectedVisualClip: Clip? {
-        guard let active, active.kind != .audio else { return nil }
+        guard !multiSelecting, let active, active.kind != .audio else { return nil }
+        let track: RippleTrack = project.primary.contains(where: { $0.id == active.id }) ? .video : .overlay
+        guard !project.isLocked(track) else { return nil }
         return active
     }
 
     private func canSetMotionKey(_ clip: Clip) -> Bool {
         let start = project.offset(of: clip.id) ?? clip.position
-        return time >= start - 0.001 && time <= min(project.duration, start + clip.length) + 0.001
+        let cursor = timelineTime(time)
+        return cursor >= timelineTime(start) && cursor <= timelineTime(min(project.timelineDuration, start + clip.length))
+    }
+
+    private func keyProjectTime(_ key: MotionKey, in clip: Clip) -> CMTime {
+        timelineTime((project.offset(of: clip.id) ?? clip.position) + clip.elapsed(at: key.sourceTime))
+    }
+
+    private func visibleMotionKeys(_ clip: Clip) -> [MotionKey] {
+        (clip.motion ?? []).filter {
+            $0.sourceTime >= clip.sourceStart && $0.sourceTime <= clip.sourceEnd &&
+                keyProjectTime($0, in: clip) <= timelineTime(project.timelineDuration)
+        }
+    }
+
+    private func keyUnderCursor(_ clip: Clip) -> MotionKey? {
+        guard canSetMotionKey(clip) else { return nil }
+        return visibleMotionKeys(clip).first { keyProjectTime($0, in: clip) == timelineTime(time) }
     }
 
     private func motionCurvePairs(_ clip: Clip) -> [(UUID, UUID)] {
@@ -2296,7 +2407,7 @@ struct Editor: View {
         let keys = allKeys.filter { $0.sourceTime >= clip.sourceStart && $0.sourceTime <= clip.sourceEnd }
         guard keys.count > 1 else { return [] }
         let cursor = cursorSourceTime(clip)
-        if let key = clip.keyframe(at: cursor), let index = keys.firstIndex(where: { $0.id == key.id }) {
+        if let key = keyUnderCursor(clip), let index = keys.firstIndex(where: { $0.id == key.id }) {
             return [index - 1, index].filter { $0 >= 0 && $0 + 1 < keys.count }
                 .map { (keys[$0].id, keys[$0 + 1].id) }
         }
@@ -2310,9 +2421,12 @@ struct Editor: View {
         return Button {
             if let clip { toggleMotionKey(clip) }
         } label: {
-            Image(systemName: onKey ? "diamond.fill" : "diamond")
-                .foregroundStyle(onKey ? accent : .primary)
-                .frame(minWidth: 29, minHeight: 32)
+            ZStack {
+                Image(systemName: "diamond").font(.system(size: 23, weight: .medium))
+                Image(systemName: onKey ? "minus" : "plus").font(.system(size: 8, weight: .bold))
+            }
+                .foregroundStyle(onKey ? .red : .primary)
+                .frame(minWidth: 44, minHeight: 36)
                 .contentShape(Rectangle())
         }
         .disabled(clip.map { !canSetMotionKey($0) } ?? true)
@@ -2350,8 +2464,10 @@ struct Editor: View {
             VStack(alignment: .leading, spacing: 4) {
                 timeRuler(centered: centered)
                 if !project.primary.isEmpty {
-                    cutLane
                     clipLane(project.primary, track: .video, color: .indigo)
+                        .overlay(alignment: .leading) {
+                            if !project.primary.contains(where: { $0.id == selected }) && !multiSelecting { cutLane }
+                        }
                     if !(project.timelineEffects ?? []).isEmpty { effectsLane }
                 }
                 if !project.overlays.isEmpty { clipLane(project.overlays, track: .overlay, color: .purple) }
@@ -2393,20 +2509,27 @@ struct Editor: View {
 
     private var cutLane: some View {
         ZStack(alignment: .leading) {
-            Color.clear
+            Color.clear.allowsHitTesting(false)
             ForEach(project.primary.indices.dropLast(), id: \.self) { index in
                 let clip = project.primary[index]
-                let position = (project.offset(of: clip.id) ?? 0) + clip.length - project.crossfade(after: index) / 2
+                let overlap = project.crossfade(after: index)
+                let position = (project.offset(of: clip.id) ?? 0) + clip.length - overlap / 2
                 Button { openTransition(index) } label: {
-                    Image(systemName: (clip.transition ?? 0) > 0 ? "arrow.left.and.right.square.fill" : "arrow.left.and.right.square")
-                        .foregroundStyle(accent).font(.system(size: 17))
-                        .frame(width: 30, height: 24).contentShape(Rectangle())
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 4).fill(overlap > 0 ? accent : .white)
+                            .frame(width: 18, height: 18)
+                        if overlap > 0 {
+                            Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.black)
+                        } else {
+                            Rectangle().fill(.black).frame(width: 1, height: 11)
+                        }
+                    }.frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .offset(x: position * scale - 15)
+                .offset(x: position * scale - 22)
                 .accessibilityLabel("Переход между клипами \(index + 1) и \(index + 2)")
             }
-        }.frame(height: project.primary.count > 1 ? 24 : 0)
+        }.frame(height: 44)
     }
 
     private var effectsLane: some View {
@@ -2655,7 +2778,7 @@ struct Editor: View {
                         }
                         .offset(x: range.lowerBound * scale)
                         .zIndex(selected ? 1 : 0)
-                    if clip.kind != .audio && timelineTrim?.id != clip.id {
+                    if selected && clip.kind != .audio && timelineTrim?.id != clip.id {
                         clipKeyframes(clip, range: visibleRange, selected: selected)
                     }
                     if selected {
@@ -2704,9 +2827,14 @@ struct Editor: View {
                     .frame(width: max(1, end - start), height: 24).offset(x: start)
                     .allowsHitTesting(false)
             }
-            ForEach(keys) { key in
-                let time = range.lowerBound + clip.elapsed(at: key.sourceTime)
-                let atKey = selected && canSetMotionKey(clip) && clip.keyframe(at: cursorSourceTime(clip))?.id == key.id
+            ForEach(Array(keys.enumerated()), id: \.element.id) { index, key in
+                let time = keyProjectTime(key, in: clip).seconds
+                let x = (time - range.lowerBound) * scale
+                let previous = index > 0 ? (keyProjectTime(keys[index - 1], in: clip).seconds - range.lowerBound) * scale : x - 44
+                let next = index + 1 < keys.count ? (keyProjectTime(keys[index + 1], in: clip).seconds - range.lowerBound) * scale : x + 44
+                let left = min(22, (x - previous) / 2)
+                let right = min(22, (next - x) / 2)
+                let atKey = selected && keyUnderCursor(clip)?.id == key.id
                 Button {
                     player.pause()
                     selectCanvasClip(clip)
@@ -2714,9 +2842,10 @@ struct Editor: View {
                 } label: {
                     Image(systemName: "diamond.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(atKey ? accent : .white)
+                        .foregroundStyle(atKey ? .red : .white)
                         .shadow(color: .black, radius: 2)
-                        .frame(width: 20, height: 23)
+                        .offset(x: (left - right) / 2)
+                        .frame(width: max(1, left + right), height: 38)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2734,7 +2863,7 @@ struct Editor: View {
                             seek(range.lowerBound + updated.elapsed(at: moved.sourceTime))
                         }
                     })
-                .offset(x: (time - range.lowerBound) * scale - 10)
+                .offset(x: x - left)
                 .accessibilityLabel("Ключевой кадр \(stamp(time))")
             }
         }
@@ -2852,13 +2981,6 @@ struct Editor: View {
         }
         if (tool == .edit && mode == .full) || (tool == .audio && clip.kind == .audio) {
             control("Плавные края, с", clip.fade, 0...max(0.001, clip.length / 2)) { set(clip.id, \.fade, $0) }
-        }
-        if tool == .edit, mode == .full, let index = project.primary.firstIndex(where: { $0.id == clip.id }),
-           project.primary.indices.contains(index + 1) {
-            control("Наплыв к следующему клипу, с", project.crossfade(after: index),
-                    0...max(0.001, min(2, clip.length / 2, project.primary[index + 1].length / 2))) {
-                set(clip.id, \.transition, Optional($0))
-            }
         }
         if clip.kind != .audio && tool == .frame {
             let sourceTime = cursorSourceTime(clip)
@@ -3483,7 +3605,10 @@ struct Editor: View {
 
     private func snapped(_ value: Double, includeCursor: Bool = false) -> Double {
         let edges = project.primary.compactMap { project.offset(of: $0.id) } + [project.duration]
-        let candidates = project.markers.map(\.time) + (includeCursor ? edges + [time] : [])
+        let keys = includeCursor ? [] : selectedVisualClip.map { clip in
+            visibleMotionKeys(clip).map { keyProjectTime($0, in: clip).seconds }
+        } ?? []
+        let candidates = project.markers.map(\.time) + keys + (includeCursor ? edges + [time] : [])
         if let nearest = candidates.min(by: { abs($0 - value) < abs($1 - value) }), abs(nearest - value) < max(0.025, 9 / scale) {
             return nearest
         }
@@ -3531,7 +3656,7 @@ struct Editor: View {
 
     private func observePlayback(_ source: AVPlayer) {
         observer = source.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { value in
-            if curveAutoplay, !curveDragActive, let range = curveLoopRange,
+            if (curveAutoplay || cutAutoplay), !curveDragActive, let range = curveLoopRange,
                value.seconds >= range.upperBound - min(project.frameStep, (range.upperBound - range.lowerBound) / 3) {
                 playCurveInterval(restart: true)
                 return
@@ -3541,6 +3666,12 @@ struct Editor: View {
     }
 
     private var curveLoopRange: ClosedRange<Double>? {
+        if let draft = materialDraft, case .cut(let left, let right) = draft.target {
+            let video = previewRequest.project
+            guard let index = video.cutIndex(from: left, to: right), let start = video.offset(of: right),
+                  let end = video.offset(of: left).map({ $0 + video.primary[index].length }) else { return nil }
+            return max(0, start - 0.5)...min(video.duration, end + 0.5)
+        }
         guard let id = motionStudio?.clipID ?? speedStudio?.clipID else { return nil }
         guard var clip = clips.first(where: { $0.id == id }) else { return nil }
         let offset = project.offset(of: id) ?? clip.position
@@ -3582,7 +3713,7 @@ struct Editor: View {
     }
 
     private func playCurveInterval(restart: Bool) {
-        guard curveAutoplay, !curveDragActive, !curveLoopSeeking, let range = curveLoopRange else { return }
+        guard curveAutoplay || cutAutoplay, !curveDragActive, !curveLoopSeeking, let range = curveLoopRange else { return }
         let source = player
         if !restart, range.contains(source.currentTime().seconds) {
             source.play()
@@ -3593,7 +3724,7 @@ struct Editor: View {
         source.seek(to: timelineTime(range.lowerBound), toleranceBefore: .zero, toleranceAfter: .zero) { reached in
             DispatchQueue.main.async {
                 curveLoopSeeking = false
-                guard reached, source === player, curveAutoplay, !curveDragActive else { return }
+                guard reached, source === player, curveAutoplay || cutAutoplay, !curveDragActive else { return }
                 do { try EditorAudioPlayback.play(source) }
                 catch { self.error = error.localizedDescription }
             }
@@ -3662,7 +3793,7 @@ struct Editor: View {
         self.preparedPreview = nil
         if abs(time - preparedPreview.time) > 0.001 { seek(time) }
         else { time = min(time, preparedPreview.request.project.timelineDuration) }
-        if curveAutoplay && !curveDragActive {
+        if (curveAutoplay || cutAutoplay) && !curveDragActive {
             curveLoopSeeking = false
             playCurveInterval(restart: motionStudio?.editingGraph != true)
         } else if playing && speedStudio == nil && motionStudio == nil {
@@ -3672,6 +3803,7 @@ struct Editor: View {
 
     private func edit(_ modify: (inout EditProject) -> Void) {
         var update = project
+        update.bindLegacyTransitions()
         modify(&update)
         guard update != project else { return }
         do { try project.validateTrackLocks(in: update) }
@@ -3721,9 +3853,7 @@ struct Editor: View {
 
     private func cursorSourceTime(_ clip: Clip) -> Double {
         let position = project.offset(of: clip.id) ?? clip.position
-        let frame = player.currentItem?.videoComposition?.frameDuration.seconds ?? project.frameStep
-        let elapsed = min(time - position, max(0, clip.length - frame))
-        return clip.sourceTime(at: elapsed)
+        return keyUnderCursor(clip)?.sourceTime ?? clip.sourceTime(at: time - position)
     }
 
     private func storeMotion(_ clip: Clip, _ value: MotionKey) {
@@ -3735,12 +3865,15 @@ struct Editor: View {
         guard canSetMotionKey(clip) else { return }
         let sourceTime = cursorSourceTime(clip)
         player.pause()
-        if let key = clip.keyframe(at: sourceTime) {
+        if let key = keyUnderCursor(clip) {
             edit { draft in
                 draft.updateVisualClip(clip.id) { $0.removeMotionKey(key) }
             }
         } else {
             storeMotion(clip, clip.motion(at: sourceTime))
+            if let updated = selectedVisualClip, let key = updated.keyframe(at: sourceTime) {
+                seek(keyProjectTime(key, in: updated).seconds)
+            }
         }
     }
 
