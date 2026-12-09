@@ -628,7 +628,7 @@ struct Editor: View {
                 transport.padding(.horizontal, 12).padding(.bottom, 8)
                 if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
                     let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 420)
-                    let viewport = materialDraft == nil ? available : min(150, available)
+                    let viewport = materialDraft == nil ? available : min(119, available)
                     VStack(spacing: 0) {
                         previewDivider
                         timelineShortcuts
@@ -726,7 +726,7 @@ struct Editor: View {
     }
 
     private func timelineViewport(maxHeight: CGFloat) -> some View {
-        let height: CGFloat = min(max(120, maxHeight), max(106, timelineHeight - timelineResize))
+        let height: CGFloat = min(max(119, maxHeight), max(106, timelineHeight - timelineResize))
         return ScrollViewReader { reader in
             ScrollView(.vertical) { timelineWithTrackHeaders }
                 .onChange(of: selected) { _, selected in
