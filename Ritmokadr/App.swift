@@ -635,8 +635,8 @@ struct Editor: View {
             VStack(spacing: 0) {
                 editorHeader
                 preview.frame(height: previewHeight).padding(.horizontal, 16).padding(.top, 6)
-                previewOptions.padding(.horizontal, 16)
-                transport.padding(.horizontal, 12).padding(.bottom, 8)
+                previewOptions.padding(.horizontal, 16).background { selectionDismissArea }
+                transport.padding(.horizontal, 12).padding(.bottom, 8).background { selectionDismissArea }
                 if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
                     let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 420)
                     let viewport = materialDraft == nil ? available : min(119, available)
@@ -645,14 +645,8 @@ struct Editor: View {
                         timelineShortcuts
                         timelineViewport(maxHeight: viewport)
                     }
-                    .background(timelineSurface)
-                    .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
-                    .overlay {
-                        UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18)
-                            .strokeBorder(editorDivider).allowsHitTesting(false)
-                    }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: showsSoundAndTextTracks ? 0 : 24)
                     .background { selectionDismissArea }
                 statusPanel
                 if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
@@ -741,13 +735,9 @@ struct Editor: View {
         let height: CGFloat = min(max(119, maxHeight), max(106, timelineHeight - timelineResize))
         return ScrollViewReader { reader in
             ScrollView(.vertical) {
-                VStack(spacing: 0) {
-                    timelineWithTrackHeaders
-                    if !showsSoundAndTextTracks {
-                        Spacer(minLength: 0).background { selectionDismissArea }
-                    }
-                }
-                .frame(minHeight: height, alignment: .top)
+                timelineWithTrackHeaders
+                    .frame(minHeight: height, alignment: .top)
+                    .background { selectionDismissArea }
             }
                 .onChange(of: selected) { _, selected in
                     if project.audio.contains(where: { $0.id == selected }) {
@@ -2325,7 +2315,7 @@ struct Editor: View {
     private var previewDivider: some View {
         Capsule().fill(.white.opacity(0.35)).frame(width: 42, height: 4)
             .frame(maxWidth: .infinity, minHeight: 14)
-            .background(timelineSurface)
+            .background { selectionDismissArea }
             .contentShape(Rectangle())
             .gesture(DragGesture().updating($timelineResize) { value, state, _ in
                 state = value.translation.height
@@ -2832,7 +2822,6 @@ struct Editor: View {
                     }
                 }
             }.frame(width: 42)
-                .background(timelineSurface)
                 .overlay(alignment: .trailing) { Rectangle().fill(editorDivider).frame(width: 1) }
             timeline
         }
@@ -3109,7 +3098,7 @@ struct Editor: View {
     private var timeRuler: some View {
         let step = max(1, Int((62 / scale).rounded(.up)))
         return ZStack(alignment: .leading) {
-            timelineSurface
+            Color.clear
             let ticks = min(24_000, Int(project.timelineDuration / Double(step) * 4))
             SwiftUI.Canvas { context, size in
                 for index in 0...ticks {
@@ -3224,7 +3213,7 @@ struct Editor: View {
                 }
             }
         }.frame(height: laneHeight)
-            .background { timelineSurface.onTapGesture(perform: clearSelection) }
+            .background { selectionDismissArea }
             .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
             .dropDestination(for: String.self) { items, location in
@@ -5118,7 +5107,7 @@ private struct Waveform: View {
             var columns = Path()
             for (index, value) in bars.enumerated() {
                 let x = spacing * (Double(index) + 0.5)
-                let height = max(0.55, (center - 1) * sqrt(CGFloat(value)))
+                let height = max(0.4, (center - 1) * CGFloat(value))
                 columns.move(to: CGPoint(x: x, y: center - height))
                 columns.addLine(to: CGPoint(x: x, y: center + height))
             }

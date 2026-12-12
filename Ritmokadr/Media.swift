@@ -485,7 +485,16 @@ struct AudioWaveformPeaks: Codable, Sendable {
             let first = min(peaks.count, max(0, Int(floor(lower / secondsPerPeak))))
             let end = min(peaks.count, max(first + 1, Int(ceil(upper / secondsPerPeak))))
             lower = upper
-            return peaks[first..<end].max() ?? 0
+            let window = peaks[first..<end]
+            guard !window.isEmpty else { return 0 }
+            var energy: Float = 0
+            var peak: Float = 0
+            for value in window {
+                energy += value * value
+                peak = max(peak, value)
+            }
+            // Keep short hits visible while letting sustained loudness shape each bar.
+            return 0.85 * sqrt(energy / Float(window.count)) + 0.15 * peak
         }
     }
 }
@@ -1930,6 +1939,11 @@ enum ExportSmoke {
             try require(bars.count == count && bars.indices.contains(pause) && bars.indices.contains(hit)
                         && bars[pause] < 0.002 && bars[hit] > 0.85,
                         "Waveform peak or silence drifted away from source time")
+            if item.sourceStart <= 0.45 {
+                let quiet = Int(item.elapsed(at: 0.45) / item.length * Double(count))
+                try require(bars.indices.contains(quiet) && (0.10...0.20).contains(bars[quiet])
+                            && bars[hit] > 4 * bars[quiet], "Waveform flattened the difference between quiet and loud audio")
+            }
         }
         try check(peaks, clip, count: 40)
         try check(peaks, clip, count: 230)
