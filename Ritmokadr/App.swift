@@ -742,7 +742,6 @@ struct Editor: View {
             ScrollView(.vertical) {
                 timelineWithTrackHeaders
                     .frame(minHeight: height, alignment: .top)
-                    .background { selectionDismissArea }
             }
                 .onChange(of: selected) { _, selected in
                     if project.audio.contains(where: { $0.id == selected }) {
@@ -753,7 +752,6 @@ struct Editor: View {
                 }
         }
             .frame(height: height)
-            .background { selectionDismissArea }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
             .task(id: timelineTrim != nil || timelineMove != nil) { await autoscrollTimelineEdit() }
     }
@@ -1595,8 +1593,11 @@ struct Editor: View {
             try? await Task.sleep(for: .seconds(3))
         }
 
-        guard let clip = project.primary.first else { return }
+        guard let clip = project.primary.first, let audio = project.audio.first else { return }
+        selectCanvasClip(audio)
+        guard selected == audio.id, tool == .audio else { return }
         selectCanvasClip(clip)
+        guard selected == clip.id, tool == .edit else { return }
         edit { draft in
             draft.updateVisualClip(clip.id) { item in
                 for (time, zoom) in [(0.25, 1.0), (1.4, 1.12)] {
@@ -2624,10 +2625,11 @@ struct Editor: View {
     }
 
     private func selectCanvasClip(_ clip: Clip) {
+        let changedClip = selected != clip.id
         selected = clip.id
         selectedCaption = nil
         selectedMarker = nil
-        if tool == nil || tool == .text || clip.kind == .audio {
+        if tool == nil || tool == .text || (tool == .audio && changedClip) || clip.kind == .audio {
             tool = clip.kind == .audio ? .audio : .edit
         }
     }
@@ -2883,6 +2885,7 @@ struct Editor: View {
                 }
             } else {
                 ScrollView(.horizontal) { timelineTracks(centered: false).padding(.horizontal, 12) }
+                    .scrollDisabled(timelineTrim != nil || timelineMove != nil)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -2895,9 +2898,6 @@ struct Editor: View {
                 timeRuler
                 if !project.primary.isEmpty {
                     clipLane(project.primary, track: .video, color: .indigo)
-                        .overlay(alignment: .leading) {
-                            if timelineTrim == nil && !multiSelecting { cutLane }
-                        }
                 }
                 if !project.overlays.isEmpty {
                     clipLane(project.overlays, track: .overlay, color: .purple).id(Lane.overlay.rawValue)
@@ -2934,10 +2934,6 @@ struct Editor: View {
                 }.frame(height: 16)
             }
             .frame(width: max(110, project.timelineDuration * scale + 14))
-            .background {
-                Color.clear.contentShape(Rectangle()).onTapGesture(perform: clearSelection)
-                    .accessibilityHidden(true)
-            }
             .overlay(alignment: .leading) {
                 if !centered {
                     Rectangle().fill(editorInk).frame(width: playheadWidth).offset(x: time * scale - playheadWidth / 2).allowsHitTesting(false)
@@ -3046,7 +3042,7 @@ struct Editor: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .highPriorityGesture(timelineMoveGesture(span.caption.id, enabled: !project.isLocked(.titles)) { delta in
+                .simultaneousGesture(timelineMoveGesture(span.caption.id, enabled: !project.isLocked(.titles)) { delta in
                     player.pause()
                     edit { $0.moveTitle(span.caption.id, to: span.range.lowerBound + delta) }
                     selectPreviewTitle(span.caption)
@@ -3188,12 +3184,10 @@ struct Editor: View {
         }.frame(height: 37)
             .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
-            .highPriorityGesture(DragGesture(minimumDistance: 0)
-                .onChanged { drag in
-                    player.pause()
-                    seek(drag.location.x / scale)
-                }
-                .onEnded { drag in seek(drag.location.x / scale, snap: true) })
+            .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                player.pause()
+                seek(tap.location.x / scale, snap: true)
+            })
             .accessibilityLabel("Курсор таймлайна")
             .accessibilityValue(stamp(time))
             .accessibilityAdjustableAction { direction in
@@ -3210,6 +3204,9 @@ struct Editor: View {
         let locked = project.isLocked(track)
         return ZStack(alignment: .leading) {
             Color.clear
+            if sequential && timelineTrim == nil && !multiSelecting {
+                cutLane.zIndex(0.5)
+            }
             ForEach(clips) { clip in
                 let position = sequential ? project.offset(of: clip.id) ?? 0 : clip.position
                 if position < project.timelineDuration {
@@ -3246,7 +3243,7 @@ struct Editor: View {
                             selectCanvasClip(clip)
                             seek(min(visibleRange.upperBound, max(visibleRange.lowerBound, range.lowerBound + tap.location.x / scale)))
                         })
-                        .highPriorityGesture(timelineMoveGesture(clip.id, enabled: !locked) { delta in
+                        .simultaneousGesture(timelineMoveGesture(clip.id, enabled: !locked) { delta in
                             let requested = max(0, position + delta)
                             let target = track == .overlay ? project.overlayStart(at: requested) : requested
                             moveTimelineClips(clip.id, to: target)
@@ -3259,6 +3256,9 @@ struct Editor: View {
                         }
                         .offset(x: range.lowerBound * scale + movePreviewOffset(clip.id, start: range.lowerBound))
                         .zIndex(timelineMove?.id == clip.id ? 4 : selected ? 1 : 0)
+                        .onChange(of: movingClipReachedStart(clip.id, position: position)) { _, reachedStart in
+                            if reachedStart { UISelectionFeedbackGenerator().selectionChanged() }
+                        }
                     if clip.kind != .audio && timelineTrim?.id != clip.id && timelineMove?.id != clip.id {
                         clipKeyframes(clip, range: visibleRange, selected: selected)
                     }
@@ -3278,10 +3278,15 @@ struct Editor: View {
                 }
             }
         }.frame(height: laneHeight)
-            .background { selectionDismissArea }
             .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
             .accessibilityLabel(locked ? "\(track.rawValue), заблокирована" : track.rawValue)
+    }
+
+    private func movingClipReachedStart(_ id: UUID, position: Double) -> Bool {
+        guard let timelineMove, timelineMove.id == id else { return false }
+        let delta = Double(timelineMove.translation) / scale + timelineTrimTravel
+        return delta < 0 && position + delta <= 0
     }
 
     private func clipKeyframes(_ clip: Clip, range: ClosedRange<Double>, selected: Bool) -> some View {
@@ -3327,7 +3332,7 @@ struct Editor: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .highPriorityGesture(LongPressGesture(minimumDuration: 0.25).sequenced(before: DragGesture(coordinateSpace: .global))
+                .simultaneousGesture(LongPressGesture(minimumDuration: 0.25).sequenced(before: DragGesture(coordinateSpace: .global))
                     .onEnded { value in
                         guard case .second(true, let drag?) = value else { return }
                         player.pause()
@@ -5192,6 +5197,7 @@ private struct CenteredTimeline<Tracks: View>: View {
                 }
         }
         .contentMargins(.horizontal, 0)
+        .scrollDisabled(trimming)
         .overlay(alignment: .top) {
             VStack(spacing: 0) {
                 RoundedRectangle(cornerRadius: 1)
