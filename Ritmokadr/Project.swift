@@ -1144,6 +1144,38 @@ struct EditProject: Identifiable, Codable, Equatable {
         return range.lowerBound...min(timelineDuration, max(range.lowerBound + minimum, boundary))
     }
 
+    mutating func moveTitle(_ id: UUID, to requestedStart: Double) {
+        guard requestedStart.isFinite, !isLocked(.titles),
+              let index = captions.firstIndex(where: { $0.id == id }),
+              let cue = titleCue(captions[index]) else { return }
+        let duration = cue.range.upperBound - cue.range.lowerBound
+        let start = min(max(0, timelineDuration - duration), max(0, requestedStart))
+        let end = start + duration
+        let delta = start - cue.range.lowerBound
+        guard abs(delta) > 0.00001 else { return }
+        if let source = cue.source, start >= cue.sourceOffset, end <= cue.sourceOffset + source.length {
+            captions[index].start = source.sourceTime(at: start - cue.sourceOffset)
+            captions[index].end = source.sourceTime(at: end - cue.sourceOffset)
+            captions[index].words = cue.caption.words?.map { word in
+                var moved = word
+                moved.start = source.sourceTime(at: source.elapsed(at: word.start) + delta)
+                moved.end = source.sourceTime(at: source.elapsed(at: word.end) + delta)
+                return moved
+            }
+        } else {
+            if let source = cue.source {
+                let origin = cue.range.lowerBound - cue.sourceOffset
+                captions[index].words = cue.caption.words?.map { word in
+                    var moved = word
+                    moved.start = cue.caption.start + source.elapsed(at: word.start) - origin
+                    moved.end = cue.caption.start + source.elapsed(at: word.end) - origin
+                    return moved
+                }
+            }
+            captions[index].placement = TitlePlacement(start: start, end: end)
+        }
+    }
+
     mutating func trimTitle(_ id: UUID, leading: Bool, to boundary: Double) {
         guard let index = captions.firstIndex(where: { $0.id == id }), let range = titleRange(captions[index]) else { return }
         let updated = constrainedTitleRange(range, leading: leading, to: boundary)
@@ -1422,11 +1454,12 @@ extension EditProject {
                 throw EditError.message("Для отделённого звука найдено несколько исходных клипов. Перемещение остановлено, чтобы сохранить синхронизацию.")
             }
             let explicitShift = members.contains(clip.id) ? delta : 0
-            let shift = linked.map { visualOffsets[$0.id] ?? 0 } ?? explicitShift
-            if linked != nil, abs(explicitShift) > 0.00001, abs(shift - explicitShift) > 0.00001 {
+            let linkedShift = linked.flatMap { visualOffsets[$0.id] } ?? 0
+            let directAudioMove = anchor == clip.id && !members.contains(where: { id in visuals.contains { $0.id == id } })
+            if !directAudioMove, linked != nil, abs(explicitShift) > 0.00001, abs(linkedShift - explicitShift) > 0.00001 {
                 throw EditError.message("Связанный звук перемещается вместе с видео. Добавьте исходный клип в выбор.")
             }
-            result.audio[i].position += shift
+            result.audio[i].position += linked == nil || directAudioMove ? explicitShift : linkedShift
         }
         guard (result.audio + result.overlays).allSatisfy({ $0.position >= -0.00001 }) else {
             throw EditError.message("Для группы и связанного звука не хватает места перед началом проекта.")

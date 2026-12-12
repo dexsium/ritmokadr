@@ -555,7 +555,8 @@ struct Editor: View {
     @State private var showingExportSettings = false
     @State private var storedCursor = 0.0
     @State private var profile: OutputProfile = .compatible
-    @State private var dragging: UUID?
+    @GestureState private var timelineMove: TimelineMove?
+    @State private var editorScrubStart: Double?
     @State private var tool: EditingTool?
     @State private var fullscreenPreview = false
     @State private var comparingModels = false
@@ -631,30 +632,34 @@ struct Editor: View {
         GeometryReader { geometry in
             let upperWidth = max(1, geometry.size.width - 32)
             let canvas = project.canvasSize
-            let previewHeight = min(upperWidth * canvas.height / canvas.width, geometry.size.height * 0.41)
+            let editingMotion = motionStudio != nil
+            let previewHeight = min(upperWidth * canvas.height / canvas.width,
+                                    geometry.size.height * (editingMotion ? 0.26 : 0.41))
             VStack(spacing: 0) {
                 editorHeader
                 preview.frame(height: previewHeight).padding(.horizontal, 16).padding(.top, 6)
-                previewOptions.padding(.horizontal, 16).background { selectionDismissArea }
-                transport.padding(.horizontal, 12).padding(.bottom, 8).background { selectionDismissArea }
+                previewOptions.padding(.horizontal, 16).background { editorScrubArea }
+                transport.padding(.horizontal, 12).padding(.bottom, 8).background { editorScrubArea }
                 if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
                     let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 420)
-                    let viewport = materialDraft == nil ? available : min(119, available)
+                    let viewport = materialDraft == nil && !editingMotion ? available : min(119, available)
                     VStack(spacing: 0) {
                         previewDivider
                         timelineShortcuts
                         timelineViewport(maxHeight: viewport)
                     }
                 }
-                Spacer(minLength: showsSoundAndTextTracks ? 0 : 24)
-                    .background { selectionDismissArea }
+                Spacer(minLength: showsSoundAndTextTracks || editingMotion ? 0 : 24)
+                    .background { editorScrubArea }
                 statusPanel
                 if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
                     sourceSlipPanel(sourceSlip, clip: clip)
                 } else if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
                     speedStudioPanel(speedStudio, clip: clip)
                 } else if let motionStudio {
-                    motionStudioPanel(motionStudio)
+                    ScrollView { motionStudioPanel(motionStudio) }
+                        .frame(height: min(geometry.size.height * 0.43, motionStudio.editingGraph ? 310 : 225))
+                        .background(surface)
                 } else if let materialDraft { materialPanel(materialDraft) }
                 else if tool == .edit, let active, active.kind == .video { montageShelf(active) }
                 else if let tool {
@@ -663,7 +668,7 @@ struct Editor: View {
                 } else { toolShelf }
             }
         }
-        .background { editorGraphite.ignoresSafeArea().onTapGesture(perform: clearSelection) }
+        .background { editorScrubArea.background(editorGraphite).ignoresSafeArea() }
         .toolbar(.hidden, for: .navigationBar)
         .alert("Название проекта", isPresented: $renamingEditorProject) {
             TextField("Название", text: $editorProjectName)
@@ -750,7 +755,7 @@ struct Editor: View {
             .frame(height: height)
             .background { selectionDismissArea }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
-            .task(id: timelineTrim != nil) { await autoscrollTimelineTrim() }
+            .task(id: timelineTrim != nil || timelineMove != nil) { await autoscrollTimelineEdit() }
     }
 
     var body: some View {
@@ -2307,7 +2312,7 @@ struct Editor: View {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
-                editorGraphite.onTapGesture(perform: clearSelection)
+                editorScrubArea
             }
             .accessibilityAction(named: "Снять выделение") { clearSelection() }
     }
@@ -2358,6 +2363,8 @@ struct Editor: View {
                     .clipShape(RoundedRectangle(cornerRadius: 11))
                     .contentShape(Rectangle())
                     .gesture(clipTransformGesture(clip, base: position, width: actualWidth, height: height))
+                    .highPriorityGesture(editorScrubGesture, including: pickedClip ? .subviews : .all)
+                    .highPriorityGesture(heldEditorScrubGesture, including: pickedClip ? .all : .subviews)
                     .simultaneousGesture(TapGesture().onEnded { clearSelection() })
                 let canvas = CGRect(x: (width - actualWidth) / 2, y: 0, width: actualWidth, height: height)
                 let titleTime = min(time, max(0, project.duration - 1 / Double(max(1, project.fps))))
@@ -2585,6 +2592,35 @@ struct Editor: View {
     private var selectionDismissArea: some View {
         Color.clear.contentShape(Rectangle()).onTapGesture(perform: clearSelection)
             .accessibilityHidden(true)
+    }
+
+    private var editorScrubArea: some View {
+        selectionDismissArea.simultaneousGesture(editorScrubGesture)
+    }
+
+    private var editorScrubGesture: some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { scrubTimeline($0.translation) }
+            .onEnded { _ in editorScrubStart = nil }
+    }
+
+    private var heldEditorScrubGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.25, maximumDistance: 8)
+            .sequenced(before: DragGesture(minimumDistance: 10, coordinateSpace: .global))
+            .onChanged { phase in
+                if case .second(true, let drag?) = phase { scrubTimeline(drag.translation) }
+            }
+            .onEnded { _ in editorScrubStart = nil }
+    }
+
+    private func scrubTimeline(_ translation: CGSize) {
+        guard project.timelineDuration > 0 else { return }
+        if editorScrubStart == nil {
+            guard abs(translation.width) > abs(translation.height) else { return }
+            editorScrubStart = time
+            player.pause()
+        }
+        if let editorScrubStart { seek(editorScrubStart - Double(translation.width) / scale) }
     }
 
     private func selectCanvasClip(_ clip: Clip) {
@@ -2839,7 +2875,7 @@ struct Editor: View {
         Group {
             if #available(iOS 18.0, *) {
                 CenteredTimeline(time: time, duration: project.timelineDuration, scale: scale,
-                                 trimming: timelineTrim != nil, cursorX: $visibleTimelineCursorX) { position, finished in
+                                 trimming: timelineTrim != nil || timelineMove != nil, cursorX: $visibleTimelineCursorX) { position, finished in
                     player.pause()
                     seek(position, snap: finished)
                 } content: {
@@ -2958,6 +2994,34 @@ struct Editor: View {
         let fingerX: CGFloat
     }
 
+    private struct TimelineMove {
+        let id: UUID
+        let translation: CGFloat
+        let fingerX: CGFloat?
+    }
+
+    private func timelineMoveGesture(_ id: UUID, enabled: Bool, commit: @escaping (Double) -> Void) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.25, maximumDistance: 10)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .updating($timelineMove) { phase, state, _ in
+                guard enabled, case .second(true, let drag) = phase else { return }
+                state = TimelineMove(id: id, translation: drag?.translation.width ?? 0, fingerX: drag?.location.x)
+            }
+            .onChanged { phase in
+                if enabled, case .second(true, _) = phase, player.rate != 0 { player.pause() }
+            }
+            .onEnded { phase in
+                guard enabled, case .second(true, let drag?) = phase,
+                      abs(drag.translation.width) >= 3 else { return }
+                commit(Double(drag.translation.width) / scale + timelineTrimTravel)
+            }
+    }
+
+    private func movePreviewOffset(_ id: UUID, start: Double) -> CGFloat {
+        guard let timelineMove, timelineMove.id == id else { return 0 }
+        return max(-CGFloat(start * scale), timelineMove.translation + CGFloat(timelineTrimTravel * scale))
+    }
+
     private func titleLane(_ spans: [EditProject.TitleSpan]) -> some View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.055)).allowsHitTesting(false)
@@ -2982,10 +3046,15 @@ struct Editor: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .highPriorityGesture(timelineMoveGesture(span.caption.id, enabled: !project.isLocked(.titles)) { delta in
+                    player.pause()
+                    edit { $0.moveTitle(span.caption.id, to: span.range.lowerBound + delta) }
+                    selectPreviewTitle(span.caption)
+                }, including: project.isLocked(.titles) ? .subviews : .all)
                 .modifier(TimelineSegmentOutline(selected: selected))
-                .offset(x: range.lowerBound * scale)
-                .zIndex(selected ? 1 : 0)
-                if selected {
+                .offset(x: range.lowerBound * scale + movePreviewOffset(span.caption.id, start: range.lowerBound))
+                .zIndex(timelineMove?.id == span.caption.id ? 4 : selected ? 1 : 0)
+                if selected && timelineMove?.id != span.caption.id {
                     timelineHandles(id: span.caption.id, range: span.range, height: 30,
                                     label: "текста", tap: select) { leading, delta in
                         var boundary = (leading ? span.range.lowerBound : span.range.upperBound) + delta
@@ -3060,19 +3129,20 @@ struct Editor: View {
             }
     }
 
-    @MainActor private func autoscrollTimelineTrim() async {
-        if timelineTrim == nil {
+    @MainActor private func autoscrollTimelineEdit() async {
+        if timelineTrim == nil && timelineMove == nil {
             timelineTrimTravel = 0
             return
         }
         guard #available(iOS 18.0, *) else { return }
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(32))
-            guard !Task.isCancelled, let trim = timelineTrim else { return }
+            guard !Task.isCancelled, timelineTrim != nil || timelineMove != nil else { return }
+            guard let fingerX = timelineTrim?.fingerX ?? timelineMove?.fingerX else { continue }
             let margin = min(58, timelineBounds.width / 4)
             guard margin > 0 else { continue }
-            let left = max(0, timelineBounds.minX + margin - trim.fingerX)
-            let right = max(0, trim.fingerX - (timelineBounds.maxX - margin))
+            let left = max(0, timelineBounds.minX + margin - fingerX)
+            let right = max(0, fingerX - (timelineBounds.maxX - margin))
             let velocity = min(1, max(-1, (right - left) / margin))
             guard velocity != 0 else { continue }
             let next = min(project.timelineDuration, max(0, time + velocity * 14 / scale))
@@ -3176,28 +3246,23 @@ struct Editor: View {
                             selectCanvasClip(clip)
                             seek(min(visibleRange.upperBound, max(visibleRange.lowerBound, range.lowerBound + tap.location.x / scale)))
                         })
-                        .onDrag {
-                            guard !locked else { return NSItemProvider() }
-                            dragging = clip.id
-                            return NSItemProvider(object: clip.id.uuidString as NSString)
-                        }
-                        .onDrop(of: sequential ? [.text] : [], isTargeted: nil) { _ in
-                            guard !locked, let dragging, dragging != clip.id, sequential else { return false }
-                            self.dragging = nil
-                            return moveTimelineClips(dragging, to: position, before: clip.id)
-                        }
+                        .highPriorityGesture(timelineMoveGesture(clip.id, enabled: !locked) { delta in
+                            let requested = max(0, position + delta)
+                            let target = track == .overlay ? project.overlayStart(at: requested) : requested
+                            moveTimelineClips(clip.id, to: target)
+                        }, including: locked ? .subviews : .all)
                         .modifier(TimelineSegmentOutline(selected: selected))
                         .overlay {
                             if groupSelected {
                                 RoundedRectangle(cornerRadius: 5).strokeBorder(accent, lineWidth: 2).allowsHitTesting(false)
                             }
                         }
-                        .offset(x: range.lowerBound * scale)
-                        .zIndex(selected ? 1 : 0)
-                    if clip.kind != .audio && timelineTrim?.id != clip.id {
+                        .offset(x: range.lowerBound * scale + movePreviewOffset(clip.id, start: range.lowerBound))
+                        .zIndex(timelineMove?.id == clip.id ? 4 : selected ? 1 : 0)
+                    if clip.kind != .audio && timelineTrim?.id != clip.id && timelineMove?.id != clip.id {
                         clipKeyframes(clip, range: visibleRange, selected: selected)
                     }
-                    if selected {
+                    if selected && timelineMove?.id != clip.id {
                         timelineHandles(id: clip.id, range: visibleRange, height: cardHeight,
                                         label: clip.kind == .audio ? "звука" : "клипа", tap: select) { leading, delta in
                             let limit = sequential || clip.kind == .audio || project.primary.isEmpty ? nil : project.duration
@@ -3216,24 +3281,6 @@ struct Editor: View {
             .background { selectionDismissArea }
             .overlay(alignment: .bottom) { Rectangle().fill(editorDivider).frame(height: 1).allowsHitTesting(false) }
             .contentShape(Rectangle())
-            .dropDestination(for: String.self) { items, location in
-                guard !locked, let payload = items.first, let id = UUID(uuidString: payload),
-                      clips.contains(where: { $0.id == id }) else { return false }
-                let requested = max(0, location.x / scale)
-                let position: Double
-                switch track {
-                case .overlay:
-                    guard project.overlays.contains(where: { $0.id == id }) else { return false }
-                    position = project.overlayStart(at: requested)
-                case .audio:
-                    guard project.audio.contains(where: { $0.id == id }) else { return false }
-                    position = min(max(0, project.timelineDuration - 0.04), max(0, snapped(requested, includeCursor: true)))
-                case .video, .titles, .effects:
-                    return false
-                }
-                dragging = nil
-                return moveTimelineClips(id, to: position)
-            }
             .accessibilityLabel(locked ? "\(track.rawValue), заблокирована" : track.rawValue)
     }
 

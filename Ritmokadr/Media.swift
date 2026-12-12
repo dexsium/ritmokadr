@@ -1766,6 +1766,16 @@ enum ExportSmoke {
         project.primary = [a, b, c]
         guard let voice = project.detachSourceAudio(of: a.id) else { throw EditError.message("Could not link voice") }
         project.captions = [Caption(clipID: voice, text: "Связанная речь", start: 0.25, end: 1.5)]
+        let shiftedVoice = try project.movingTimelineClips([voice], anchor: voice, to: 1)
+        try require(shiftedVoice.primary.map(\.id) == project.primary.map(\.id) &&
+                    shiftedVoice.audio.first?.position == 1 &&
+                    shiftedVoice.captions.first.flatMap { shiftedVoice.titleRange($0) } == 1.25...2.5,
+                    "Direct audio movement did not preserve its captions")
+        var shiftedTitle = shiftedVoice
+        let title = shiftedTitle.captions[0].id
+        shiftedTitle.moveTitle(title, to: 4)
+        try require(shiftedTitle.titleRange(shiftedTitle.captions[0]) == 4...5.25 &&
+                    shiftedTitle.audio == shiftedVoice.audio, "Title movement changed duration or audio placement")
         var overlay = Clip(file: "overlay.mov", name: "Наложение", kind: .video, sourceLength: 1, sourceEnd: 1)
         overlay.position = 0.5
         project.overlays = [overlay]
