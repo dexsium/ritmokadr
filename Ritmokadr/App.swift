@@ -649,7 +649,7 @@ struct Editor: View {
                         timelineViewport(maxHeight: viewport)
                     }
                 }
-                Spacer(minLength: showsSoundAndTextTracks || editingMotion ? 0 : 24)
+                Spacer(minLength: 0)
                     .background { editorScrubArea }
                 statusPanel
                 if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
@@ -697,6 +697,12 @@ struct Editor: View {
                 }.frame(minHeight: 44)
             }.layoutPriority(1)
             Spacer(minLength: 4)
+            Button { showingExportSettings = true } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("Настройки экспорта")
             Button {
                 if !exporting { export() }
                 showingExport = true
@@ -1613,9 +1619,7 @@ struct Editor: View {
         }
         guard let selected = selectedVisualClip, player.currentItem?.status == .readyToPlay else { return }
         guard let first = selected.motion?.first, let last = selected.motion?.last else { return }
-        guard !showsSoundAndTextTracks else { return }
         clearSelection()
-        guard showsSoundAndTextTracks else { return }
         selectCanvasClip(selected)
         let firstTime = keyProjectTime(first, in: selected).seconds
         let lastTime = keyProjectTime(last, in: selected).seconds
@@ -2709,8 +2713,16 @@ struct Editor: View {
            !motionCurvePairs(clip).isEmpty, motionStudio == nil {
             Button {
                 let pairs = motionCurvePairs(clip)
-                guard !pairs.isEmpty else { return }
-                motionStudio = MotionStudioDraft(clipID: clip.id, pairs: pairs)
+                guard let pair = pairs.first,
+                      let left = clip.motion?.first(where: { $0.id == pair.0 }),
+                      let right = clip.motion?.first(where: { $0.id == pair.1 }) else { return }
+                let property: MotionProperty
+                if left.x != right.x || left.y != right.y { property = .position }
+                else if left.zoom != right.zoom { property = .scale }
+                else if (left.rotation ?? clip.freeRotation ?? 0) != (right.rotation ?? clip.freeRotation ?? 0) { property = .rotation }
+                else if left.opacity != right.opacity { property = .opacity }
+                else { property = .position }
+                motionStudio = MotionStudioDraft(clipID: clip.id, pairs: pairs, property: property)
                 curveAutoplay = true
                 playCurveInterval(restart: true)
             } label: {
@@ -2834,10 +2846,6 @@ struct Editor: View {
         tool = .edit
     }
 
-    private var showsSoundAndTextTracks: Bool {
-        multiSelecting || !project.primary.contains(where: { $0.id == selected })
-    }
-
     private var timelineWithTrackHeaders: some View {
         HStack(alignment: .top, spacing: 0) {
             VStack(spacing: 0) {
@@ -2849,14 +2857,12 @@ struct Editor: View {
                 if !project.primary.isEmpty, !(project.timelineEffects ?? []).isEmpty {
                     trackHeader("sparkles", height: 28, label: "Эффекты")
                 }
-                if showsSoundAndTextTracks {
-                    trackHeader("music.note", height: 60, label: "Звук")
-                    if project.titleLanes.isEmpty {
+                trackHeader("music.note", height: 60, label: "Звук")
+                if project.titleLanes.isEmpty {
+                    trackHeader("textformat", height: 53, label: "Текст")
+                } else {
+                    ForEach(project.titleLanes.indices, id: \.self) { _ in
                         trackHeader("textformat", height: 53, label: "Текст")
-                    } else {
-                        ForEach(project.titleLanes.indices, id: \.self) { _ in
-                            trackHeader("textformat", height: 53, label: "Текст")
-                        }
                     }
                 }
             }.frame(width: 42)
@@ -2903,21 +2909,19 @@ struct Editor: View {
                     clipLane(project.overlays, track: .overlay, color: .purple).id(Lane.overlay.rawValue)
                 }
                 if !project.primary.isEmpty, !(project.timelineEffects ?? []).isEmpty { effectsLane }
-                if showsSoundAndTextTracks {
-                    if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: Color(red: 0.22, green: 0.39, blue: 0.35)).id(Lane.audio.rawValue) }
-                    else {
-                        quickLane("Добавить аудио", icon: "plus", height: 60) {
-                            openFiles(.audio)
-                        }
+                if !project.audio.isEmpty { clipLane(project.audio, track: .audio, color: Color(red: 0.22, green: 0.39, blue: 0.35)).id(Lane.audio.rawValue) }
+                else {
+                    quickLane("Добавить аудио", icon: "plus", height: 60) {
+                        openFiles(.audio)
                     }
-                    let lanes = project.titleLanes
-                    if !lanes.isEmpty {
-                        ForEach(lanes.indices, id: \.self) { index in titleLane(lanes[index]) }
-                    } else {
-                        quickLane("Добавить текст", icon: "plus", height: 53) {
-                            let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
-                            if let clip { addTitle(to: clip) }
-                        }
+                }
+                let lanes = project.titleLanes
+                if !lanes.isEmpty {
+                    ForEach(lanes.indices, id: \.self) { index in titleLane(lanes[index]) }
+                } else {
+                    quickLane("Добавить текст", icon: "plus", height: 53) {
+                        let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= time })
+                        if let clip { addTitle(to: clip) }
                     }
                 }
                 ZStack(alignment: .leading) {
@@ -3722,9 +3726,12 @@ struct Editor: View {
                         Text("Сброс").font(.caption2).foregroundStyle(.secondary)
                         motionPreset(.linear, current: current, draft: draft)
                     }
-                    Button { motionStudio?.editingGraph = true } label: {
-                        toolLabel("Своя кривая", icon: "slider.horizontal.3", selected: interval.points != nil)
-                    }.buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Редактор").font(.caption2).foregroundStyle(.secondary)
+                        Button { motionStudio?.editingGraph = true } label: {
+                            customCurveCard(selected: interval.points != nil)
+                        }.buttonStyle(.plain)
+                    }
                     ForEach(Array(MotionCurve.groups.enumerated()), id: \.offset) { _, group in
                         VStack(alignment: .leading, spacing: 5) {
                             Text(group.0).font(.caption2).foregroundStyle(.secondary)
@@ -3790,6 +3797,12 @@ struct Editor: View {
             ?? previewRequest.project.overlays.first(where: { $0.id == clip.id }) ?? clip
         let originalDuration = clip.length.formatted(.number.precision(.fractionLength(2)))
         let newDuration = candidate.length.formatted(.number.precision(.fractionLength(2)))
+        let presets: [(String, [Double])] = [
+            ("Разгон", [0.6, 0.7, 1, 1.65, 2.4]),
+            ("Импульс", [0.8, 1, 2.8, 1, 0.8]),
+            ("Пауза", [1.8, 1.35, 0.4, 1.35, 1.8]),
+            ("Затухание", [2.4, 1.65, 1, 0.7, 0.6])
+        ]
         return VStack(spacing: 10) {
             HStack {
                 Button("Отмена") { closeCurveStudio() }
@@ -3849,7 +3862,11 @@ struct Editor: View {
             } else {
                 ScrollView(.horizontal) {
                     HStack(spacing: 10) {
-                        Button { speedStudio?.curve = nil } label: { toolLabel("Без кривой", icon: "minus", selected: draft.curve == nil) }
+                        Button { speedStudio?.curve = nil } label: {
+                            CurvePresetCard(title: "Без кривой", selected: draft.curve == nil) {
+                                Image(systemName: "minus").foregroundStyle(accent)
+                            }
+                        }
                         Button {
                             if let existing = draft.curve, existing.customPoints != nil {
                                 speedStudio?.curve = existing
@@ -3860,11 +3877,13 @@ struct Editor: View {
                             }
                             speedStudio?.point = 0
                             speedStudio?.editingGraph = true
-                        } label: { toolLabel("Своя кривая", icon: "slider.horizontal.3", selected: false) }
-                        speedPreset("Разгон", [0.6, 0.7, 1, 1.65, 2.4], clip: clip)
-                        speedPreset("Импульс", [0.8, 1, 2.8, 1, 0.8], clip: clip)
-                        speedPreset("Пауза", [1.8, 1.35, 0.4, 1.35, 1.8], clip: clip)
-                        speedPreset("Затухание", [2.4, 1.65, 1, 0.7, 0.6], clip: clip)
+                        } label: {
+                            customCurveCard(selected: draft.curve?.customPoints != nil &&
+                                            !presets.contains { studioCurve($0.1, for: clip) == draft.curve })
+                        }
+                        ForEach(Array(presets.enumerated()), id: \.offset) { _, preset in
+                            speedPreset(preset.0, preset.1, clip: clip)
+                        }
                     }.buttonStyle(.plain)
                 }.scrollIndicators(.hidden)
                 Button("Обычная скорость", systemImage: "speedometer") {
@@ -3881,7 +3900,7 @@ struct Editor: View {
             speedStudio?.curve = curve
             speedStudio?.point = 0
         } label: {
-            VStack(spacing: 5) {
+            CurvePresetCard(title: name, selected: speedStudio?.curve == curve) {
                 Path { path in
                     let samples = (0...32).map { index in
                         let time = Double(index) / 32
@@ -3889,11 +3908,14 @@ struct Editor: View {
                     }
                     path.addLines(samples)
                 }.stroke(accent, lineWidth: 2)
-                    .frame(width: 54, height: 28).padding(5)
-                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-                    .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(speedStudio?.curve == curve ? accent : .clear) }
-                Text(name).font(.caption2)
+                    .frame(width: 54, height: 28)
             }
+        }
+    }
+
+    private func customCurveCard(selected: Bool) -> some View {
+        CurvePresetCard(title: "Своя кривая", selected: selected) {
+            Image(systemName: "slider.horizontal.3").foregroundStyle(accent)
         }
     }
 
@@ -4185,7 +4207,9 @@ struct Editor: View {
             right = second.sourceTime
         } else if let speedStudio {
             clip.speedCurve = speedStudio.curve
-            let curve = speedStudio.curve ?? .custom([1, 1, 1, 1, 1])
+            guard speedStudio.editingGraph, let curve = speedStudio.curve else {
+                return offset...(offset + clip.length)
+            }
             let points = curve.points
             guard points.count > 1 else { return nil }
             let index = min(speedStudio.point, points.count - 2)
@@ -4306,7 +4330,7 @@ struct Editor: View {
             let cutPanel: Bool
             if let draft = materialDraft, case .cut = draft.target { cutPanel = true }
             else { cutPanel = false }
-            if player.currentItem == nil || cutPanel || renderedPreviewURL != nil {
+            if player.currentItem == nil || cutPanel || motionStudio != nil || speedStudio != nil || renderedPreviewURL != nil {
                 let item = plan.playerItem()
                 #if targetEnvironment(simulator)
                 let renderFirst = (shortVisual || request.transitionRange != nil) && !request.comparison
@@ -4322,8 +4346,12 @@ struct Editor: View {
                     }
                 }
                 guard !Task.isCancelled, request == previewRequest else { return }
+                if let speedStudio {
+                    displayedSpeedClip = (request.project.primary + request.project.overlays)
+                        .first { $0.id == speedStudio.clipID }
+                }
                 let latestPosition = min(time, max(0, request.project.timelineDuration - frame))
-                if cutAutoplay {
+                if (curveAutoplay || cutAutoplay) && !curveDragActive {
                     curveLoopSeeking = false
                     playCurveInterval(restart: true)
                 } else {
@@ -4916,17 +4944,33 @@ private struct MotionCustomGraph: View {
     private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
 }
 
+private struct CurvePresetCard<Icon: View>: View {
+    let title: String
+    let selected: Bool
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        VStack(spacing: 5) {
+            icon()
+                .frame(width: 62, height: 36)
+                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? accent : .clear) }
+            Text(title).font(.caption2).multilineTextAlignment(.center).lineLimit(2, reservesSpace: true)
+        }.frame(width: 75).contentShape(Rectangle())
+    }
+}
+
 private struct MotionCurveCard: View {
     let curve: MotionCurve
     let selected: Bool
 
     var body: some View {
-        VStack(spacing: 5) {
+        CurvePresetCard(title: curve.title, selected: selected) {
             TimelineView(.animation(minimumInterval: 1.0 / 24)) { context in
                 let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8
                 let point = CGPoint(x: 6 + 49 * phase, y: 29 - 19 * curve.progress(phase))
                 ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.06))
+                    Color.clear
                     Path { path in
                         let points = (0...32).map { index -> CGPoint in
                             let t = Double(index) / 32
@@ -4936,10 +4980,8 @@ private struct MotionCurveCard: View {
                     }.stroke(accent, lineWidth: 1.5)
                     Circle().fill(accent).frame(width: 6, height: 6).position(point)
                 }
-            }.frame(width: 62, height: 36)
-                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? accent : .clear) }
-            Text(curve.title).font(.caption2).multilineTextAlignment(.center).lineLimit(2)
-        }.frame(width: 75)
+            }
+        }
     }
 }
 
