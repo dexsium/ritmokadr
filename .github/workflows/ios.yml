@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      publish_testflight:
+        description: Upload this ref to TestFlight using the testflight environment
+        type: boolean
+        default: false
       effect_previews:
         description: Generate or record the effect previews
         type: choice
@@ -147,7 +151,7 @@ jobs:
 
   testflight:
     needs: simulator
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.TESTFLIGHT_ENABLED == 'true'
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish_testflight) || (github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.TESTFLIGHT_ENABLED == 'true')
     runs-on: xcode-27
     timeout-minutes: 45
     environment: testflight
