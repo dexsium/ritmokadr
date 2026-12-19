@@ -603,7 +603,9 @@ struct Editor: View {
     @State private var showingExportSettings = false
     @State private var storedCursor = 0.0
     @State private var profile: OutputProfile = .compatible
-    @GestureState private var timelineMove: TimelineMove?
+    @GestureState private var legacyTimelineMove: TimelineMove?
+    @State private var nativeTimelineMove: TimelineMove?
+    private var timelineMove: TimelineMove? { nativeTimelineMove ?? legacyTimelineMove }
     @State private var editorScrubStart: Double?
     @State private var tool: EditingTool?
     @State private var fullscreenPreview = false
@@ -680,6 +682,26 @@ struct Editor: View {
     private var exported: URL? { exporter.projectID == project.id ? exporter.result : nil }
 
     private var editorContent: some View {
+        GeometryReader { screen in
+            editorWorkspace
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    editorShelf(maxPanelHeight: screen.size.height * 0.43)
+                        .background(editorGraphite)
+                }
+        }
+        .background { editorScrubArea.background(editorGraphite).ignoresSafeArea() }
+        .toolbar(.hidden, for: .navigationBar)
+        .alert("Название проекта", isPresented: $renamingEditorProject) {
+            TextField("Название", text: $editorProjectName)
+            Button("Отмена", role: .cancel) {}
+            Button("Сохранить") {
+                let name = editorProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { edit { $0.name = name } }
+            }
+        }
+    }
+
+    private var editorWorkspace: some View {
         GeometryReader { geometry in
             let upperWidth = max(1, geometry.size.width - 32)
             let canvas = project.canvasSize
@@ -692,7 +714,7 @@ struct Editor: View {
                 previewOptions.padding(.horizontal, 16).background { editorScrubArea }
                 transport.padding(.horizontal, 12).padding(.bottom, 8).background { editorScrubArea }
                 if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
-                    let available = geometry.size.height - previewHeight - (materialDraft == nil ? 204 : 420)
+                    let available = geometry.size.height - previewHeight - 201
                     let viewport = materialDraft == nil && !editingMotion ? available : min(119, available)
                     VStack(spacing: 0) {
                         previewDivider
@@ -702,33 +724,34 @@ struct Editor: View {
                 }
                 Spacer(minLength: 0)
                     .background { editorScrubArea }
-                statusPanel
-                if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
-                    sourceSlipPanel(sourceSlip, clip: clip)
-                } else if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
-                    speedStudioPanel(speedStudio, clip: clip)
-                } else if let motionStudio {
-                    ScrollView { motionStudioPanel(motionStudio) }
-                        .frame(height: min(geometry.size.height * 0.43, motionStudio.editingGraph ? 310 : 225))
-                        .background(surface)
-                } else if let materialDraft { materialPanel(materialDraft) }
-                else if tool == .edit, let active, active.kind == .video { montageShelf(active) }
-                else if let tool {
-                    if tool == .text { textShelf }
-                    else { contextShelf(tool) }
-                } else { toolShelf }
             }
         }
-        .background { editorScrubArea.background(editorGraphite).ignoresSafeArea() }
-        .toolbar(.hidden, for: .navigationBar)
-        .alert("Название проекта", isPresented: $renamingEditorProject) {
-            TextField("Название", text: $editorProjectName)
-            Button("Отмена", role: .cancel) {}
-            Button("Сохранить") {
-                let name = editorProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty { edit { $0.name = name } }
+    }
+
+    private func editorShelf(maxPanelHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            statusPanel
+            ViewThatFits(in: .vertical) {
+                editorTools
+                ScrollView { editorTools }.frame(height: maxPanelHeight)
             }
+            .frame(maxHeight: maxPanelHeight)
         }
+    }
+
+    @ViewBuilder private var editorTools: some View {
+        if let sourceSlip, let clip = clips.first(where: { $0.id == sourceSlip.clipID }) {
+            sourceSlipPanel(sourceSlip, clip: clip)
+        } else if let speedStudio, let clip = clips.first(where: { $0.id == speedStudio.clipID }) {
+            speedStudioPanel(speedStudio, clip: clip)
+        } else if let motionStudio {
+            motionStudioPanel(motionStudio)
+        } else if let materialDraft { materialPanel(materialDraft) }
+        else if tool == .edit, let active, active.kind == .video { montageShelf(active) }
+        else if let tool {
+            if tool == .text { textShelf }
+            else { contextShelf(tool) }
+        } else { toolShelf }
     }
 
     private var editorHeader: some View {
@@ -803,7 +826,7 @@ struct Editor: View {
     }
 
     private func timelineViewport(maxHeight: CGFloat) -> some View {
-        let height: CGFloat = min(max(119, maxHeight), max(106, timelineHeight - timelineResize))
+        let height: CGFloat = min(max(0, maxHeight), max(106, timelineHeight - timelineResize))
         return ScrollViewReader { reader in
             ScrollView(.vertical) {
                 timelineWithTrackHeaders
@@ -3138,9 +3161,9 @@ struct Editor: View {
     private func timelineMoveGesture(_ id: UUID, enabled: Bool, commit: @escaping (Double) -> Void) -> some Gesture {
         LongPressGesture(minimumDuration: 0.25, maximumDistance: 10)
             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .updating($timelineMove) { phase, state, _ in
-                guard enabled, case .second(true, let drag) = phase else { return }
-                state = TimelineMove(id: id, translation: drag?.translation.width ?? 0, fingerX: drag?.location.x)
+            .updating($legacyTimelineMove) { phase, state, _ in
+                guard enabled, case .second(true, let drag?) = phase else { return }
+                state = TimelineMove(id: id, translation: drag.translation.width, fingerX: drag.location.x)
             }
             .onChanged { phase in
                 if enabled, case .second(true, _) = phase, player.rate != 0 { player.pause() }
@@ -3155,6 +3178,28 @@ struct Editor: View {
     private func movePreviewOffset(_ id: UUID, start: Double) -> CGFloat {
         guard let timelineMove, timelineMove.id == id else { return 0 }
         return max(-CGFloat(start * scale), timelineMove.translation + CGFloat(timelineTrimTravel * scale))
+    }
+
+    private func updateNativeTimelineMove(_ state: UIGestureRecognizer.State, fingerX: CGFloat,
+                                          id: UUID, commit: (Double) -> Void) {
+        switch state {
+        case .began:
+            player.pause()
+            nativeTimelineMove = TimelineMove(id: id, translation: 0, fingerX: fingerX)
+        case .changed, .ended:
+            guard let move = nativeTimelineMove, move.id == id, let previousX = move.fingerX else { return }
+            let translation = move.translation + fingerX - previousX
+            if state == .ended {
+                let delta = Double(translation) / scale + timelineTrimTravel
+                nativeTimelineMove = nil
+                if abs(translation) >= 3 { commit(delta) }
+            } else {
+                nativeTimelineMove = TimelineMove(id: id, translation: translation, fingerX: fingerX)
+            }
+        case .cancelled, .failed:
+            if nativeTimelineMove?.id == id { nativeTimelineMove = nil }
+        default: break
+        }
     }
 
     private func titleLane(_ spans: [EditProject.TitleSpan]) -> some View {
@@ -3366,6 +3411,11 @@ struct Editor: View {
                         if clip.kind != .audio { seekInside(visibleRange) }
                     }
                     let shownClip = clip.kind == .audio ? mediaTrimPreview(clip, position: position, sequential: false)?.clip ?? clip : clip
+                    let commitMove: (Double) -> Void = { delta in
+                        let requested = max(0, position + delta)
+                        let target = track == .overlay ? project.overlayStart(at: requested) : requested
+                        moveTimelineClips(clip.id, to: target)
+                    }
                     Button(action: select) {
                         mediaSegment(shownClip, width: width, height: cardHeight, color: color)
                             .overlay(alignment: .bottomTrailing) {
@@ -3382,11 +3432,11 @@ struct Editor: View {
                             selectCanvasClip(clip)
                             seek(min(visibleRange.upperBound, max(visibleRange.lowerBound, range.lowerBound + tap.location.x / scale)))
                         })
-                        .simultaneousGesture(timelineMoveGesture(clip.id, enabled: !locked) { delta in
-                            let requested = max(0, position + delta)
-                            let target = track == .overlay ? project.overlayStart(at: requested) : requested
-                            moveTimelineClips(clip.id, to: target)
-                        }, including: locked ? .subviews : .all)
+                        .modifier(TimelineClipMoveModifier(
+                            enabled: !locked, legacy: timelineMoveGesture(clip.id, enabled: !locked, commit: commitMove)
+                        ) { state, fingerX in
+                            updateNativeTimelineMove(state, fingerX: fingerX, id: clip.id, commit: commitMove)
+                        })
                         .modifier(TimelineSegmentOutline(selected: selected))
                         .overlay {
                             if groupSelected {
@@ -5353,6 +5403,38 @@ private struct Waveform: View {
     }
 }
 
+private struct TimelineClipMoveModifier<Legacy: Gesture>: ViewModifier {
+    let enabled: Bool
+    let legacy: Legacy
+    let onChange: (UIGestureRecognizer.State, CGFloat) -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if !enabled {
+            content
+        } else if #available(iOS 18.0, *) {
+            content.gesture(TimelineClipLongPress(onChange: onChange))
+        } else {
+            content.simultaneousGesture(legacy)
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct TimelineClipLongPress: UIGestureRecognizerRepresentable {
+    let onChange: (UIGestureRecognizer.State, CGFloat) -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
+        let recognizer = UILongPressGestureRecognizer()
+        recognizer.minimumPressDuration = 0.25
+        recognizer.allowableMovement = 6
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
+        onChange(recognizer.state, recognizer.location(in: nil).x)
+    }
+}
+
 @available(iOS 18.0, *)
 private struct CenteredTimeline<Tracks: View>: View {
     let time: Double
@@ -5374,7 +5456,6 @@ private struct CenteredTimeline<Tracks: View>: View {
                 }
         }
         .contentMargins(.horizontal, 0)
-        .scrollDisabled(trimming)
         .overlay(alignment: .top) {
             VStack(spacing: 0) {
                 RoundedRectangle(cornerRadius: 1)
