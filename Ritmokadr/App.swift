@@ -651,7 +651,7 @@ struct Editor: View {
     @State private var coverOpen = false
     @State private var coverPhoto: PhotosPickerItem?
     @State private var trimProposal: TrimProposal?
-    @State private var timelineHeight = 276.0
+    @State private var previewHeightAdjustment: CGFloat = 0
     @State private var renamingEditorProject = false
     @State private var editorProjectName = ""
     @Environment(\.dismiss) private var dismissEditor
@@ -682,12 +682,42 @@ struct Editor: View {
     private var exported: URL? { exporter.projectID == project.id ? exporter.result : nil }
 
     private var editorContent: some View {
-        GeometryReader { screen in
-            editorWorkspace
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    editorShelf(maxPanelHeight: screen.size.height * 0.43)
-                        .background(editorGraphite)
+        GeometryReader { geometry in
+            let upperWidth = max(1, geometry.size.width - 32)
+            let canvas = project.canvasSize
+            let editingInPanel = motionStudio != nil || materialDraft != nil || speedStudio != nil || sourceSlip != nil
+            let naturalHeight = upperWidth * canvas.height / canvas.width
+            let baseHeight = min(naturalHeight, geometry.size.height * (editingInPanel ? 0.26 : 0.41))
+            let maximumHeight = max(baseHeight, min(naturalHeight, geometry.size.height * 0.54))
+            let previewHeight = min(maximumHeight, max(min(baseHeight, 96),
+                                                       baseHeight + previewHeightAdjustment + timelineResize))
+            VStack(spacing: 0) {
+                editorHeader
+                preview.frame(height: previewHeight).padding(.horizontal, 16).padding(.top, 6)
+                previewOptions.padding(.horizontal, 16).background { editorScrubArea }
+                transport.padding(.horizontal, 12).padding(.bottom, 8).background { editorScrubArea }
+                if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
+                    previewDivider
+                    timelineShortcuts
+                    timelineViewport
+                } else {
+                    Spacer(minLength: 0).background { editorScrubArea }
                 }
+                VStack(spacing: 0) {
+                    statusPanel
+                    if editingInPanel {
+                        ViewThatFits(in: .vertical) {
+                            editorTools
+                            ScrollView { editorTools }
+                        }.frame(maxHeight: geometry.size.height * 0.36)
+                    } else {
+                        editorTools.fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .background(editorGraphite.ignoresSafeArea(edges: .bottom))
+                .layoutPriority(1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .background { editorScrubArea.background(editorGraphite).ignoresSafeArea() }
         .toolbar(.hidden, for: .navigationBar)
@@ -698,44 +728,6 @@ struct Editor: View {
                 let name = editorProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { edit { $0.name = name } }
             }
-        }
-    }
-
-    private var editorWorkspace: some View {
-        GeometryReader { geometry in
-            let upperWidth = max(1, geometry.size.width - 32)
-            let canvas = project.canvasSize
-            let editingMotion = motionStudio != nil
-            let previewHeight = min(upperWidth * canvas.height / canvas.width,
-                                    geometry.size.height * (editingMotion ? 0.26 : 0.41))
-            VStack(spacing: 0) {
-                editorHeader
-                preview.frame(height: previewHeight).padding(.horizontal, 16).padding(.top, 6)
-                previewOptions.padding(.horizontal, 16).background { editorScrubArea }
-                transport.padding(.horizontal, 12).padding(.bottom, 8).background { editorScrubArea }
-                if project.timelineDuration > 0 && speedStudio?.editingGraph != true {
-                    let available = geometry.size.height - previewHeight - 201
-                    let viewport = materialDraft == nil && !editingMotion ? available : min(119, available)
-                    VStack(spacing: 0) {
-                        previewDivider
-                        timelineShortcuts
-                        timelineViewport(maxHeight: viewport)
-                    }
-                }
-                Spacer(minLength: 0)
-                    .background { editorScrubArea }
-            }
-        }
-    }
-
-    private func editorShelf(maxPanelHeight: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            statusPanel
-            ViewThatFits(in: .vertical) {
-                editorTools
-                ScrollView { editorTools }.frame(height: maxPanelHeight)
-            }
-            .frame(maxHeight: maxPanelHeight)
         }
     }
 
@@ -825,12 +817,10 @@ struct Editor: View {
         }.buttonStyle(.plain).foregroundStyle(editorSecondary)
     }
 
-    private func timelineViewport(maxHeight: CGFloat) -> some View {
-        let height: CGFloat = min(max(0, maxHeight), max(106, timelineHeight - timelineResize))
-        return ScrollViewReader { reader in
+    private var timelineViewport: some View {
+        ScrollViewReader { reader in
             ScrollView(.vertical) {
                 timelineWithTrackHeaders
-                    .frame(minHeight: height, alignment: .top)
             }
                 .onChange(of: selected) { _, selected in
                     if project.audio.contains(where: { $0.id == selected }) {
@@ -840,7 +830,7 @@ struct Editor: View {
                     }
                 }
         }
-            .frame(height: height)
+            .frame(maxHeight: .infinity, alignment: .top)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { timelineBounds = $0 }
             .task(id: timelineTrim != nil || timelineMove != nil) { await autoscrollTimelineEdit() }
     }
@@ -2488,12 +2478,12 @@ struct Editor: View {
             .gesture(DragGesture().updating($timelineResize) { value, state, _ in
                 state = value.translation.height
             }.onEnded { value in
-                timelineHeight = min(360, max(106, timelineHeight - value.translation.height))
+                previewHeightAdjustment = min(120, max(-240, previewHeightAdjustment + value.translation.height))
             })
             .accessibilityLabel("Высота предпросмотра")
             .accessibilityAdjustableAction { direction in
-                if direction == .increment { timelineHeight = max(106, timelineHeight - 22) }
-                if direction == .decrement { timelineHeight = min(360, timelineHeight + 22) }
+                if direction == .increment { previewHeightAdjustment = min(120, previewHeightAdjustment + 22) }
+                if direction == .decrement { previewHeightAdjustment = max(-240, previewHeightAdjustment - 22) }
             }
     }
 
