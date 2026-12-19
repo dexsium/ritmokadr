@@ -1237,7 +1237,7 @@ enum Exporter {
                 }
                 guard stream.1.append(sample) else { throw writer.error ?? EditError.message("Не удалось записать данные.") }
                 if index == 0 {
-                    writtenFrames += 1
+                    writtenFrames += CMSampleBufferGetNumSamples(sample)
                     plan.audit?.appended(sample)
                     progress(min(0.99, (sample.presentationTimeStamp.seconds - range.start.seconds) / range.duration.seconds))
                 }
@@ -1281,17 +1281,21 @@ enum Exporter {
         while let sample = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             if cancellation?.isCancelled == true { throw CancellationError() }
-            let timestamp = sample.presentationTimeStamp.seconds
-            guard timestamp.isFinite, CMSampleBufferGetNumSamples(sample) == 1 else {
-                throw EditError.message("Не удалось проверить таймкоды кадров готового файла.")
+            for index in 0..<CMSampleBufferGetNumSamples(sample) {
+                var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+                let status = CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &timing)
+                let timestamp = timing.presentationTimeStamp.seconds
+                guard status == 0, timestamp.isFinite else {
+                    throw EditError.message("Не удалось проверить таймкоды кадров готового файла.")
+                }
+                let origin = firstTimestamp ?? timestamp
+                firstTimestamp = origin
+                let frameIndex = (timestamp - origin) / step
+                alignsWithFrameGrid = alignsWithFrameGrid && abs(frameIndex - frameIndex.rounded()) < 0.05
+                earliest = min(earliest, timestamp)
+                latest = max(latest, timestamp)
+                count += 1
             }
-            let origin = firstTimestamp ?? timestamp
-            firstTimestamp = origin
-            let index = (timestamp - origin) / step
-            alignsWithFrameGrid = alignsWithFrameGrid && abs(index - index.rounded()) < 0.05
-            earliest = min(earliest, timestamp)
-            latest = max(latest, timestamp)
-            count += 1
             if count.isMultiple(of: 240) { await Task.yield() }
         }
         guard reader.status == .completed else { throw reader.error ?? EditError.message("Не удалось дочитать таймкоды кадров.") }
