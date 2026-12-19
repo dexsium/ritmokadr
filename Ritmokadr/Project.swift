@@ -900,6 +900,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var preserveSourceFPS: Bool?
     var opticalFlow: Bool?
     var exportProfile: OutputProfile?
+    var exportSharpness: Double?
     var exportBitrate: Double?
     var resumeTime: Double?
     var coverFile: String?

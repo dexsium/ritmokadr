@@ -16,9 +16,15 @@ enum OutputProfile: String, Codable, CaseIterable {
     case main10SDR = "4K HEVC Main10 · SDR"
     case main10HDR = "4K HEVC Main10 · HDR источника"
     case ultraH264 = "4K H.264 · SDR"
+    case compactHDRConversion = "480p HEVC Main10 · SDR → HDR"
+    case hdHDRConversion = "720p HEVC Main10 · SDR → HDR"
+    case fullHDRConversion = "1080p HEVC Main10 · SDR → HDR"
+    case qhdHDRConversion = "2K HEVC Main10 · SDR → HDR"
+    case ultraHDRConversion = "4K HEVC Main10 · SDR → HDR"
 
     var main10: Bool { rawValue.contains("HEVC") }
-    var hdr: Bool { rawValue.hasSuffix("HDR источника") }
+    var convertsSDRToHDR: Bool { rawValue.hasSuffix("SDR → HDR") }
+    var hdr: Bool { convertsSDRToHDR || rawValue.hasSuffix("HDR источника") }
     var ultra: Bool { outputResolution == "4K" }
     var allowsAI: Bool { (ultra || self == .qhd) && !hdr }
 
@@ -28,21 +34,21 @@ enum OutputProfile: String, Codable, CaseIterable {
 
     var scale: Double {
         switch self {
-        case .compact: 4.0 / 9
-        case .hd, .hdMain10, .hdHDR: 2.0 / 3
-        case .compatible, .fullMain10, .fullHDR: 1
-        case .qhd: 4.0 / 3
-        case .main10SDR, .main10HDR, .ultraH264: 2
+        case .compact, .compactHDRConversion: 4.0 / 9
+        case .hd, .hdMain10, .hdHDR, .hdHDRConversion: 2.0 / 3
+        case .compatible, .fullMain10, .fullHDR, .fullHDRConversion: 1
+        case .qhd, .qhdHDRConversion: 4.0 / 3
+        case .main10SDR, .main10HDR, .ultraH264, .ultraHDRConversion: 2
         }
     }
 
     var suggestedBitrate: Double {
         switch self {
-        case .compact: 3
-        case .hd, .hdMain10, .hdHDR: 6
-        case .compatible, .fullMain10, .fullHDR: 10
-        case .qhd: 20
-        case .main10SDR, .main10HDR, .ultraH264: 40
+        case .compact, .compactHDRConversion: 3
+        case .hd, .hdMain10, .hdHDR, .hdHDRConversion: 6
+        case .compatible, .fullMain10, .fullHDR, .fullHDRConversion: 10
+        case .qhd, .qhdHDRConversion: 20
+        case .main10SDR, .main10HDR, .ultraH264, .ultraHDRConversion: 40
         }
     }
 
@@ -129,6 +135,7 @@ struct FrameLayer {
     var direction: CutDirection = .left
     var naturalSize: CGSize = .zero
     var flow: FlowTrack?
+    var sourceColor: VideoColor = .sdr
 }
 
 final class ComparisonSplit: @unchecked Sendable {
@@ -165,10 +172,12 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let forceSoftware: Bool
     let cancellation: ExportCancellation?
     let audit: UpscaleAudit?
+    let sharpness: Double
 
     init(range: CMTimeRange, layers: [FrameLayer], captions: [EditProject.TitleCue], effects: [TimelineVideoEffect], comparison: Bool,
          profile: OutputProfile, color: VideoColor, projectSize: CGSize, backgroundSafe: Bool,
-         forceSoftware: Bool, cancellation: ExportCancellation?, comparisonSplit: ComparisonSplit? = nil, audit: UpscaleAudit? = nil) {
+         forceSoftware: Bool, cancellation: ExportCancellation?, comparisonSplit: ComparisonSplit? = nil,
+         audit: UpscaleAudit? = nil, sharpness: Double = 0) {
         self.timeRange = range
         self.layers = layers
         self.captions = captions
@@ -182,6 +191,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.forceSoftware = forceSoftware
         self.cancellation = cancellation
         self.audit = audit
+        self.sharpness = sharpness
         requiredSourceTrackIDs = layers.flatMap { layer in
             [layer.track, layer.flow?.track].compactMap { $0.map { NSNumber(value: $0) } }
         }
@@ -211,6 +221,14 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
             float other = max(rgb.r, mix(rgb.b, rgb.g, blue));
             float remove = smoothstep(0.035, 0.30 - 0.20 * strength, key - other);
             return pixel * (1.0 - remove);
+        }
+        """)
+    private let sdrToHDRKernel = CIColorKernel(source: """
+        kernel vec4 expandHighlights(__sample pixel) {
+            vec3 rgb = unpremultiply(pixel).rgb;
+            float luminance = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            float gain = 1.0 + smoothstep(0.45, 1.0, luminance);
+            return premultiply(vec4(rgb * gain, pixel.a));
         }
         """)
     private let cancellationLock = NSLock()
@@ -406,6 +424,13 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                            arguments: [image, key == .blue ? 1.0 : 0.0, clip.chromaStrength ?? 0.5]) {
                         image = keyed
                     }
+                    if instruction.profile.convertsSDRToHDR && layer.sourceColor == .sdr {
+                        guard let expanded = self.sdrToHDRKernel?.apply(extent: image.extent, arguments: [image]) else {
+                            request.finish(with: EditError.message("Не удалось преобразовать кадр SDR в HDR."))
+                            return
+                        }
+                        image = expanded
+                    }
                     if let mask = clip.mask { image = self.applyMask(mask, image: image, canvas: canvas) }
                     var alpha = motion.opacity
                     if clip.fade > 0 {
@@ -435,6 +460,13 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 for effect in instruction.effects where compositionTime >= effect.start && compositionTime < effect.end {
                     frame = MaterialRenderer.effect(effect.material, strength: effect.strength(at: compositionTime),
                                                     image: frame.cropped(to: canvas), time: compositionTime)
+                }
+                if instruction.sharpness > 0 {
+                    frame = frame.cropped(to: outputBounds).clampedToExtent()
+                        .applyingFilter("CIUnsharpMask", parameters: [
+                            kCIInputRadiusKey: 1.5,
+                            kCIInputIntensityKey: instruction.sharpness
+                        ]).cropped(to: outputBounds)
                 }
                 for cue in instruction.captions where compositionTime >= cue.range.lowerBound && compositionTime < cue.range.upperBound {
                     let caption = cue.caption
@@ -1190,8 +1222,9 @@ struct RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
-        var color = VideoColor.sdr
-        if profile.hdr {
+        var color = profile.convertsSDRToHDR ? VideoColor.hlg : .sdr
+        let sharpness = min(1, max(0, project.exportSharpness ?? 0))
+        if profile.hdr && !profile.convertsSDRToHDR {
             for clip in project.primary + project.overlays where clip.kind == .video {
                 let source = AVURLAsset(url: media.appendingPathComponent(clip.file))
                 if let track = try await source.loadTracks(withMediaType: .video).first {
@@ -1274,6 +1307,7 @@ struct RenderPlan {
             var naturalSize = CGSize.zero
             var flow: FlowTrack?
             var model: UpscaleModel?
+            var sourceColor = VideoColor.sdr
             if clip.kind == .video {
                 let originalTrack = try await source.loadTracks(withMediaType: .video).first
                 let proxyURL = preview && !comparison && !profile.hdr && project.opticalFlow != true ? previewProxies[clip.file] : nil
@@ -1287,6 +1321,7 @@ struct RenderPlan {
                 videoID = track.trackID
                 transform = try await input.load(.preferredTransform)
                 naturalSize = try await input.load(.naturalSize)
+                if profile.convertsSDRToHDR { sourceColor = try await VideoColor.detect(input) }
                 if project.opticalFlow == true, !profile.hdr, !comparison, clip.speedCurve == nil,
                    try await VideoColor.detect(input) == .sdr {
                     let rate = try await input.load(.nominalFrameRate)
@@ -1373,7 +1408,7 @@ struct RenderPlan {
             let strength = model == nil ? 0 : project.upscaleStrength(for: clip)
             return FrameLayer(track: videoID, still: nil, clip: clip, transform: transform, primary: primary,
                               aiStrength: strength, aiModel: model, aiFastProcessing: project.aiFastProcessing == true,
-                              position: position, dissolve: fadeIn, naturalSize: naturalSize, flow: flow)
+                              position: position, dissolve: fadeIn, naturalSize: naturalSize, flow: flow, sourceColor: sourceColor)
         }
         var overlays: [(FrameLayer, Double, Double)] = []
         for clip in project.overlays where clip.position < project.duration {
@@ -1428,7 +1463,8 @@ struct RenderPlan {
                 },
                 effects: project.timelineEffects ?? [], comparison: comparison,
                 profile: profile, color: color, projectSize: project.canvasSize, backgroundSafe: backgroundSafe,
-                forceSoftware: forceSoftware, cancellation: cancellation, comparisonSplit: comparisonSplit, audit: audit))
+                forceSoftware: forceSoftware, cancellation: cancellation, comparisonSplit: comparisonSplit, audit: audit,
+                sharpness: sharpness))
         }
         if preview && !mainClips.isEmpty && duration > project.duration {
             let tail = CMTimeRange(start: timelineTime(project.duration), end: timelineTime(duration))
@@ -1441,7 +1477,9 @@ struct RenderPlan {
         if asset.duration < wanted {
             asset.insertEmptyTimeRange(CMTimeRange(start: asset.duration, end: wanted))
         }
-        if audit == nil && !preview && !forceSoftware && profile.ultra && !comparison && project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
+        if audit == nil && !preview && !forceSoftware && profile.ultra && !comparison &&
+           !profile.convertsSDRToHDR && sharpness == 0 &&
+           project.captions.isEmpty && project.overlays.isEmpty && (project.timelineEffects ?? []).isEmpty,
            let native = nativeInstructions(mainClips, project: project, composition: asset, size: video.renderSize) {
             video.customVideoCompositorClass = nil
             video.instructions = native

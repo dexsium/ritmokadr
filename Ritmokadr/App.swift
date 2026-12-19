@@ -74,6 +74,9 @@ struct ProjectsView: View {
     @State private var deleting: EditProject?
     @State private var renaming: EditProject?
     @State private var name = ""
+    @State private var selectingProjectMedia = false
+    @State private var projectMedia: [PhotosPickerItem] = []
+    @State private var importingProjectMedia = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -82,14 +85,15 @@ struct ProjectsView: View {
                     Text("Ритмокадр").font(.system(size: 44, weight: .black, design: .rounded))
                     Text("Проекты").font(.title2.bold()).foregroundStyle(.secondary)
                     Button {
-                        let project = EditProject()
-                        if library.save(project) { path.append(project.id) }
+                        selectingProjectMedia = true
                     } label: {
-                        Label("Новый проект", systemImage: "plus.circle.fill")
+                        Label(importingProjectMedia ? "Импорт из медиатеки…" : "Новый проект",
+                              systemImage: "plus.circle.fill")
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 55)
                             .background(accent, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.black)
                     }
                     .buttonStyle(.plain)
+                    .disabled(importingProjectMedia)
                 }
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -127,6 +131,15 @@ struct ProjectsView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .photosPicker(isPresented: $selectingProjectMedia, selection: $projectMedia,
+                          maxSelectionCount: 20, selectionBehavior: .ordered,
+                          matching: .any(of: [.videos, .images]), preferredItemEncoding: .current)
+            .onChange(of: projectMedia) { _, items in
+                guard !items.isEmpty, !importingProjectMedia else { return }
+                importingProjectMedia = true
+                projectMedia = []
+                Task { await createProject(from: items) }
+            }
             #if DEBUG
             .task {
                 let arguments = ProcessInfo.processInfo.arguments
@@ -163,6 +176,40 @@ struct ProjectsView: View {
                 Text("Проект «\(project.name)» будет удалён.")
             }
         }
+    }
+
+    private func createProject(from items: [PhotosPickerItem]) async {
+        defer { importingProjectMedia = false }
+        var project = EditProject()
+        var firstError: Error?
+        for item in items {
+            do {
+                guard let asset = try await item.loadTransferable(type: PhotoAsset.self) else {
+                    throw EditError.message("Не удалось прочитать выбранный материал.")
+                }
+                defer { try? FileManager.default.removeItem(at: asset.url) }
+                let clip = try await Media.ingest(asset.url, into: library.media)
+                if clip.kind == .audio {
+                    try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
+                    throw EditError.message("Выберите фото или видео.")
+                }
+                project.addImportedVisual(clip, overlay: false)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        guard !project.primary.isEmpty else {
+            library.error = firstError?.localizedDescription ?? "Не удалось импортировать материалы."
+            return
+        }
+        guard library.save(project) else {
+            for clip in project.primary {
+                try? FileManager.default.removeItem(at: library.media.appendingPathComponent(clip.file))
+            }
+            return
+        }
+        path.append(project.id)
+        if let firstError { library.error = "Часть материалов не импортирована. \(firstError.localizedDescription)" }
     }
 }
 
@@ -2054,16 +2101,37 @@ struct Editor: View {
             Form {
                 Section("Видео") {
                     Picker("Разрешение", selection: Binding(get: { profile.outputResolution }, set: { resolution in
-                        if let choice = OutputProfile.allCases.first(where: { $0.outputResolution == resolution }) { profile = choice }
+                        if let choice = OutputProfile.allCases.first(where: {
+                            $0.outputResolution == resolution && $0.convertsSDRToHDR == profile.convertsSDRToHDR
+                        }) { profile = choice }
                     })) {
                         ForEach(["480p", "720p", "1080p", "2K", "4K"], id: \.self) { Text($0).tag($0) }
                     }
                     let size = profile.dimensions(canvas: project.canvasSize)
                     Text("\(Int(size.width)) × \(Int(size.height))").font(.caption).foregroundStyle(.secondary)
-                    Picker("Кодек и цвет", selection: $profile) {
-                        ForEach(OutputProfile.allCases.filter { $0.outputResolution == profile.outputResolution }, id: \.self) {
-                            Text($0.main10 ? ($0.hdr ? "HEVC Main10 · HDR" : "HEVC Main10 · SDR") : "H.264 · SDR").tag($0)
+                    if profile.convertsSDRToHDR {
+                        LabeledContent("Кодек и цвет", value: "HEVC Main10 · HDR HLG")
+                    } else {
+                        Picker("Кодек и цвет", selection: $profile) {
+                            ForEach(OutputProfile.allCases.filter {
+                                $0.outputResolution == profile.outputResolution && !$0.convertsSDRToHDR
+                            }, id: \.self) {
+                                Text($0.main10 ? ($0.hdr ? "HEVC Main10 · HDR" : "HEVC Main10 · SDR") : "H.264 · SDR").tag($0)
+                            }
                         }
+                    }
+                    Toggle("Преобразовать SDR в HDR", isOn: Binding(
+                        get: { profile.convertsSDRToHDR },
+                        set: { enabled in
+                            let choices = OutputProfile.allCases.filter { $0.outputResolution == profile.outputResolution }
+                            if let choice = choices.first(where: { $0.convertsSDRToHDR == enabled && $0.main10 && ($0.hdr == enabled) })
+                                ?? choices.first(where: { $0.convertsSDRToHDR == enabled }) {
+                                profile = choice
+                            }
+                        }
+                    ))
+                    control("Резкость", project.exportSharpness ?? 0, 0...1) { value in
+                        edit { $0.exportSharpness = value > 0 ? value : nil }
                     }
                     Picker("Частота кадров", selection: Binding(
                         get: { (project.preserveSourceFPS ?? profile.ultra) ? 0 : project.fps },
@@ -2090,7 +2158,10 @@ struct Editor: View {
                     let estimated = project.duration * ((project.exportBitrate ?? profile.suggestedBitrate) + 0.192) / 8
                     Text("Примерный размер: \(estimated.formatted(.number.precision(.fractionLength(1)))) МБ")
                         .font(.footnote).foregroundStyle(.secondary)
-                    if profile.hdr {
+                    if profile.convertsSDRToHDR {
+                        Text("Усиливает светлые участки SDR и экспортирует видео в 10-битный HDR HLG.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if profile.hdr {
                         Text("Сохраняет HDR из источника. Для ИИ выберите 4K SDR.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
@@ -4260,7 +4331,7 @@ struct Editor: View {
         let url = URL.temporaryDirectory.appendingPathComponent("editor-preview-\(UUID().uuidString).mp4")
         var installed = false
         defer { if !installed { try? FileManager.default.removeItem(at: url) } }
-        let profile: OutputProfile = request.profile.hdr ? .hdHDR :
+        let profile: OutputProfile = request.profile.convertsSDRToHDR ? .hdHDRConversion : request.profile.hdr ? .hdHDR :
             request.comparison ? request.profile : .compact
         let plan = try await RenderPlan.make(request.project, media: library.media, comparison: request.comparison,
                                              profile: profile, preview: true, interactiveTitles: true,

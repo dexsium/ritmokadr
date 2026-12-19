@@ -1458,6 +1458,13 @@ enum ExportSmoke {
             try require(abs(shorter.length - (ramped.length - 0.2)) < 0.001 && abs(restored.length - ramped.length) < 0.001,
                         "Video handles did not trim and restore a speed-ramped source")
             project.primary = [ramped]
+            var hdrProject = project
+            hdrProject.exportSharpness = 0.4
+            let hdrPlan = try await RenderPlan.make(hdrProject, media: folder, profile: .ultraHDRConversion)
+            let hdrInstruction = hdrPlan.video.instructions.first as? FrameInstruction
+            try require(hdrPlan.profile.main10 && hdrPlan.color == .hlg &&
+                        hdrInstruction?.layers.first?.sourceColor == .sdr && hdrInstruction?.sharpness == 0.4,
+                        "SDR conversion must use the 10-bit HLG compositor and keep export sharpening")
             var sound = imported
             sound.cleanAudioFile = "clean.caf"
             project.audio = [sound]
