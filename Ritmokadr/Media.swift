@@ -214,7 +214,7 @@ final class ExportSession: ObservableObject {
                 if !foreground && needsForegroundRenderer { interruptAttempt() }
                 if attempt.isCancelled { throw CancellationError() }
                 rendering = true
-                try await Exporter.write(plan, to: url) { fraction in
+                try await Exporter.write(plan, to: url, validateFrameRate: true) { fraction in
                     Task { @MainActor in
                         guard self.running && !self.cancelling && self.cancellation === attempt && !attempt.isCancelled else { return }
                         self.wroteFrame = true
@@ -1144,7 +1144,8 @@ actor StillClock {
 }
 
 enum Exporter {
-    static func write(_ plan: RenderPlan, to output: URL, timeRange: CMTimeRange? = nil, progress: @escaping (Double) -> Void) async throws {
+    static func write(_ plan: RenderPlan, to output: URL, timeRange: CMTimeRange? = nil,
+                      validateFrameRate: Bool = false, progress: @escaping (Double) -> Void) async throws {
         try Task.checkCancellation()
         if plan.cancellation?.isCancelled == true { throw CancellationError() }
         let reader = try AVAssetReader(asset: plan.asset)
@@ -1180,6 +1181,7 @@ enum Exporter {
         if plan.profile.main10 { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String }
         videoSettings[AVVideoCompressionPropertiesKey] = compression
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.mediaTimeScale = timelineScale
         guard writer.canAdd(videoInput) else { throw EditError.message("Кодировщик выбранного профиля недоступен.") }
         writer.add(videoInput)
         var streams: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(video, videoInput)]
@@ -1214,7 +1216,7 @@ enum Exporter {
         }
         writer.startSession(atSourceTime: range.start)
         var ended = Set<Int>()
-        var wroteVideo = false
+        var writtenFrames = 0
         while ended.count < streams.count {
             try Task.checkCancellation()
             if plan.cancellation?.isCancelled == true { throw CancellationError() }
@@ -1235,21 +1237,70 @@ enum Exporter {
                 }
                 guard stream.1.append(sample) else { throw writer.error ?? EditError.message("Не удалось записать данные.") }
                 if index == 0 {
-                    wroteVideo = true
+                    writtenFrames += 1
                     plan.audit?.appended(sample)
                     progress(min(0.99, (sample.presentationTimeStamp.seconds - range.start.seconds) / range.duration.seconds))
                 }
             }
             if !advanced { try await Task.sleep(nanoseconds: 4_000_000) }
         }
-        guard wroteVideo, reader.status == .completed else { throw reader.error ?? EditError.message("Чтение исходников было прервано.") }
+        guard writtenFrames > 0, reader.status == .completed else { throw reader.error ?? EditError.message("Чтение исходников было прервано.") }
         writer.endSession(atSourceTime: range.end)
         await writer.finishWriting()
         try Task.checkCancellation()
         if plan.cancellation?.isCancelled == true { throw CancellationError() }
         guard writer.status == .completed else { throw writer.error ?? EditError.message("Не удалось завершить экспорт.") }
+        if validateFrameRate {
+            try await verifyFrameRate(of: output, frameDuration: plan.video.frameDuration, duration: range.duration,
+                                      writtenFrames: writtenFrames, cancellation: plan.cancellation)
+        }
         succeeded = true
         progress(1)
+    }
+
+    private static func verifyFrameRate(of url: URL, frameDuration: CMTime, duration: CMTime,
+                                        writtenFrames: Int, cancellation: ExportCancellation?) async throws {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw EditError.message("В готовом файле нет видеодорожки.")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        // Inspect encoded sample timing without decoding the images a second time.
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw EditError.message("Не удалось проверить частоту кадров файла.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? EditError.message("Не удалось прочитать частоту кадров файла.") }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        let step = frameDuration.seconds
+        var firstTimestamp: Double?
+        var earliest = Double.infinity
+        var latest = -Double.infinity
+        var count = 0
+        var alignsWithFrameGrid = true
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            let timestamp = sample.presentationTimeStamp.seconds
+            guard timestamp.isFinite, CMSampleBufferGetNumSamples(sample) == 1 else {
+                throw EditError.message("Не удалось проверить таймкоды кадров готового файла.")
+            }
+            let origin = firstTimestamp ?? timestamp
+            firstTimestamp = origin
+            let index = (timestamp - origin) / step
+            alignsWithFrameGrid = alignsWithFrameGrid && abs(index - index.rounded()) < 0.05
+            earliest = min(earliest, timestamp)
+            latest = max(latest, timestamp)
+            count += 1
+            if count.isMultiple(of: 240) { await Task.yield() }
+        }
+        guard reader.status == .completed else { throw reader.error ?? EditError.message("Не удалось дочитать таймкоды кадров.") }
+        let expectedCount = max(1, Int((duration.seconds / step).rounded(.up)))
+        guard count == writtenFrames, abs(count - expectedCount) <= 1, alignsWithFrameGrid,
+              abs((latest - earliest) / step - Double(count - 1)) < 0.05 else {
+            let fps = (1 / step).formatted(.number.precision(.fractionLength(0...2)))
+            throw EditError.message("Готовый файл не выдержал выбранную частоту \(fps) кадр/с.")
+        }
     }
 
     static func saveToPhotos(_ url: URL) async throws {
@@ -1478,7 +1529,7 @@ enum ExportSmoke {
             try require(coverPixel.max()! - coverPixel.min()! < 18 && coverPixel.max()! > 5,
                         "Could not generate an edited cover frame")
             let output = folder.appendingPathComponent("example.mp4")
-            try await Exporter.write(plan, to: output) { _ in }
+            try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
             let exported = AVURLAsset(url: output)
             try await verifyImportedVideoSound(output, media: folder)
             let actualDuration = try await exported.load(.duration).seconds
@@ -2088,11 +2139,37 @@ enum ExportSmoke {
         let midpoint = flow.sourceOrigin + flow.sourceFrameDuration * 2.5
         try require(abs(flow.phase(at: midpoint).position - 0.5) < 0.001 && flow.range.upperBound < project.duration,
                     "Optical flow did not isolate the neighboring frame inside the edited clip")
+        project.primary[0].speedCurve = .ramp
+        let hdr = try await RenderPlan.make(project, media: folder, profile: .compactHDRConversion)
+        try require(hdr.color == .hlg && hdr.video.instructions.compactMap { $0 as? FrameInstruction }.contains {
+            $0.layers.contains { $0.flow != nil }
+        }, "HDR export with a speed curve did not request adjacent frames for optical flow")
         project.opticalFlow = false
         let disabled = try await RenderPlan.make(project, media: folder, profile: .compact)
         try require(disabled.video.instructions.compactMap { $0 as? FrameInstruction }.allSatisfy {
             $0.layers.allSatisfy { $0.flow == nil }
         }, "Optical flow stayed on when disabled")
+
+        project.fps = 120
+        project.preserveSourceFPS = false
+        project.opticalFlow = true
+        for sourceFPS in [Int32(30), 60] {
+            let url = folder.appendingPathComponent("flow-\(sourceFPS).mov")
+            try await fixtureVideo(to: url, fps: sourceFPS)
+            project.primary = [Clip(file: url.lastPathComponent, name: url.lastPathComponent,
+                                    kind: .video, sourceLength: 1, sourceEnd: 0.8)]
+            for profile in [OutputProfile.compact, .compactHDRConversion] {
+                let plan = try await RenderPlan.make(project, media: folder, profile: profile)
+                let flow = plan.video.instructions.compactMap { $0 as? FrameInstruction }
+                    .compactMap { $0.layers.first?.flow }.first
+                try require(plan.video.frameDuration == CMTime(value: 1, timescale: 120) && flow != nil,
+                            "Missing optical flow for \(sourceFPS) to 120 FPS in \(profile.rawValue)")
+                if sourceFPS == 30 && profile == .compact {
+                    let output = folder.appendingPathComponent("verified-120-fps.mp4")
+                    try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
+                }
+            }
+        }
     }
 
     private static func verifyPreviewProxy(in folder: URL) async throws {
@@ -2753,7 +2830,7 @@ enum ExportSmoke {
         try writer.write(from: buffer)
     }
 
-    private static func fixtureVideo(to url: URL, width: Int = 160, height: Int = 90) async throws {
+    private static func fixtureVideo(to url: URL, width: Int = 160, height: Int = 90, fps: Int32 = 24) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
@@ -2768,7 +2845,7 @@ enum ExportSmoke {
         writer.startSession(atSourceTime: .zero)
         guard let pool = adaptor.pixelBufferPool else { throw EditError.message("No test pixel pool") }
         let context = CIContext(options: [.useSoftwareRenderer: true])
-        for index in 0..<24 {
+        for index in 0..<Int(fps) {
             while !input.isReadyForMoreMediaData {
                 try require(writer.status == .writing, "Fixture writer stopped")
                 try await Task.sleep(nanoseconds: 4_000_000)
@@ -2776,11 +2853,11 @@ enum ExportSmoke {
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
             guard let buffer else { throw EditError.message("No test pixel buffer") }
-            let color = index < 12 ? CIColor(red: 0.85, green: 0.15, blue: 0.10)
-                                   : CIColor(red: 0.10, green: 0.15, blue: 0.85)
+            let color = index < Int(fps) / 2 ? CIColor(red: 0.85, green: 0.15, blue: 0.10)
+                                           : CIColor(red: 0.10, green: 0.15, blue: 0.85)
             let frame = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
             context.render(frame, to: buffer)
-            try require(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 24)), "Fixture append failed")
+            try require(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: fps)), "Fixture append failed")
         }
         input.markAsFinished()
         writer.endSession(atSourceTime: timelineTime(1))

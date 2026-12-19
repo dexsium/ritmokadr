@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 private let keyframeMarkerWidth: CGFloat = 18
 private let playheadWidth: CGFloat = 1
+private let outputFrameRates = [24, 25, 30, 50, 60, 120]
 private let accent = Color(red: 215 / 255, green: 237 / 255, blue: 159 / 255)
 private let editorGraphite = Color(red: 16 / 255, green: 17 / 255, blue: 19 / 255)
 private let timelineSurface = Color(red: 21 / 255, green: 22 / 255, blue: 25 / 255)
@@ -606,6 +607,9 @@ struct Editor: View {
     @State private var editorScrubStart: Double?
     @State private var tool: EditingTool?
     @State private var fullscreenPreview = false
+    @GestureState private var holdingOriginalFrame = false
+    @State private var originalFrameTime: Double?
+    @State private var originalFrame: UIImage?
     @State private var comparingModels = false
     @State private var modelSummary: [UUID: String] = [:]
     @State private var preparingApple = false
@@ -781,6 +785,15 @@ struct Editor: View {
                     .frame(minHeight: 44)
             }.accessibilityLabel("Формат проекта")
             Spacer()
+            Label("До / После", systemImage: "rectangle.on.rectangle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(holdingOriginalFrame ? accent : editorSecondary)
+                .frame(minHeight: 44).contentShape(Rectangle())
+                .opacity(canShowOriginalFrame ? 1 : 0.35)
+                .gesture(DragGesture(minimumDistance: 0).updating($holdingOriginalFrame) { _, held, _ in
+                    held = true
+                }, including: canShowOriginalFrame ? .all : .none)
+                .accessibilityHint("Удерживайте для просмотра исходного кадра")
             Button { fullscreenPreview = true } label: {
                 Image(systemName: "viewfinder").font(.system(size: 17, weight: .medium))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -904,6 +917,20 @@ struct Editor: View {
                 Button { fullscreenPreview = false } label: {
                     Image(systemName: "xmark.circle.fill").font(.title).padding(16)
                 }.accessibilityLabel("Закрыть полноэкранный просмотр")
+            }
+        }
+        .onChange(of: holdingOriginalFrame) { _, held in
+            originalFrame = nil
+            if held { player.pause() }
+            originalFrameTime = held ? time : nil
+        }
+        .task(id: originalFrameTime) {
+            guard let originalFrameTime else { return }
+            do {
+                let frame = try await loadOriginalFrame(at: originalFrameTime)
+                if !Task.isCancelled, holdingOriginalFrame { originalFrame = frame }
+            } catch {
+                if !Task.isCancelled, holdingOriginalFrame { self.error = error.localizedDescription }
             }
         }
         .sheet(item: $fileImport) { request in
@@ -1420,8 +1447,11 @@ struct Editor: View {
             Picker("Формат", selection: Binding(get: { project.canvas }, set: setCanvas)) {
                 ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.menu)
-            Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit { $0.fps = value } })) {
-                ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
+            Picker("Кадров в секунду", selection: Binding(get: { project.fps }, set: { value in edit {
+                $0.fps = value
+                $0.preserveSourceFPS = false
+            } })) {
+                ForEach(outputFrameRates, id: \.self) { Text("\($0) кадр/с").tag($0) }
             }
             }
             if mode != .format, let active { clipInspector(active, tool: tool) }
@@ -2088,10 +2118,10 @@ struct Editor: View {
     private var opticalFlowControl: some View {
         VStack(alignment: .leading, spacing: 4) {
             Toggle("Оптический поток", isOn: Binding(
-                get: { !profile.hdr && project.opticalFlow == true },
+                get: { project.opticalFlow == true },
                 set: { enabled in edit { $0.opticalFlow = enabled } }
-            )).disabled(profile.hdr)
-            Text(profile.hdr ? "Доступно для SDR." : "Достраивает кадры при повышении FPS или замедлении на постоянной скорости.")
+            ))
+            Text("Достраивает промежуточные кадры при повышении FPS или замедлении видео.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -2099,6 +2129,11 @@ struct Editor: View {
     private var exportSettings: some View {
         NavigationStack {
             Form {
+                Section("Обработка изображения") {
+                    control("Резкость", project.exportSharpness ?? 0, 0...1) { value in
+                        edit { $0.exportSharpness = value > 0 ? value : nil }
+                    }
+                }
                 Section("Видео") {
                     Picker("Разрешение", selection: Binding(get: { profile.outputResolution }, set: { resolution in
                         if let choice = OutputProfile.allCases.first(where: {
@@ -2130,9 +2165,6 @@ struct Editor: View {
                             }
                         }
                     ))
-                    control("Резкость", project.exportSharpness ?? 0, 0...1) { value in
-                        edit { $0.exportSharpness = value > 0 ? value : nil }
-                    }
                     Picker("Частота кадров", selection: Binding(
                         get: { (project.preserveSourceFPS ?? profile.ultra) ? 0 : project.fps },
                         set: { fps in edit {
@@ -2141,7 +2173,7 @@ struct Editor: View {
                         } }
                     )) {
                         Text("Как в первом клипе").tag(0)
-                        ForEach([24, 25, 30, 50, 60], id: \.self) { Text("\($0) кадр/с").tag($0) }
+                        ForEach(outputFrameRates, id: \.self) { Text("\($0) кадр/с").tag($0) }
                     }
                     opticalFlowControl
                     Menu("Качество кодирования") {
@@ -2181,7 +2213,8 @@ struct Editor: View {
             .navigationTitle("Качество экспорта").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { showingExportSettings = false } } }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium])
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .task(id: project) { await updateModelSummary() }
         .onChange(of: profile) { _, _ in Task { await updateModelSummary() } }
         .sheet(isPresented: $comparingModels) {
@@ -2381,7 +2414,12 @@ struct Editor: View {
                 Color.black.accessibilityLabel("В этой части таймлайна есть только звук")
             } else {
                 previewCanvas
-                if compare {
+                if holdingOriginalFrame, let originalFrame {
+                    Image(uiImage: originalFrame).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.black)
+                        .accessibilityLabel("Исходный кадр")
+                } else if compare {
                     HStack { Text("До"); Spacer(); Text("После") }
                         .font(.caption.bold()).padding(10).background(.black.opacity(0.45))
                 }
@@ -2391,6 +2429,32 @@ struct Editor: View {
                 editorScrubArea
             }
             .accessibilityAction(named: "Снять выделение") { clearSelection() }
+    }
+
+    private var canShowOriginalFrame: Bool {
+        !project.primary.isEmpty && (time < project.duration || project.timelineDuration <= project.duration)
+    }
+
+    private func loadOriginalFrame(at time: Double) async throws -> UIImage {
+        let position = max(0, min(time, project.duration - project.frameStep))
+        guard let clip = project.primary.last(where: { (project.offset(of: $0.id) ?? 0) <= position }) else {
+            throw EditError.message("В этой точке таймлайна нет видео или фото.")
+        }
+        let url = library.media.appendingPathComponent(clip.file)
+        if clip.kind == .image {
+            guard let photo = UIImage(contentsOfFile: url.path) else {
+                throw EditError.message("Не удалось открыть исходное фото.")
+            }
+            return photo
+        }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 960)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let start = project.offset(of: clip.id) ?? 0
+        let seconds = clip.sourceTime(at: position - start)
+        return UIImage(cgImage: try await generator.image(at: timelineTime(seconds)).image)
     }
 
     private var previewDivider: some View {

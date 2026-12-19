@@ -296,7 +296,8 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                         let phase = flow.phase(at: sourceTime)
                         if phase.position > 0.015 && phase.position < 0.985 {
                             image = self.opticalFlow.interpolate(image, with: CIImage(cvPixelBuffer: next),
-                                clip: clip.id, index: phase.index, fraction: phase.position, software: needsCPU)
+                                clip: clip.id, index: phase.index, fraction: phase.position,
+                                hdrSource: layer.sourceColor != .sdr, software: needsCPU)
                         }
                     }
                     if layer.still == nil {
@@ -1285,15 +1286,18 @@ struct RenderPlan {
             let source = AVURLAsset(url: url)
             let start = timelineTime(position)
             let sourceEnd = clip.sourceTime(at: length)
-            func place(_ input: AVAssetTrack, in track: AVMutableCompositionTrack) async throws -> Bool {
+            func place(_ input: AVAssetTrack, in track: AVMutableCompositionTrack,
+                       sourceAdvance: Double = 0) async throws -> Bool {
                 let limits = try await input.load(.timeRange)
+                let end = sourceAdvance == 0 ? sourceEnd : min(sourceEnd, limits.end.seconds)
                 var placed = false
-                for segment in clip.speedSegments where segment.start < sourceEnd {
-                    let span = CMTimeRange(start: timelineTime(segment.start), end: timelineTime(min(sourceEnd, segment.end)))
+                for segment in clip.speedSegments where segment.start + sourceAdvance < end {
+                    let span = CMTimeRange(start: timelineTime(segment.start + sourceAdvance),
+                                           end: timelineTime(min(end, segment.end + sourceAdvance)))
                     let available = span.intersection(limits)
                     guard available.duration > .zero else { continue }
-                    let segmentStart = timelineTime(position + clip.elapsed(at: available.start.seconds))
-                    let segmentEnd = timelineTime(position + clip.elapsed(at: available.end.seconds))
+                    let segmentStart = timelineTime(position + clip.elapsed(at: available.start.seconds - sourceAdvance))
+                    let segmentEnd = timelineTime(position + clip.elapsed(at: available.end.seconds - sourceAdvance))
                     guard segmentEnd > segmentStart else { continue }
                     try track.insertTimeRange(available, of: input, at: segmentStart)
                     track.scaleTimeRange(CMTimeRange(start: segmentStart, duration: available.duration),
@@ -1321,28 +1325,27 @@ struct RenderPlan {
                 videoID = track.trackID
                 transform = try await input.load(.preferredTransform)
                 naturalSize = try await input.load(.naturalSize)
-                if profile.convertsSDRToHDR { sourceColor = try await VideoColor.detect(input) }
-                if project.opticalFlow == true, !profile.hdr, !comparison, clip.speedCurve == nil,
-                   try await VideoColor.detect(input) == .sdr {
+                if profile.convertsSDRToHDR || project.opticalFlow == true {
+                    sourceColor = try await VideoColor.detect(input)
+                }
+                if project.opticalFlow == true {
                     let rate = try await input.load(.nominalFrameRate)
-                    if rate.isFinite, rate >= 10, rate <= 120, clip.speed > 0,
-                       Double(rate) * clip.speed < 0.98 / video.frameDuration.seconds {
+                    if rate.isFinite, rate >= 10, rate <= 120, clip.speedSegments.contains(where: {
+                        Double(rate) * $0.rate < 0.98 / video.frameDuration.seconds
+                    }) {
                         let limits = try await input.load(.timeRange)
                         let step = 1 / Double(rate)
-                        let first = max(limits.start.seconds, clip.sourceStart + step)
-                        let last = min(limits.end.seconds, sourceEnd)
-                        if last - first > step, let neighbor = asset.addMutableTrack(withMediaType: .video,
-                                                                                     preferredTrackID: kCMPersistentTrackID_Invalid) {
-                            let begin = timelineTime(position + max(0, first - step - clip.sourceStart) / clip.speed)
-                            let length = timelineTime(last - first)
+                        let begin = position + clip.elapsed(at: max(clip.sourceStart, limits.start.seconds - step))
+                        let end = position + clip.elapsed(at: min(sourceEnd, limits.end.seconds) - step)
+                        if end > begin, let neighbor = asset.addMutableTrack(withMediaType: .video,
+                                                                            preferredTrackID: kCMPersistentTrackID_Invalid) {
                             do {
-                                try neighbor.insertTimeRange(CMTimeRange(start: timelineTime(first), duration: length),
-                                                             of: input, at: begin)
-                                let outputLength = timelineTime((last - first) / clip.speed)
-                                neighbor.scaleTimeRange(CMTimeRange(start: begin, duration: length), toDuration: outputLength)
-                                flow = FlowTrack(track: neighbor.trackID,
-                                                 range: begin.seconds...CMTimeAdd(begin, outputLength).seconds,
-                                                 sourceFrameDuration: step, sourceOrigin: limits.start.seconds)
+                                if try await place(input, in: neighbor, sourceAdvance: step) {
+                                    flow = FlowTrack(track: neighbor.trackID, range: begin...end,
+                                                     sourceFrameDuration: step, sourceOrigin: limits.start.seconds)
+                                } else {
+                                    asset.removeTrack(neighbor)
+                                }
                             } catch {
                                 asset.removeTrack(neighbor)
                             }
@@ -1703,7 +1706,7 @@ private final class FrameFlowInterpolator {
     private let context = CIContext(options: [.useSoftwareRenderer: true])
 
     func interpolate(_ first: CIImage, with next: CIImage, clip: UUID, index: Int,
-                     fraction: Double, software: Bool) -> CIImage {
+                     fraction: Double, hdrSource: Bool, software: Bool) -> CIImage {
         guard first.extent == next.extent, first.extent.width >= 32, first.extent.height >= 32,
               let kernel else { return first }
         let bounds = first.extent
@@ -1711,12 +1714,11 @@ private final class FrameFlowInterpolator {
         let scale = CGAffineTransform(scaleX: ratio, y: ratio)
         let reduced = bounds.applying(scale).integral
         if previous?.clip != clip || previous?.index != index || previous?.size != bounds.size {
-            let from = first.transformed(by: scale).cropped(to: reduced)
-            let to = next.transformed(by: scale).cropped(to: reduced)
             let vectors: [CIImage]
-            if isSceneChange(from, to, bounds: reduced) {
-                vectors = []
-            } else if let forward = flow(from, to, software: software), let backward = flow(to, from, software: software) {
+            if let from = analysisFrame(first, scale: scale, bounds: reduced, hdrSource: hdrSource),
+               let to = analysisFrame(next, scale: scale, bounds: reduced, hdrSource: hdrSource),
+               !isSceneChange(CIImage(cgImage: from), CIImage(cgImage: to), bounds: CGRect(origin: .zero, size: reduced.size)),
+               let forward = flow(from, to, software: software), let backward = flow(to, from, software: software) {
                 let expand = CGAffineTransform(scaleX: 1 / ratio, y: 1 / ratio)
                 vectors = [forward.transformed(by: expand), backward.transformed(by: expand)]
             } else {
@@ -1731,13 +1733,21 @@ private final class FrameFlowInterpolator {
                                         vectors[0].clampedToExtent(), vectors[1].clampedToExtent(), fraction, 1 / ratio]) ?? first
     }
 
-    private func flow(_ first: CIImage, _ next: CIImage, software: Bool) -> CIImage? {
-        let request = VNGenerateOpticalFlowRequest(targetedCIImage: next)
+    private func analysisFrame(_ image: CIImage, scale: CGAffineTransform, bounds: CGRect, hdrSource: Bool) -> CGImage? {
+        var reduced = image.transformed(by: scale)
+        // Vision analyzes an SDR proxy, while the interpolation kernel warps the original frames.
+        if hdrSource { reduced = reduced.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -1]) }
+        return context.createCGImage(reduced, from: bounds, format: .RGBA8,
+                                     colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+    }
+
+    private func flow(_ first: CGImage, _ next: CGImage, software: Bool) -> CIImage? {
+        let request = VNGenerateOpticalFlowRequest(targetedCGImage: next)
         request.computationAccuracy = .medium
         request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
         request.usesCPUOnly = software
         do {
-            try VNImageRequestHandler(ciImage: first).perform([request])
+            try VNImageRequestHandler(cgImage: first).perform([request])
             return request.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer, options: [.colorSpace: NSNull()]) }
         } catch { return nil }
     }
