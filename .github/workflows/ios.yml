@@ -53,7 +53,28 @@ jobs:
         if: inputs.effect_previews != 'generate'
         run: |
           set -euo pipefail
-          CONTAINER="$(python3 -c 'import subprocess, sys; print(subprocess.check_output(["xcrun", "simctl", "get_app_container", sys.argv[1], "com.dexsium.ritmokadr", "data"], text=True, timeout=45).strip())' "$RITMOKADR_SIMULATOR")"
+          CONTAINER="$(python3 - "$RITMOKADR_SIMULATOR" <<'PY'
+          import pathlib
+          import plistlib
+          import sys
+          import time
+
+          root = (pathlib.Path.home() / "Library/Developer/CoreSimulator/Devices"
+                  / sys.argv[1] / "data/Containers/Data/Application")
+          for _ in range(30):
+              for metadata in root.glob("*/.com.apple.mobile_container_manager.metadata.plist"):
+                  try:
+                      with metadata.open("rb") as stream:
+                          identifier = plistlib.load(stream).get("MCMMetadataIdentifier")
+                  except (OSError, plistlib.InvalidFileException):
+                      continue
+                  if identifier == "com.dexsium.ritmokadr":
+                      print(metadata.parent)
+                      sys.exit(0)
+              time.sleep(1)
+          sys.exit("Could not locate the Ritmokadr simulator data container.")
+          PY
+          )"
           REPORT="$CONTAINER/Documents/ExportSmoke.txt"
           for attempt in {1..80}; do
             if [[ -f "$REPORT" ]]; then
