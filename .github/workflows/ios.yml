@@ -94,7 +94,30 @@ jobs:
             if [[ -f "$REPORT" ]]; then
               cat "$REPORT"
               grep -q '^PASS' "$REPORT"
-              exit
+              command -v ffmpeg >/dev/null || brew install ffmpeg
+              python3 - "$CONTAINER/Documents/verified-120-fps.mp4" <<'PY'
+          import subprocess
+          import sys
+
+          width, height = 192, 108
+          data = subprocess.check_output([
+              "ffmpeg", "-v", "error", "-i", sys.argv[1],
+              "-vf", "select=eq(n\\,4)+eq(n\\,6)+eq(n\\,8),scale=192:108",
+              "-fps_mode", "passthrough", "-frames:v", "3", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
+          ], timeout=30)
+          frame_size = width * height * 3
+          if len(data) != 3 * frame_size:
+              sys.exit("Could not decode all three 120 FPS motion checkpoints.")
+          centers = []
+          for start in range(0, len(data), frame_size):
+              frame = data[start:start + frame_size]
+              weights = [max(0, frame[i] - frame[i + 2] - 30) for i in range(0, frame_size, 3)]
+              centers.append(sum(x % width * weight for x, weight in enumerate(weights)) / max(1, sum(weights)))
+          if not centers[0] + 0.5 < centers[1] < centers[2] - 0.5:
+              sys.exit(f"The encoded 120 FPS intermediate frame repeated a source frame: {centers}")
+          print(f"PASS: movement in encoded 120 FPS frames {centers}")
+          PY
+              exit 0
             fi
             sleep 3
           done
