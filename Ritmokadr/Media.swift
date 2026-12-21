@@ -1149,8 +1149,8 @@ enum Exporter {
         try Task.checkCancellation()
         if plan.cancellation?.isCancelled == true { throw CancellationError() }
         let reader = try AVAssetReader(asset: plan.asset)
-        let range = timeRange ?? CMTimeRange(start: .zero, duration: plan.asset.duration)
-        if timeRange != nil { reader.timeRange = range }
+        let range = timeRange ?? CMTimeRange(start: .zero, duration: plan.duration)
+        reader.timeRange = range
         plan.cancellation?.onCancel {
             DispatchQueue.global(qos: .userInitiated).async { reader.cancelReading() }
         }
@@ -1264,6 +1264,11 @@ enum Exporter {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw EditError.message("В готовом файле нет видеодорожки.")
         }
+        let step = frameDuration.seconds
+        let videoDuration = try await track.load(.timeRange).duration.seconds
+        guard videoDuration.isFinite, abs(videoDuration - duration.seconds) <= step + 0.001 else {
+            throw EditError.message("Длительность видео после кодирования не совпала с таймлайном.")
+        }
         let reader = try AVAssetReader(asset: asset)
         // Inspect encoded sample timing without decoding the images a second time.
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
@@ -1272,7 +1277,6 @@ enum Exporter {
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? EditError.message("Не удалось прочитать частоту кадров файла.") }
         defer { if reader.status == .reading { reader.cancelReading() } }
-        let step = frameDuration.seconds
         var firstTimestamp: Double?
         var earliest = Double.infinity
         var latest = -Double.infinity
@@ -2170,6 +2174,11 @@ enum ExportSmoke {
                     .compactMap { $0.layers.first?.flow }.first
                 try require(plan.video.frameDuration == CMTime(value: 1, timescale: 120) && flow != nil,
                             "Missing optical flow for \(sourceFPS) to 120 FPS in \(profile.rawValue)")
+                let preview = try await RenderPlan.make(project, media: folder, profile: profile,
+                                                        preview: true, previewScaleLimit: 2.0 / 3)
+                try require(plan.video.frameDuration == preview.video.frameDuration && plan.duration == preview.duration
+                            && plan.color == preview.color && plan.bitrate == 12_000_000,
+                            "The 120 FPS export diverged from preview timing or used a 30 FPS bitrate")
                 if sourceFPS == 30 && profile == .compact {
                     let output = folder.appendingPathComponent("verified-120-fps.mp4")
                     try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }

@@ -2140,7 +2140,9 @@ struct Editor: View {
     }
 
     private var exportSettings: some View {
-        NavigationStack {
+        let recommendedBitrate = profile.suggestedBitrate(for: project)
+        let bitrate = project.exportBitrate ?? recommendedBitrate
+        return NavigationStack {
             Form {
                 Section("Обработка изображения") {
                     control("Резкость", project.exportSharpness ?? 0, 0...1) { value in
@@ -2190,17 +2192,17 @@ struct Editor: View {
                     }
                     opticalFlowControl
                     Menu("Качество кодирования") {
-                        Button("Компактное") { changeBitrate(profile.suggestedBitrate * 0.65) }
+                        Button("Компактное") { changeBitrate(recommendedBitrate * 0.65) }
                         Button("Сбалансированное") { edit { $0.exportBitrate = nil } }
-                        Button("Высокое") { changeBitrate(profile.suggestedBitrate * 1.5) }
+                        Button("Высокое") { changeBitrate(recommendedBitrate * 1.5) }
                     }
-                    control("Битрейт, Мбит/с", project.exportBitrate ?? profile.suggestedBitrate, 3...100) {
+                    control("Битрейт, Мбит/с", bitrate, 3...100) {
                         value in edit { $0.exportBitrate = value }
                     }
                     if project.exportBitrate != nil {
                         Button("Рекомендованный битрейт") { edit { $0.exportBitrate = nil } }
                     }
-                    let estimated = project.duration * ((project.exportBitrate ?? profile.suggestedBitrate) + 0.192) / 8
+                    let estimated = project.duration * (bitrate + 0.192) / 8
                     Text("Примерный размер: \(estimated.formatted(.number.precision(.fractionLength(1)))) МБ")
                         .font(.footnote).foregroundStyle(.secondary)
                     if profile.convertsSDRToHDR {
@@ -4435,11 +4437,9 @@ struct Editor: View {
         let url = URL.temporaryDirectory.appendingPathComponent("editor-preview-\(UUID().uuidString).mp4")
         var installed = false
         defer { if !installed { try? FileManager.default.removeItem(at: url) } }
-        let profile: OutputProfile = request.profile.convertsSDRToHDR ? .hdHDRConversion : request.profile.hdr ? .hdHDR :
-            request.comparison ? request.profile : .compact
         let plan = try await RenderPlan.make(request.project, media: library.media, comparison: request.comparison,
-                                             profile: profile, preview: true, interactiveTitles: true,
-                                             previewProxies: request.proxies)
+                                             profile: request.profile, preview: true, interactiveTitles: true,
+                                             previewProxies: request.proxies, previewScaleLimit: 2.0 / 3)
         let window = request.transitionRange.map { window in
             let frame = plan.video.frameDuration.seconds
             let start = timelineTime(floor(window.lowerBound / frame) * frame)

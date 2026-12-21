@@ -42,7 +42,7 @@ enum OutputProfile: String, Codable, CaseIterable {
         }
     }
 
-    var suggestedBitrate: Double {
+    private var bitrateAt30FPS: Double {
         switch self {
         case .compact, .compactHDRConversion: 3
         case .hd, .hdMain10, .hdHDR, .hdHDRConversion: 6
@@ -50,6 +50,11 @@ enum OutputProfile: String, Codable, CaseIterable {
         case .qhd, .qhdHDRConversion: 20
         case .main10SDR, .main10HDR, .ultraH264, .ultraHDRConversion: 40
         }
+    }
+
+    func suggestedBitrate(for project: EditProject) -> Double {
+        let fps = 1 / RenderPlan.frameDuration(project, profile: self).seconds
+        return min(100, bitrateAt30FPS * max(1, fps / 30))
     }
 
     var outputResolution: String {
@@ -1110,6 +1115,7 @@ struct RenderPlan {
     let profile: OutputProfile
     let color: VideoColor
     let bitrate: Int
+    let duration: CMTime
     let cancellation: ExportCancellation?
 
     var audit: UpscaleAudit? = nil
@@ -1219,7 +1225,8 @@ struct RenderPlan {
                      profile: OutputProfile = .compatible, preview: Bool = false,
                      interactiveTitles: Bool = false, previewProxies: [String: URL] = [:],
                      backgroundSafe: Bool = false, forceSoftware: Bool = false, cancellation: ExportCancellation? = nil,
-                     comparisonSplit: ComparisonSplit? = nil, audit: UpscaleAudit? = nil) async throws -> RenderPlan {
+                     comparisonSplit: ComparisonSplit? = nil, audit: UpscaleAudit? = nil,
+                     previewScaleLimit: CGFloat = 1) async throws -> RenderPlan {
         let asset = AVMutableComposition()
         let video = AVMutableVideoComposition()
         let audio = AVMutableAudioMix()
@@ -1244,7 +1251,7 @@ struct RenderPlan {
         }
         let envelope = profile.dimensions(canvas: project.canvasSize)
         if preview && !comparison {
-            video.renderSize = OutputProfile.evenDimensions(project.canvasSize, scale: min(1, profile.scale))
+            video.renderSize = OutputProfile.evenDimensions(project.canvasSize, scale: min(previewScaleLimit, profile.scale))
         } else if preview && profile.ultra {
             video.renderSize = CGSize(width: envelope.width / 2, height: envelope.height / 2)
         } else {
@@ -1491,9 +1498,9 @@ struct RenderPlan {
         }
         audio.inputParameters = mixes
         audit?.note("output=\(Int(video.renderSize.width))x\(Int(video.renderSize.height)) profile=\(profile.rawValue) fps=\(1 / video.frameDuration.seconds) frameCache=none")
-        let bitrate = Int((project.exportBitrate ?? profile.suggestedBitrate) * 1_000_000)
+        let bitrate = Int((project.exportBitrate ?? profile.suggestedBitrate(for: project)) * 1_000_000)
         return RenderPlan(asset: asset, video: video, audio: audio, profile: profile, color: color, bitrate: bitrate,
-                          cancellation: cancellation, audit: audit)
+                          duration: wanted, cancellation: cancellation, audit: audit)
     }
 
     private static func nativeInstructions(_ layers: [(FrameLayer, Double, Double)], project: EditProject,
@@ -1532,7 +1539,7 @@ struct RenderPlan {
         return result
     }
 
-    private static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {
+    static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {
         if (project.preserveSourceFPS ?? profile.ultra),
            let fps = project.primary.compactMap(\.sourceFPS).first(where: { $0.isFinite && $0 >= 10 && $0 <= 120 }) {
             for nominal in [24, 30, 60, 120] where abs(Double(fps) - Double(nominal) * 1000 / 1001) < 0.015 {
