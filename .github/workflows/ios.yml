@@ -24,6 +24,10 @@ on:
         type: choice
         options: [xcode-27, macos-26]
         default: xcode-27
+      focused_export_check:
+        description: Run the 120 FPS export smoke test for an internal TestFlight build
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,13 +56,16 @@ jobs:
           if [[ "${{ inputs.effect_previews }}" == generate ]]; then
             xcrun simctl launch "$DEVICE" com.dexsium.ritmokadr
           else
-            python3 - "$DEVICE" <<'PY'
+            python3 - "$DEVICE" "${{ inputs.focused_export_check }}" <<'PY'
           import subprocess
           import sys
 
           try:
+              arguments = ["--export-smoke"]
+              if sys.argv[2] == "true":
+                  arguments.append("--export-smoke-120-fps")
               subprocess.run(["xcrun", "simctl", "launch", sys.argv[1],
-                              "com.dexsium.ritmokadr", "--export-smoke"], check=True, timeout=90)
+                              "com.dexsium.ritmokadr", *arguments], check=True, timeout=90)
           except subprocess.TimeoutExpired:
               print("Simulator launch did not reply; the next step must still find a passing export report.", flush=True)
           PY

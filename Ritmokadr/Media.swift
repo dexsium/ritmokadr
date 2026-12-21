@@ -1432,6 +1432,16 @@ enum ExportSmoke {
         defer { try? FileManager.default.removeItem(at: folder) }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if ProcessInfo.processInfo.arguments.contains("--export-smoke-120-fps") {
+                let source = folder.appendingPathComponent("source.mov")
+                try await fixtureVideo(to: source)
+                let clip = Clip(file: source.lastPathComponent, name: "FPS fixture",
+                                kind: .video, sourceLength: 1, sourceEnd: 1)
+                try await verifyMotionAndFlow(in: folder, source: clip, progress: progress)
+                try "PASS: source cadence, 120 FPS SDR MP4 timing, and HDR optical-flow render plan."
+                    .write(to: report, atomically: true, encoding: .utf8)
+                return
+            }
             let split = ComparisonSplit()
             let comparisonCanvas = CGRect(x: 120, y: 30, width: 800, height: 450)
             try require(split.processedRegion(in: comparisonCanvas) == CGRect(x: 520, y: 30, width: 400, height: 450),
