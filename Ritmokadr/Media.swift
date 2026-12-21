@@ -1627,7 +1627,7 @@ enum ExportSmoke {
             try SuperResolution(backgroundSafe: true).verifyInferenceTiles()
             try verifyVideoOrientation()
             try? "Checking 120 FPS and optical flow".write(to: progress, atomically: true, encoding: .utf8)
-            try await verifyMotionAndFlow(in: folder, source: raw)
+            try await verifyMotionAndFlow(in: folder, source: raw, progress: progress)
             try await verifyAnimatedExport(in: folder, source: raw)
             try await verifyPreviewProxy(in: folder)
             try verifyEffectKeysAndSpeechTiming(in: basic, audio: imported)
@@ -2128,7 +2128,7 @@ enum ExportSmoke {
         }
     }
 
-    private static func verifyMotionAndFlow(in folder: URL, source: Clip) async throws {
+    private static func verifyMotionAndFlow(in folder: URL, source: Clip, progress: URL) async throws {
         var clip = source
         clip.sourceEnd = 0.82
         clip.setMotionKey(clip.motion(at: 0.08), at: 0.08)
@@ -2195,20 +2195,42 @@ enum ExportSmoke {
                             "The 120 FPS export diverged from preview timing or used a 30 FPS bitrate")
                 if sourceFPS == 30 && profile == .compact {
                     let output = folder.appendingPathComponent("verified-120-fps.mp4")
+                    try? "Encoding the 120 FPS fixture".write(to: progress, atomically: true, encoding: .utf8)
                     try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
-                    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: output))
-                    generator.requestedTimeToleranceBefore = .zero
-                    generator.requestedTimeToleranceAfter = .zero
-                    var centers: [Double] = []
-                    for index in [4, 6, 8] {
-                        let result = try await generator.image(at: CMTime(value: CMTimeValue(index), timescale: 120))
-                        centers.append(redObjectCenter(in: result.image))
-                    }
-                    try require(centers[0] + 0.5 < centers[1] && centers[1] + 0.5 < centers[2],
-                                "The encoded 120 FPS intermediate frame repeated a source frame")
+                    try? "Decoding the 120 FPS fixture".write(to: progress, atomically: true, encoding: .utf8)
+                    try await verifyEncodedMotion(at: output)
                 }
             }
         }
+    }
+
+    private static func verifyEncodedMotion(at url: URL) async throws {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw EditError.message("The encoded 120 FPS fixture has no video track")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        try require(reader.canAdd(output), "Cannot decode the 120 FPS fixture")
+        reader.add(output)
+        try require(reader.startReading(), "Cannot start decoding the 120 FPS fixture")
+        defer { reader.cancelReading() }
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        var centers: [Double] = []
+        let checkpoints: Set<Int> = [4, 6, 8]
+        while let sample = output.copyNextSampleBuffer() {
+            let index = Int((sample.presentationTimeStamp.seconds * 120).rounded())
+            guard checkpoints.contains(index), let buffer = sample.imageBuffer else { continue }
+            let frame = CIImage(cvPixelBuffer: buffer)
+            if let image = context.createCGImage(frame, from: frame.extent) {
+                centers.append(redObjectCenter(in: image))
+            }
+            if index == 8 { break }
+        }
+        try require(centers.count == 3 && centers[0] + 0.5 < centers[1] && centers[1] + 0.5 < centers[2],
+                    "The encoded 120 FPS intermediate frame repeated a source frame")
     }
 
     private static func redObjectCenter(in image: CGImage) -> Double {
