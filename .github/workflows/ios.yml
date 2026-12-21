@@ -98,6 +98,9 @@ jobs:
             fi
             sleep 3
           done
+          if [[ -f "$CONTAINER/Documents/ExportSmokeProgress.txt" ]]; then
+            cat "$CONTAINER/Documents/ExportSmokeProgress.txt"
+          fi
           echo 'Timed out waiting for the export verification report.'
           exit 1
       - name: Generate effect previews

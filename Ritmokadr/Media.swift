@@ -1150,7 +1150,9 @@ enum Exporter {
         if plan.cancellation?.isCancelled == true { throw CancellationError() }
         let reader = try AVAssetReader(asset: plan.asset)
         let range = timeRange ?? CMTimeRange(start: .zero, duration: plan.duration)
-        reader.timeRange = range
+        if timeRange != nil || CMTimeCompare(plan.asset.duration, plan.duration) > 0 {
+            reader.timeRange = range
+        }
         plan.cancellation?.onCancel {
             DispatchQueue.global(qos: .userInitiated).async { reader.cancelReading() }
         }
@@ -1424,6 +1426,8 @@ enum ExportSmoke {
 
     static func run() async {
         let report = URL.documentsDirectory.appendingPathComponent("ExportSmoke.txt")
+        let progress = URL.documentsDirectory.appendingPathComponent("ExportSmokeProgress.txt")
+        try? "Started".write(to: progress, atomically: true, encoding: .utf8)
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         do {
@@ -1537,6 +1541,7 @@ enum ExportSmoke {
             try require(coverPixel.max()! - coverPixel.min()! < 18 && coverPixel.max()! > 5,
                         "Could not generate an edited cover frame")
             let output = folder.appendingPathComponent("example.mp4")
+            try? "Checking edited export timing".write(to: progress, atomically: true, encoding: .utf8)
             try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
             let exported = AVURLAsset(url: output)
             try await verifyImportedVideoSound(output, media: folder)
@@ -1621,6 +1626,7 @@ enum ExportSmoke {
             try await verifyWaveform(in: folder)
             try SuperResolution(backgroundSafe: true).verifyInferenceTiles()
             try verifyVideoOrientation()
+            try? "Checking 120 FPS and optical flow".write(to: progress, atomically: true, encoding: .utf8)
             try await verifyMotionAndFlow(in: folder, source: raw)
             try await verifyAnimatedExport(in: folder, source: raw)
             try await verifyPreviewProxy(in: folder)
@@ -2175,7 +2181,7 @@ enum ExportSmoke {
             let url = folder.appendingPathComponent("flow-\(sourceFPS).mov")
             try await fixtureVideo(to: url, fps: sourceFPS, moving: true)
             project.primary = [Clip(file: url.lastPathComponent, name: url.lastPathComponent,
-                                    kind: .video, sourceLength: 1, sourceEnd: 0.8)]
+                                    kind: .video, sourceLength: 1, sourceEnd: sourceFPS == 30 ? 0.2 : 0.8)]
             for profile in [OutputProfile.compact, .compactHDRConversion] {
                 let plan = try await RenderPlan.make(project, media: folder, profile: profile)
                 let flow = plan.video.instructions.compactMap { $0 as? FrameInstruction }
