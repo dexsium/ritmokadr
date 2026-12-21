@@ -1314,7 +1314,7 @@ struct RenderPlan {
             var sourceColor = VideoColor.sdr
             if clip.kind == .video {
                 let originalTrack = try await source.loadTracks(withMediaType: .video).first
-                let proxyURL = preview && !comparison && !profile.hdr && project.opticalFlow != true ? previewProxies[clip.file] : nil
+                let proxyURL = preview && !comparison && !profile.hdr && !project.usesOpticalFlow ? previewProxies[clip.file] : nil
                 let videoSource = proxyURL.map { AVURLAsset(url: $0) } ?? source
                 let selectedTrack = videoSource === source ? originalTrack : (try? await videoSource.loadTracks(withMediaType: .video))?.first
                 guard let input = selectedTrack ?? originalTrack,
@@ -1325,10 +1325,10 @@ struct RenderPlan {
                 videoID = track.trackID
                 transform = try await input.load(.preferredTransform)
                 naturalSize = try await input.load(.naturalSize)
-                if profile.convertsSDRToHDR || project.opticalFlow == true {
+                if profile.convertsSDRToHDR || project.usesOpticalFlow {
                     sourceColor = try await VideoColor.detect(input)
                 }
-                if project.opticalFlow == true {
+                if project.usesOpticalFlow {
                     let rate = try await input.load(.nominalFrameRate)
                     if rate.isFinite, rate >= 10, rate <= 120, clip.speedSegments.contains(where: {
                         Double(rate) * $0.rate < 0.98 / video.frameDuration.seconds
@@ -1682,11 +1682,17 @@ enum MaterialRenderer {
 }
 
 private final class FrameFlowInterpolator {
+    private enum Interpolation {
+        case cut
+        case dissolve
+        case warp(CIImage, CIImage)
+    }
+
     private struct Pair {
         let clip: UUID
         let index: Int
         let size: CGSize
-        let vectors: [CIImage]
+        let interpolation: Interpolation
     }
 
     private var previous: Pair?
@@ -1707,30 +1713,42 @@ private final class FrameFlowInterpolator {
 
     func interpolate(_ first: CIImage, with next: CIImage, clip: UUID, index: Int,
                      fraction: Double, hdrSource: Bool, software: Bool) -> CIImage {
-        guard first.extent == next.extent, first.extent.width >= 32, first.extent.height >= 32,
-              let kernel else { return first }
+        guard first.extent == next.extent else { return first }
         let bounds = first.extent
         let ratio = min(1, 540 / max(bounds.width, bounds.height))
         let scale = CGAffineTransform(scaleX: ratio, y: ratio)
         let reduced = bounds.applying(scale).integral
         if previous?.clip != clip || previous?.index != index || previous?.size != bounds.size {
-            let vectors: [CIImage]
+            let interpolation: Interpolation
             if let from = analysisFrame(first, scale: scale, bounds: reduced, hdrSource: hdrSource),
-               let to = analysisFrame(next, scale: scale, bounds: reduced, hdrSource: hdrSource),
-               !isSceneChange(CIImage(cgImage: from), CIImage(cgImage: to), bounds: CGRect(origin: .zero, size: reduced.size)),
-               let forward = flow(from, to, software: software), let backward = flow(to, from, software: software) {
-                let expand = CGAffineTransform(scaleX: 1 / ratio, y: 1 / ratio)
-                vectors = [forward.transformed(by: expand), backward.transformed(by: expand)]
+               let to = analysisFrame(next, scale: scale, bounds: reduced, hdrSource: hdrSource) {
+                if isSceneChange(CIImage(cgImage: from), CIImage(cgImage: to), bounds: CGRect(origin: .zero, size: reduced.size)) {
+                    interpolation = .cut
+                } else if let forward = flow(from, to, software: software),
+                          let backward = flow(to, from, software: software) {
+                    let expand = CGAffineTransform(scaleX: 1 / ratio, y: 1 / ratio)
+                    interpolation = .warp(forward.transformed(by: expand), backward.transformed(by: expand))
+                } else {
+                    interpolation = .dissolve
+                }
             } else {
-                vectors = []
+                interpolation = .dissolve
             }
-            previous = Pair(clip: clip, index: index, size: bounds.size, vectors: vectors)
+            previous = Pair(clip: clip, index: index, size: bounds.size, interpolation: interpolation)
         }
-        guard let vectors = previous?.vectors, vectors.count == 2 else { return first }
-        let limit = min(bounds.width, bounds.height) * 0.2
-        return kernel.apply(extent: bounds, roiCallback: { _, rect in rect.insetBy(dx: -limit, dy: -limit) },
-                            arguments: [first.clampedToExtent(), next.clampedToExtent(),
-                                        vectors[0].clampedToExtent(), vectors[1].clampedToExtent(), fraction, 1 / ratio]) ?? first
+        if case .cut? = previous?.interpolation { return first }
+        if case let .warp(forward, backward)? = previous?.interpolation, let kernel {
+            let limit = min(bounds.width, bounds.height) * 0.2
+            if let warped = kernel.apply(extent: bounds, roiCallback: { _, rect in rect.insetBy(dx: -limit, dy: -limit) },
+                                         arguments: [first.clampedToExtent(), next.clampedToExtent(),
+                                                     forward.clampedToExtent(), backward.clampedToExtent(), fraction, 1 / ratio]) {
+                return warped
+            }
+        }
+        return first.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: next,
+            kCIInputTimeKey: fraction
+        ]).cropped(to: bounds)
     }
 
     private func analysisFrame(_ image: CIImage, scale: CGAffineTransform, bounds: CGRect, hdrSource: Bool) -> CGImage? {
@@ -1748,7 +1766,17 @@ private final class FrameFlowInterpolator {
         request.usesCPUOnly = software
         do {
             try VNImageRequestHandler(cgImage: first).perform([request])
-            return request.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer, options: [.colorSpace: NSNull()]) }
+            guard let buffer = request.results?.first?.pixelBuffer,
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_TwoComponent32Float,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+            let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+            let height = CVPixelBufferGetHeight(buffer)
+            let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: height)
+            // Treat the two signed components as data, with no video color conversion.
+            return CIImage(bitmapData: Data(bytes: base, count: rowBytes * height), bytesPerRow: rowBytes,
+                           size: size, format: .RGf, colorSpace: nil)
         } catch { return nil }
     }
 

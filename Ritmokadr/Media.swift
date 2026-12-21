@@ -2156,10 +2156,12 @@ enum ExportSmoke {
 
         project.fps = 120
         project.preserveSourceFPS = false
-        project.opticalFlow = true
+        project.opticalFlow = nil
+        project.canvas = .landscape
+        try require(project.usesOpticalFlow, "Explicit 120 FPS did not enable optical flow by default")
         for sourceFPS in [Int32(30), 60] {
             let url = folder.appendingPathComponent("flow-\(sourceFPS).mov")
-            try await fixtureVideo(to: url, fps: sourceFPS)
+            try await fixtureVideo(to: url, fps: sourceFPS, moving: true)
             project.primary = [Clip(file: url.lastPathComponent, name: url.lastPathComponent,
                                     kind: .video, sourceLength: 1, sourceEnd: 0.8)]
             for profile in [OutputProfile.compact, .compactHDRConversion] {
@@ -2171,9 +2173,31 @@ enum ExportSmoke {
                 if sourceFPS == 30 && profile == .compact {
                     let output = folder.appendingPathComponent("verified-120-fps.mp4")
                     try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
+                    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+                    generator.requestedTimeToleranceBefore = .zero
+                    generator.requestedTimeToleranceAfter = .zero
+                    var centers: [Double] = []
+                    for index in [4, 6, 8] {
+                        let result = try await generator.image(at: CMTime(value: CMTimeValue(index), timescale: 120))
+                        centers.append(redObjectCenter(in: result.image))
+                    }
+                    try require(centers[0] + 0.5 < centers[1] && centers[1] + 0.5 < centers[2],
+                                "The encoded 120 FPS intermediate frame repeated a source frame")
                 }
             }
         }
+    }
+
+    private static func redObjectCenter(in image: CGImage) -> Double {
+        let samples = frameSamples(image)
+        var total = 0.0
+        var weighted = 0.0
+        for index in stride(from: 0, to: samples.count, by: 4) {
+            let weight = Double(max(0, Int(samples[index]) - Int(samples[index + 2]) - 30))
+            total += weight
+            weighted += Double((index / 4) % 192) * weight
+        }
+        return weighted / max(1, total)
     }
 
     private static func verifyPreviewProxy(in folder: URL) async throws {
@@ -2834,7 +2858,8 @@ enum ExportSmoke {
         try writer.write(from: buffer)
     }
 
-    private static func fixtureVideo(to url: URL, width: Int = 160, height: Int = 90, fps: Int32 = 24) async throws {
+    private static func fixtureVideo(to url: URL, width: Int = 160, height: Int = 90,
+                                     fps: Int32 = 24, moving: Bool = false) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
@@ -2859,7 +2884,15 @@ enum ExportSmoke {
             guard let buffer else { throw EditError.message("No test pixel buffer") }
             let color = index < Int(fps) / 2 ? CIColor(red: 0.85, green: 0.15, blue: 0.10)
                                            : CIColor(red: 0.10, green: 0.15, blue: 0.85)
-            let frame = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            let frame: CIImage
+            if moving {
+                let mark = CGRect(x: 12 + (index * 5) % (width - 45), y: height / 3, width: 26, height: 28)
+                frame = CIImage(color: CIColor(red: 1, green: 0.02, blue: 0.02)).cropped(to: mark)
+                    .composited(over: CIImage(color: .black).cropped(to: bounds))
+            } else {
+                frame = CIImage(color: color).cropped(to: bounds)
+            }
             context.render(frame, to: buffer)
             try require(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: fps)), "Fixture append failed")
         }

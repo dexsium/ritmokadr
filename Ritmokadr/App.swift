@@ -1205,7 +1205,7 @@ struct Editor: View {
             }
         case .quality:
             inspectorAction("Улучшение", icon: "wand.and.stars", tool: tool)
-            textAction(project.opticalFlow == true ? "Поток включён" : "Оптический поток", icon: "film.stack") {
+            textAction(project.usesOpticalFlow ? "Поток включён" : "Оптический поток", icon: "film.stack") {
                 inspector = InspectorRoute(tool: .quality, title: "Качество")
             }
             inspectorAction("Модель клипа", icon: "cpu", tool: tool, mode: .clipModel)
@@ -2131,7 +2131,7 @@ struct Editor: View {
     private var opticalFlowControl: some View {
         VStack(alignment: .leading, spacing: 4) {
             Toggle("Оптический поток", isOn: Binding(
-                get: { project.opticalFlow == true },
+                get: { project.usesOpticalFlow },
                 set: { enabled in edit { $0.opticalFlow = enabled } }
             ))
             Text("Достраивает промежуточные кадры при повышении FPS или замедлении видео.")

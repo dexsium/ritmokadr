@@ -899,6 +899,7 @@ struct EditProject: Identifiable, Codable, Equatable {
     var fps = 30
     var preserveSourceFPS: Bool?
     var opticalFlow: Bool?
+    var usesOpticalFlow: Bool { opticalFlow ?? (fps == 120 && preserveSourceFPS == false) }
     var exportProfile: OutputProfile?
     var exportSharpness: Double?
     var exportBitrate: Double?
