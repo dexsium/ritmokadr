@@ -19,13 +19,18 @@ on:
         description: Record the simulator timeline verification
         type: boolean
         default: false
+      simulator_runner:
+        description: macOS image for the simulator checks
+        type: choice
+        options: [xcode-27, macos-26]
+        default: xcode-27
 
 permissions:
   contents: read
 
 jobs:
   simulator:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.simulator_runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
