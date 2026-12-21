@@ -899,7 +899,15 @@ struct EditProject: Identifiable, Codable, Equatable {
     var fps = 30
     var preserveSourceFPS: Bool?
     var opticalFlow: Bool?
-    var usesOpticalFlow: Bool { opticalFlow ?? (fps == 120 && preserveSourceFPS == false) }
+    var followsSourceFrameRate: Bool { preserveSourceFPS ?? (fps == 30) }
+    var sourceFrameRate: Double? {
+        primary.compactMap(\.sourceFPS).first { $0.isFinite && $0 >= 10 && $0 <= 120 }.map(Double.init)
+    }
+    var usesOpticalFlow: Bool {
+        if let opticalFlow { return opticalFlow }
+        guard !followsSourceFrameRate else { return false }
+        return Double(fps) > (sourceFrameRate ?? 119) + 0.5
+    }
     var exportProfile: OutputProfile?
     var exportSharpness: Double?
     var exportBitrate: Double?

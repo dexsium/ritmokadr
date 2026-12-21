@@ -2181,7 +2181,7 @@ struct Editor: View {
                         }
                     ))
                     Picker("Частота кадров", selection: Binding(
-                        get: { (project.preserveSourceFPS ?? profile.ultra) ? 0 : project.fps },
+                        get: { project.followsSourceFrameRate ? 0 : project.fps },
                         set: { fps in edit {
                             $0.preserveSourceFPS = fps == 0
                             if fps != 0 { $0.fps = fps }
@@ -2392,6 +2392,11 @@ struct Editor: View {
                         }
                     }
                 }.font(.caption).foregroundStyle(.secondary)
+                if let snapshot = exporter.sourceProject {
+                    let fps = 1 / RenderPlan.frameDuration(snapshot).seconds
+                    Text("\(fps.formatted(.number.precision(.fractionLength(0...2)))) кадр/с")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }.padding(16).background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 18))
             if let exported {
                 Button("До / После · готовый файл") { comparingExport = true }
@@ -2400,7 +2405,9 @@ struct Editor: View {
                     Task { await run("Сохранение") { try await Exporter.saveToPhotos(exported); exporter.saved = true } }
                 }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(exporter.saved || busy != nil)
                 HStack(spacing: 20) {
-                    ShareLink(item: exported)
+                    ShareLink(item: exported) {
+                        Label("Поделиться MP4", systemImage: "square.and.arrow.up")
+                    }
                     Button("Готово") { showingExport = false }
                 }
             } else {

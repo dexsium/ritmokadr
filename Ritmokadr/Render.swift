@@ -53,7 +53,7 @@ enum OutputProfile: String, Codable, CaseIterable {
     }
 
     func suggestedBitrate(for project: EditProject) -> Double {
-        let fps = 1 / RenderPlan.frameDuration(project, profile: self).seconds
+        let fps = 1 / RenderPlan.frameDuration(project).seconds
         return min(100, bitrateAt30FPS * max(1, fps / 30))
     }
 
@@ -1257,7 +1257,7 @@ struct RenderPlan {
         } else {
             video.renderSize = envelope
         }
-        video.frameDuration = frameDuration(project, profile: profile)
+        video.frameDuration = frameDuration(project)
         video.colorPrimaries = color.primaries
         video.colorTransferFunction = color.transfer
         video.colorYCbCrMatrix = color.matrix
@@ -1539,13 +1539,12 @@ struct RenderPlan {
         return result
     }
 
-    static func frameDuration(_ project: EditProject, profile: OutputProfile) -> CMTime {
-        if (project.preserveSourceFPS ?? profile.ultra),
-           let fps = project.primary.compactMap(\.sourceFPS).first(where: { $0.isFinite && $0 >= 10 && $0 <= 120 }) {
-            for nominal in [24, 30, 60, 120] where abs(Double(fps) - Double(nominal) * 1000 / 1001) < 0.015 {
+    static func frameDuration(_ project: EditProject) -> CMTime {
+        if project.followsSourceFrameRate, let fps = project.sourceFrameRate {
+            for nominal in [24, 30, 60, 120] where abs(fps - Double(nominal) * 1000 / 1001) < 0.015 {
                 return CMTime(value: 1001, timescale: CMTimeScale(nominal * 1000))
             }
-            return timelineTime(1 / Double(fps))
+            return timelineTime(1 / fps)
         }
         return CMTime(value: 1, timescale: CMTimeScale(project.fps))
     }

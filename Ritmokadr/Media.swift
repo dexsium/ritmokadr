@@ -2137,6 +2137,14 @@ enum ExportSmoke {
                     "Gesture zoom keys did not interpolate or had duplicate identities")
         var project = EditProject()
         project.primary = [clip]
+        project.primary[0].sourceFPS = 24
+        try require(RenderPlan.frameDuration(project) == CMTime(value: 1, timescale: 24),
+                    "The default export rate did not preserve the 24 FPS source")
+        project.preserveSourceFPS = false
+        try require(RenderPlan.frameDuration(project) == CMTime(value: 1, timescale: 30) && project.usesOpticalFlow,
+                    "Explicit 30 FPS export from a 24 FPS source did not enable interpolation")
+        try require(OutputProfile.qhd.suggestedBitrate(for: project) == 20,
+                    "Source frame-rate detection altered the 30 FPS bitrate")
         project.fps = 60
         project.opticalFlow = true
         let enabled = try await RenderPlan.make(project, media: folder, profile: .compact)
