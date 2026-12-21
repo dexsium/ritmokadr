@@ -1712,7 +1712,12 @@ private final class FrameFlowInterpolator {
             w.y = -w.y;
             vec4 left = sample(a, samplerTransform(a, p - v * fraction));
             vec4 right = sample(b, samplerTransform(b, p - w * (1.0 - fraction)));
-            return mix(left, right, fraction);
+            vec4 sourceLeft = sample(a, samplerTransform(a, p));
+            vec4 sourceRight = sample(b, samplerTransform(b, p));
+            vec4 baseline = mix(sourceLeft, sourceRight, fraction);
+            vec4 warped = mix(left, right, fraction);
+            float agreement = 1.0 - smoothstep(0.75, 4.0, length(v + w));
+            return mix(baseline, warped, agreement * 0.65);
         }
         """)
     private let context = CIContext(options: [.useSoftwareRenderer: true])
