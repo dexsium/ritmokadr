@@ -30,7 +30,7 @@ on:
       simulator_runner:
         description: macOS image for the simulator checks
         type: choice
-          options: [xcode-27, macos-26, macos-26-intel]
+        options: [xcode-27, macos-26, macos-26-intel]
         default: xcode-27
       focused_export_check:
         description: Run the 120 FPS export smoke test for an internal TestFlight build
