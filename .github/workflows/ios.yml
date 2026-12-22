@@ -10,6 +10,10 @@ on:
         description: Upload this ref to TestFlight using the testflight environment
         type: boolean
         default: false
+      skip_simulator:
+        description: Skip simulator checks for this internal TestFlight upload
+        type: boolean
+        default: false
       effect_previews:
         description: Generate or record the effect previews
         type: choice
@@ -34,6 +38,7 @@ permissions:
 
 jobs:
   simulator:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish_testflight || !inputs.skip_simulator
     runs-on: ${{ inputs.simulator_runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
@@ -229,7 +234,13 @@ jobs:
 
   testflight:
     needs: simulator
-    if: (github.event_name == 'workflow_dispatch' && inputs.publish_testflight) || (github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.TESTFLIGHT_ENABLED == 'true')
+    if: >-
+      ${{ !cancelled() &&
+          (needs.simulator.result == 'success' ||
+           (needs.simulator.result == 'skipped' && github.event_name == 'workflow_dispatch' &&
+            inputs.publish_testflight && inputs.skip_simulator)) &&
+          ((github.event_name == 'workflow_dispatch' && inputs.publish_testflight) ||
+           (github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.TESTFLIGHT_ENABLED == 'true')) }}
     runs-on: xcode-27
     timeout-minutes: 45
     environment: testflight
