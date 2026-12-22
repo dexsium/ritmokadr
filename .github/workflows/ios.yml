@@ -14,6 +14,10 @@ on:
         description: Skip simulator checks for this internal TestFlight upload
         type: boolean
         default: false
+      verify_testflight_build:
+        description: Verify and distribute an existing build to the internal team
+        type: string
+        default: ''
       effect_previews:
         description: Generate or record the effect previews
         type: choice
@@ -38,7 +42,7 @@ permissions:
 
 jobs:
   simulator:
-    if: github.event_name != 'workflow_dispatch' || !inputs.publish_testflight || !inputs.skip_simulator
+    if: github.event_name != 'workflow_dispatch' || (!inputs.verify_testflight_build && (!inputs.publish_testflight || !inputs.skip_simulator))
     runs-on: ${{ inputs.simulator_runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
@@ -231,6 +235,92 @@ jobs:
           path: |
             ${{ runner.temp }}/timeline-verification.mp4
             ${{ runner.temp }}/VideoEditor-*.png
+
+  verify-testflight:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_testflight_build != ''
+    runs-on: ubuntu-latest
+    environment: testflight
+    timeout-minutes: 22
+    steps:
+      - name: Confirm availability for the internal team
+        env:
+          BUILD_NUMBER: ${{ inputs.verify_testflight_build }}
+          IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8_BASE64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+        run: |
+          node --input-type=module <<'JS'
+          import { sign } from "node:crypto";
+          import { setTimeout as sleep } from "node:timers/promises";
+
+          const { BUILD_NUMBER, IOS_BUNDLE_ID, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64 } = process.env;
+          if (!/^\d+\.\d+$/.test(BUILD_NUMBER) || !IOS_BUNDLE_ID ||
+              !ASC_API_KEY_ID || !ASC_API_ISSUER_ID || !ASC_API_KEY_P8_BASE64) {
+            throw new Error("Missing build number or App Store Connect configuration");
+          }
+          const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+          const key = Buffer.from(ASC_API_KEY_P8_BASE64, "base64");
+          async function api(path, query = {}, body) {
+            const now = Math.floor(Date.now() / 1000);
+            const header = encode({ alg: "ES256", kid: ASC_API_KEY_ID, typ: "JWT" });
+            const claims = encode({ iss: ASC_API_ISSUER_ID, iat: now, exp: now + 300, aud: "appstoreconnect-v1" });
+            const unsigned = header + "." + claims;
+            const signature = sign("sha256", Buffer.from(unsigned), { key, dsaEncoding: "ieee-p1363" }).toString("base64url");
+            const url = new URL("/v1/" + path, "https://api.appstoreconnect.apple.com");
+            url.search = new URLSearchParams(query);
+            const response = await fetch(url, {
+              method: body ? "POST" : "GET",
+              headers: { Authorization: "Bearer " + unsigned + "." + signature, "Content-Type": "application/json" },
+              body: body ? JSON.stringify(body) : undefined,
+              signal: AbortSignal.timeout(20000)
+            });
+            if (!response.ok) {
+              const error = await response.json().catch(() => ({}));
+              throw new Error(path + ": HTTP " + response.status + " " + (error.errors?.[0]?.code ?? ""));
+            }
+            return response.status === 204 ? undefined : await response.json();
+          }
+          const apps = await api("apps", { "filter[bundleId]": IOS_BUNDLE_ID });
+          if (apps.data.length !== 1) throw new Error("Expected one app for the configured bundle ID");
+          const app = apps.data[0];
+          const groups = await api("betaGroups", { "filter[app]": app.id, "filter[name]": "Команда" });
+          const group = groups.data.find(({ attributes }) => attributes.isInternalGroup && attributes.name === "Команда");
+          if (!group) throw new Error("The internal TestFlight group Команда was not found");
+          let assigned = false;
+          let lastStatus = "";
+          for (let attempt = 0; attempt < 37; attempt++) {
+            const result = await api("builds", {
+              "filter[app]": app.id, "filter[version]": BUILD_NUMBER,
+              include: "buildBetaDetail,preReleaseVersion,betaGroups"
+            });
+            const build = result.data[0];
+            const processing = build?.attributes.processingState;
+            const detail = result.included?.find(({ type }) => type === "buildBetaDetails")?.attributes.internalBuildState;
+            const status = (processing ?? "WAITING_FOR_UPLOAD") + (detail ? " / " + detail : "");
+            if (status !== lastStatus) console.log(BUILD_NUMBER + ": " + status);
+            lastStatus = status;
+            if (processing === "FAILED" || processing === "INVALID" || build?.attributes.expired) {
+              throw new Error("Apple did not validate build " + BUILD_NUMBER);
+            }
+            if (processing === "VALID") {
+              const inGroup = group.attributes.hasAccessToAllBuilds ||
+                build.relationships?.betaGroups?.data?.some(({ id }) => id === group.id);
+              if (inGroup && detail === "IN_BETA_TESTING") {
+                const version = result.included?.find(({ type }) => type === "preReleaseVersions")?.attributes.version;
+                console.log("Available to Команда: " + (version ?? "") + " (" + BUILD_NUMBER + ")");
+                break;
+              }
+              if (!inGroup && !assigned && detail !== "MISSING_EXPORT_COMPLIANCE") {
+                await api("builds/" + build.id + "/relationships/betaGroups", {}, { data: [{ type: "betaGroups", id: group.id }] });
+                assigned = true;
+                console.log("Assigned build " + BUILD_NUMBER + " to Команда");
+              }
+            }
+            if (attempt === 36) throw new Error("TestFlight availability was not confirmed: " + status);
+            await sleep(30000);
+          }
+          JS
 
   testflight:
     needs: simulator
