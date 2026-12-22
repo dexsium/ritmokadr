@@ -610,6 +610,7 @@ struct Editor: View {
     @State private var tool: EditingTool?
     @State private var fullscreenPreview = false
     @GestureState private var holdingOriginalFrame = false
+    @State private var exportSharpnessDraft: Double?
     @State private var originalFrameTime: Double?
     @State private var originalFrame: UIImage?
     @State private var comparingModels = false
@@ -2145,9 +2146,26 @@ struct Editor: View {
         return NavigationStack {
             Form {
                 Section("Обработка изображения") {
-                    control("Резкость", project.exportSharpness ?? 0, 0...1) { value in
-                        edit { $0.exportSharpness = value > 0 ? value : nil }
+                    let sharpness = exportSharpnessDraft ?? project.exportSharpness ?? 0
+                    let percentage = sliderPercentage(sharpness, in: 0...1)
+                    LabeledContent("Резкость", value: percentage)
+                    Slider(value: Binding(get: { exportSharpnessDraft ?? project.exportSharpness ?? 0 }, set: { value in
+                        if exportSharpnessDraft != nil {
+                            exportSharpnessDraft = value
+                        } else {
+                            edit { $0.exportSharpness = value > 0 ? value : nil }
+                        }
+                    }), in: 0...1) { editing in
+                        if editing {
+                            exportSharpnessDraft = project.exportSharpness ?? 0
+                        } else if let value = exportSharpnessDraft {
+                            edit { $0.exportSharpness = value > 0 ? value : nil }
+                            exportSharpnessDraft = nil
+                        }
                     }
+                    .accessibilityLabel("Резкость")
+                    .accessibilityValue(percentage)
+                    .onDisappear { exportSharpnessDraft = nil }
                 }
                 Section("Видео") {
                     Picker("Разрешение", selection: Binding(get: { profile.outputResolution }, set: { resolution in
@@ -4329,6 +4347,7 @@ struct Editor: View {
         video.resumeTime = nil
         video.coverFile = nil
         video.exportBitrate = nil
+        if let exportSharpnessDraft { video.exportSharpness = exportSharpnessDraft > 0 ? exportSharpnessDraft : nil }
         return PreviewRequest(project: video, comparison: compare, profile: profile,
                               proxies: compare || profile.hdr || project.preferOriginalPreview == true ? [:] : previewProxies,
                               transitionRange: transitionPreviewRange(in: video))
@@ -4482,7 +4501,7 @@ struct Editor: View {
     }
 
     private func refresh(_ request: PreviewRequest) async {
-        if speedStudio?.editingGraph == true || sourceSlip != nil {
+        if speedStudio?.editingGraph == true || sourceSlip != nil || exportSharpnessDraft != nil {
             try? await Task.sleep(for: .milliseconds(90))
             guard !Task.isCancelled, request == previewRequest else { return }
         }

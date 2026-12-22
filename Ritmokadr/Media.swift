@@ -2191,7 +2191,7 @@ enum ExportSmoke {
             let url = folder.appendingPathComponent("flow-\(sourceFPS).mov")
             try await fixtureVideo(to: url, fps: sourceFPS, moving: true)
             project.primary = [Clip(file: url.lastPathComponent, name: url.lastPathComponent,
-                                    kind: .video, sourceLength: 1, sourceEnd: sourceFPS == 30 ? 0.2 : 0.8)]
+                                    kind: .video, sourceLength: 1, sourceEnd: 0.2)]
             for profile in [OutputProfile.compact, .compactHDRConversion] {
                 let audit = sourceFPS == 30 && profile == .compact ? UpscaleAudit(traceOpticalFlow: true) : nil
                 let plan = try await RenderPlan.make(project, media: folder, profile: profile, audit: audit)
@@ -2204,10 +2204,11 @@ enum ExportSmoke {
                 try require(plan.video.frameDuration == preview.video.frameDuration && plan.duration == preview.duration
                             && plan.color == preview.color && plan.bitrate == 12_000_000,
                             "The 120 FPS export diverged from preview timing or used a 30 FPS bitrate")
-                if sourceFPS == 30 && profile == .compact {
-                    let output = URL.documentsDirectory.appendingPathComponent("verified-120-fps.mp4")
+                if profile == .compact {
+                    let filename = sourceFPS == 30 ? "verified-120-fps.mp4" : "verified-60-to-120-fps.mp4"
+                    let output = URL.documentsDirectory.appendingPathComponent(filename)
                     try? FileManager.default.removeItem(at: output)
-                    try? "Encoding the 120 FPS fixture".write(to: progress, atomically: true, encoding: .utf8)
+                    try? "Encoding the \(sourceFPS) to 120 FPS fixture".write(to: progress, atomically: true, encoding: .utf8)
                     try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
                     try audit?.report.write(to: URL.documentsDirectory.appendingPathComponent("OpticalFlowSmoke.txt"),
                                             atomically: true, encoding: .utf8)
@@ -2880,6 +2881,7 @@ enum ExportSmoke {
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
         ])
+        if moving && fps == 60 { input.mediaTimeScale = 1_000_000 }
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height
@@ -2910,7 +2912,10 @@ enum ExportSmoke {
                 frame = CIImage(color: color).cropped(to: bounds)
             }
             context.render(frame, to: buffer)
-            try require(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: fps)), "Fixture append failed")
+            let timestamp = moving && fps == 60
+                ? CMTime(seconds: Double(index) / Double(fps), preferredTimescale: 1_000_000)
+                : CMTime(value: Int64(index), timescale: fps)
+            try require(adaptor.append(buffer, withPresentationTime: timestamp), "Fixture append failed")
         }
         input.markAsFinished()
         writer.endSession(atSourceTime: timelineTime(1))

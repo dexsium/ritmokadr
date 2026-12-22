@@ -299,11 +299,9 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     if let flow = layer.flow, flow.range.contains(compositionTime) {
                         let phase = flow.phase(at: sourceTime)
                         let next = request.sourceFrame(byTrackID: flow.track).map { CIImage(cvPixelBuffer: $0) }
-                        if let next, phase.position > 0.015 && phase.position < 0.985 {
-                            image = self.opticalFlow.interpolate(image, with: next,
-                                clip: clip.id, index: phase.index, fraction: phase.position,
-                                hdrSource: layer.sourceColor != .sdr, software: needsCPU)
-                        }
+                        image = self.opticalFlow.interpolate(image, with: next,
+                            clip: clip.id, index: phase.index, fraction: phase.position,
+                            hdrSource: layer.sourceColor != .sdr, software: needsCPU)
                         #if DEBUG
                         if let audit = instruction.audit, audit.traceOpticalFlow {
                             let before = self.opticalFlow.redCenter(in: source)
@@ -476,9 +474,12 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                                                     image: frame.cropped(to: canvas), time: compositionTime)
                 }
                 if instruction.sharpness > 0 {
+                    // Keep the affected detail size proportional to the displayed frame.
+                    let scale = Double(min(canvas.width, canvas.height)) / 1080
+                    let radius = max(0.75, (2 + 2 * instruction.sharpness) * scale)
                     frame = frame.cropped(to: outputBounds).clampedToExtent()
                         .applyingFilter("CIUnsharpMask", parameters: [
-                            kCIInputRadiusKey: 1.5,
+                            kCIInputRadiusKey: radius,
                             kCIInputIntensityKey: instruction.sharpness
                         ]).cropped(to: outputBounds)
                 }
@@ -1707,8 +1708,9 @@ private final class FrameFlowInterpolator {
     private struct Pair {
         let clip: UUID
         let index: Int
-        let size: CGSize
-        let interpolation: Interpolation
+        let first: CIImage
+        let next: CIImage?
+        var interpolation: Interpolation?
     }
 
     private var previous: Pair?
@@ -1759,14 +1761,23 @@ private final class FrameFlowInterpolator {
     }
     #endif
 
-    func interpolate(_ first: CIImage, with next: CIImage, clip: UUID, index: Int,
+    func interpolate(_ source: CIImage, with neighbor: CIImage?, clip: UUID, index: Int,
                      fraction: Double, hdrSource: Bool, software: Bool) -> CIImage {
-        guard first.extent == next.extent else { return first }
+        if previous?.clip != clip || previous?.index != index || previous?.first.extent != source.extent {
+            previous = Pair(clip: clip, index: index, first: source, next: neighbor)
+        }
+        guard var pair = previous else { return source }
+        // AVFoundation can select a different sample for a request between source timestamps.
+        // Keep the images and their motion vectors together for the entire source interval.
+        let first = pair.first
+        if fraction <= 0.015 { return first }
+        guard let next = pair.next, first.extent == next.extent else { return first }
+        if fraction >= 0.985 { return next }
         let bounds = first.extent
         let ratio = min(1, 540 / max(bounds.width, bounds.height))
         let scale = CGAffineTransform(scaleX: ratio, y: ratio)
         let reduced = bounds.applying(scale).integral
-        if previous?.clip != clip || previous?.index != index || previous?.size != bounds.size {
+        if pair.interpolation == nil {
             let interpolation: Interpolation
             if let from = analysisFrame(first, scale: scale, bounds: reduced, hdrSource: hdrSource),
                let to = analysisFrame(next, scale: scale, bounds: reduced, hdrSource: hdrSource) {
@@ -1782,10 +1793,11 @@ private final class FrameFlowInterpolator {
             } else {
                 interpolation = .dissolve
             }
-            previous = Pair(clip: clip, index: index, size: bounds.size, interpolation: interpolation)
+            pair.interpolation = interpolation
+            previous = pair
         }
-        if case .cut? = previous?.interpolation { return first }
-        if case let .warp(forward, backward)? = previous?.interpolation, let kernel {
+        if case .cut? = pair.interpolation { return first }
+        if case let .warp(forward, backward)? = pair.interpolation, let kernel {
             let limit = min(bounds.width, bounds.height) * 0.2
             if let warped = kernel.apply(extent: bounds, roiCallback: { _, rect in rect.insetBy(dx: -limit, dy: -limit) },
                                          arguments: [first.clampedToExtent(), next.clampedToExtent(),
