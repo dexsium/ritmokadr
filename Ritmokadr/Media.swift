@@ -2193,7 +2193,8 @@ enum ExportSmoke {
             project.primary = [Clip(file: url.lastPathComponent, name: url.lastPathComponent,
                                     kind: .video, sourceLength: 1, sourceEnd: sourceFPS == 30 ? 0.2 : 0.8)]
             for profile in [OutputProfile.compact, .compactHDRConversion] {
-                let plan = try await RenderPlan.make(project, media: folder, profile: profile)
+                let audit = sourceFPS == 30 && profile == .compact ? UpscaleAudit(traceOpticalFlow: true) : nil
+                let plan = try await RenderPlan.make(project, media: folder, profile: profile, audit: audit)
                 let flow = plan.video.instructions.compactMap { $0 as? FrameInstruction }
                     .compactMap { $0.layers.first?.flow }.first
                 try require(plan.video.frameDuration == CMTime(value: 1, timescale: 120) && flow != nil,
@@ -2208,6 +2209,8 @@ enum ExportSmoke {
                     try? FileManager.default.removeItem(at: output)
                     try? "Encoding the 120 FPS fixture".write(to: progress, atomically: true, encoding: .utf8)
                     try await Exporter.write(plan, to: output, validateFrameRate: true) { _ in }
+                    try audit?.report.write(to: URL.documentsDirectory.appendingPathComponent("OpticalFlowSmoke.txt"),
+                                            atomically: true, encoding: .utf8)
                 }
             }
         }

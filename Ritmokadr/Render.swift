@@ -296,14 +296,22 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let elapsed = compositionTime - layer.position
                     let sourceTime = clip.sourceTime(at: elapsed)
                     let motion = clip.motion(at: sourceTime)
-                    if let flow = layer.flow, flow.range.contains(compositionTime),
-                       let next = request.sourceFrame(byTrackID: flow.track) {
+                    if let flow = layer.flow, flow.range.contains(compositionTime) {
                         let phase = flow.phase(at: sourceTime)
-                        if phase.position > 0.015 && phase.position < 0.985 {
-                            image = self.opticalFlow.interpolate(image, with: CIImage(cvPixelBuffer: next),
+                        let next = request.sourceFrame(byTrackID: flow.track).map { CIImage(cvPixelBuffer: $0) }
+                        if let next, phase.position > 0.015 && phase.position < 0.985 {
+                            image = self.opticalFlow.interpolate(image, with: next,
                                 clip: clip.id, index: phase.index, fraction: phase.position,
                                 hdrSource: layer.sourceColor != .sdr, software: needsCPU)
                         }
+                        #if DEBUG
+                        if let audit = instruction.audit, audit.traceOpticalFlow {
+                            let before = self.opticalFlow.redCenter(in: source)
+                            let after = self.opticalFlow.redCenter(in: next)
+                            let result = self.opticalFlow.redCenter(in: image)
+                            audit.note("flow pts=\(compositionTime) phase=\(phase.position) first=\(before) next=\(after) interpolated=\(result)")
+                        }
+                        #endif
                     }
                     if layer.still == nil {
                         image = image.transformed(by: RenderPlan.coreImageOrientation(layer.transform, size: image.extent.size))
@@ -1051,9 +1059,11 @@ final class UpscaleAudit: @unchecked Sendable {
     let captureFrame: ((CMSampleBuffer) -> Void)?
     #if DEBUG
     let markerTime: Double?
+    let traceOpticalFlow: Bool
 
-    init(markerTime: Double? = nil, captureFrame: ((CMSampleBuffer) -> Void)? = nil) {
+    init(markerTime: Double? = nil, traceOpticalFlow: Bool = false, captureFrame: ((CMSampleBuffer) -> Void)? = nil) {
         self.markerTime = markerTime
+        self.traceOpticalFlow = traceOpticalFlow
         self.captureFrame = captureFrame
     }
     #else
@@ -1721,6 +1731,33 @@ private final class FrameFlowInterpolator {
         }
         """)
     private let context = CIContext(options: [.useSoftwareRenderer: true])
+
+    #if DEBUG
+    func redCenter(in image: CIImage?) -> Double {
+        guard let image, image.extent.width > 0, image.extent.height > 0 else { return -1 }
+        let width = 96
+        let height = 54
+        let origin = image.extent.origin
+        let transform = CGAffineTransform(translationX: -origin.x, y: -origin.y)
+            .concatenating(CGAffineTransform(scaleX: CGFloat(width) / image.extent.width,
+                                             y: CGFloat(height) / image.extent.height))
+        var buffer = [UInt8](repeating: 0, count: width * height * 4)
+        buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            context.render(image.transformed(by: transform), toBitmap: base, rowBytes: width * 4,
+                           bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                           format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        }
+        var total = 0.0
+        var weighted = 0.0
+        for index in stride(from: 0, to: buffer.count, by: 4) {
+            let weight = Double(max(0, Int(buffer[index]) - Int(buffer[index + 2]) - 30))
+            weighted += Double(index / 4 % width) * weight
+            total += weight
+        }
+        return weighted / max(total, 1)
+    }
+    #endif
 
     func interpolate(_ first: CIImage, with next: CIImage, clip: UUID, index: Int,
                      fraction: Double, hdrSource: Bool, software: Bool) -> CIImage {

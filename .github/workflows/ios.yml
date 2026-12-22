@@ -101,6 +101,7 @@ jobs:
             if [[ -f "$REPORT" ]]; then
               cat "$REPORT"
               grep -q '^PASS' "$REPORT"
+              cat "$CONTAINER/Documents/OpticalFlowSmoke.txt"
               command -v ffmpeg >/dev/null || brew install ffmpeg
               python3 - "$CONTAINER/Documents/verified-120-fps.mp4" <<'PY'
           import subprocess
