@@ -172,6 +172,7 @@ private final class FlowSampleReader {
     private func read() throws -> Frame? {
         while let sample = output?.copyNextSampleBuffer() {
             let time = sample.presentationTimeStamp.seconds
+            if time >= source.range.end.seconds { return nil }
             if time.isFinite, let buffer = sample.imageBuffer {
                 return Frame(time: time, image: CIImage(cvPixelBuffer: buffer))
             }
@@ -1452,14 +1453,15 @@ struct RenderPlan {
                         let step = 1 / Double(rate)
                         let begin = position + clip.elapsed(at: max(clip.sourceStart, limits.start.seconds - step))
                         let end = position + clip.elapsed(at: min(sourceEnd, limits.end.seconds) - step)
-                        if !preview {
+                        if !preview && end > begin {
                             let format = sourceColor == .sdr ? kCVPixelFormatType_32BGRA
                                 : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                            flow = FlowTrack(track: nil, range: position...(position + length),
+                            let sampleRange = CMTimeRange(start: limits.start, end: min(limits.end, timelineTime(sourceEnd)))
+                            flow = FlowTrack(track: nil, range: begin...end,
                                              sourceFrameDuration: step, sourceOrigin: limits.start.seconds,
                                              samples: FlowSampleSource(asset: videoSource, track: input,
-                                                                       range: limits, pixelFormat: format))
-                        } else if end > begin, let neighbor = asset.addMutableTrack(withMediaType: .video,
+                                                                       range: sampleRange, pixelFormat: format))
+                        } else if preview && end > begin, let neighbor = asset.addMutableTrack(withMediaType: .video,
                                                                             preferredTrackID: kCMPersistentTrackID_Invalid) {
                             do {
                                 if try await place(input, in: neighbor, sourceAdvance: step) {
