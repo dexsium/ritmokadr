@@ -113,15 +113,91 @@ enum EditError: LocalizedError {
 }
 
 struct FlowTrack {
-    let track: CMPersistentTrackID
+    let track: CMPersistentTrackID?
     let range: ClosedRange<Double>
     let sourceFrameDuration: Double
     let sourceOrigin: Double
+    var samples: FlowSampleSource? = nil
 
     func phase(at sourceTime: Double) -> (index: Int, position: Double) {
         let frame = (sourceTime - sourceOrigin) / sourceFrameDuration
         let integer = floor(frame + 0.0001)
         return (Int(integer), min(1, max(0, frame - integer)))
+    }
+}
+
+struct FlowSampleSource {
+    let asset: AVAsset
+    let track: AVAssetTrack
+    let range: CMTimeRange
+    let pixelFormat: OSType
+}
+
+private final class FlowSampleReader {
+    private struct Frame {
+        let time: Double
+        let image: CIImage
+    }
+
+    private let source: FlowSampleSource
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var left: Frame?
+    private var right: Frame?
+    private var lastTime: Double?
+
+    init(_ source: FlowSampleSource) { self.source = source }
+
+    deinit { reader?.cancelReading() }
+
+    private func start(at time: Double) throws {
+        reader?.cancelReading()
+        let reader = try AVAssetReader(asset: source.asset)
+        let output = AVAssetReaderTrackOutput(track: source.track,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: source.pixelFormat])
+        output.alwaysCopiesSampleData = false
+        let start = max(source.range.start, timelineTime(time - 0.15))
+        reader.timeRange = CMTimeRange(start: start, end: source.range.end)
+        guard reader.canAdd(output) else { throw EditError.message("Не удалось открыть кадры для оптического потока.") }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? EditError.message("Не удалось декодировать исходные кадры для оптического потока.")
+        }
+        self.reader = reader
+        self.output = output
+        left = nil
+        right = try read()
+    }
+
+    private func read() throws -> Frame? {
+        while let sample = output?.copyNextSampleBuffer() {
+            let time = sample.presentationTimeStamp.seconds
+            if time.isFinite, let buffer = sample.imageBuffer {
+                return Frame(time: time, image: CIImage(cvPixelBuffer: buffer))
+            }
+        }
+        if reader?.status == .failed {
+            throw reader?.error ?? EditError.message("Декодирование исходных кадров прервалось.")
+        }
+        return nil
+    }
+
+    func bracket(at time: Double) throws -> (first: CIImage, next: CIImage?, index: Int, fraction: Double) {
+        if lastTime.map({ time < $0 || time - $0 >= 1 }) ?? true {
+            try start(at: time)
+        }
+        lastTime = time
+        while let frame = right, frame.time <= time + 0.0000005 {
+            left = frame
+            right = try read()
+        }
+        guard let first = left ?? right else {
+            throw EditError.message("Исходный кадр для оптического потока отсутствует.")
+        }
+        let index = Int((first.time * 1_000_000).rounded())
+        guard let next = right, next.time > first.time else { return (first.image, nil, index, 0) }
+        let fraction = min(1, max(0, (time - first.time) / (next.time - first.time)))
+        return (first.image, next.image, index, fraction)
     }
 }
 
@@ -205,6 +281,7 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
 
 class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     private let opticalFlow = FrameFlowInterpolator()
+    private var flowReaders: [UUID: FlowSampleReader] = [:]
     private lazy var context = makeContext(software: false)
     private lazy var softwareContext = makeContext(software: true)
     private let queue = DispatchQueue(label: "Ritmokadr.frames")
@@ -280,6 +357,8 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 let canvas = CGRect(x: (outputBounds.width - width) / 2, y: (outputBounds.height - height) / 2,
                                     width: width, height: height)
                 let compositionTime = request.compositionTime.seconds
+                let activeFlowClips = Set(instruction.layers.compactMap { $0.flow?.samples == nil ? nil : $0.clip.id })
+                self.flowReaders = self.flowReaders.filter { activeFlowClips.contains($0.key) }
                 var frame = CIImage(color: .black).cropped(to: outputBounds)
                 var frameSources: [String] = []
                 for layer in instruction.layers {
@@ -297,14 +376,32 @@ class FrameCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                     let sourceTime = clip.sourceTime(at: elapsed)
                     let motion = clip.motion(at: sourceTime)
                     if let flow = layer.flow, flow.range.contains(compositionTime) {
-                        let phase = flow.phase(at: sourceTime)
-                        let next = request.sourceFrame(byTrackID: flow.track).map { CIImage(cvPixelBuffer: $0) }
-                        image = self.opticalFlow.interpolate(image, with: next,
-                            clip: clip.id, index: phase.index, fraction: phase.position,
-                            hdrSource: layer.sourceColor != .sdr, software: needsCPU)
+                        let first: CIImage
+                        let next: CIImage?
+                        let phase: (index: Int, position: Double)
+                        if let samples = flow.samples {
+                            let reader = self.flowReaders[clip.id] ?? FlowSampleReader(samples)
+                            self.flowReaders[clip.id] = reader
+                            do {
+                                let pair = try reader.bracket(at: sourceTime)
+                                first = pair.first
+                                next = pair.next
+                                phase = (pair.index, pair.fraction)
+                            } catch {
+                                request.finish(with: error)
+                                return
+                            }
+                        } else {
+                            first = image
+                            next = flow.track.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
+                            phase = flow.phase(at: sourceTime)
+                        }
+                        image = self.opticalFlow.interpolate(first, with: next, clip: clip.id,
+                            index: phase.index, fraction: phase.position, hdrSource: layer.sourceColor != .sdr,
+                            software: needsCPU)
                         #if DEBUG
                         if let audit = instruction.audit, audit.traceOpticalFlow {
-                            let before = self.opticalFlow.redCenter(in: source)
+                            let before = self.opticalFlow.redCenter(in: first)
                             let after = self.opticalFlow.redCenter(in: next)
                             let result = self.opticalFlow.redCenter(in: image)
                             audit.note("flow pts=\(compositionTime) phase=\(phase.position) first=\(before) next=\(after) interpolated=\(result)")
@@ -1355,7 +1452,14 @@ struct RenderPlan {
                         let step = 1 / Double(rate)
                         let begin = position + clip.elapsed(at: max(clip.sourceStart, limits.start.seconds - step))
                         let end = position + clip.elapsed(at: min(sourceEnd, limits.end.seconds) - step)
-                        if end > begin, let neighbor = asset.addMutableTrack(withMediaType: .video,
+                        if !preview {
+                            let format = sourceColor == .sdr ? kCVPixelFormatType_32BGRA
+                                : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                            flow = FlowTrack(track: nil, range: position...(position + length),
+                                             sourceFrameDuration: step, sourceOrigin: limits.start.seconds,
+                                             samples: FlowSampleSource(asset: videoSource, track: input,
+                                                                       range: limits, pixelFormat: format))
+                        } else if end > begin, let neighbor = asset.addMutableTrack(withMediaType: .video,
                                                                             preferredTrackID: kCMPersistentTrackID_Invalid) {
                             do {
                                 if try await place(input, in: neighbor, sourceAdvance: step) {
@@ -1728,8 +1832,12 @@ private final class FrameFlowInterpolator {
             vec4 sourceRight = sample(b, samplerTransform(b, p));
             vec4 baseline = mix(sourceLeft, sourceRight, fraction);
             vec4 warped = mix(left, right, fraction);
-            float agreement = 1.0 - smoothstep(0.75, 4.0, length(v + w));
-            return mix(baseline, warped, agreement * 0.65);
+            vec2 leftPoint = p - v * fraction;
+            vec2 rightPoint = p - w * (1.0 - fraction);
+            vec2 forwardAtLeft = sample(forward, samplerTransform(forward, leftPoint)).rg;
+            vec2 backwardAtRight = sample(backward, samplerTransform(backward, rightPoint)).rg;
+            float agreement = 1.0 - smoothstep(0.75, 4.0, length(forwardAtLeft + backwardAtRight));
+            return mix(baseline, warped, agreement);
         }
         """)
     private let context = CIContext(options: [.useSoftwareRenderer: true])
